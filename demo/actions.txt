@@ -1,91 +1,96 @@
-19:04:41  ok  Start a new file and clear it
-19:04:41  ok  Prepare tools and remove the default objects
-19:04:41  ok  Mix the toon colors
-19:04:41  ok  Paint the evening sky
-19:04:41  ok  Add the sun and the key light
-19:04:41  ok  Lay out the meadow, the hills and the path
-19:04:41  ok  Raise the mountain with its snow cap
-19:04:41  ok  Build the torii gate
-19:04:41  ok  Plant two cherry trees
-19:04:41  ok  Let the clouds drift
-19:04:41  ok  Scatter the falling petals
-19:04:41  ok  Set up the camera with a slow move forward
-19:04:41  ok  Choose the render settings
-19:04:42  ok  Show the camera view in the viewport
-19:04:42  ok  Take a screenshot of the window
-19:04:42  ok  Render frame 1 of 72
-19:04:42  ok  Render frame 2 of 72
-19:04:43  ok  Render frame 3 of 72
-19:04:43  ok  Render frame 4 of 72
-19:04:43  ok  Render frame 5 of 72
-19:04:44  ok  Render frame 6 of 72
-19:04:44  ok  Render frame 7 of 72
-19:04:44  ok  Render frame 8 of 72
-19:04:45  ok  Render frame 9 of 72
-19:04:45  ok  Render frame 10 of 72
-19:04:45  ok  Render frame 11 of 72
-19:04:46  ok  Render frame 12 of 72
-19:04:46  ok  Render frame 13 of 72
-19:04:46  ok  Render frame 14 of 72
-19:04:47  ok  Render frame 15 of 72
-19:04:47  ok  Render frame 16 of 72
-19:04:47  ok  Render frame 17 of 72
-19:04:48  ok  Render frame 18 of 72
-19:04:48  ok  Render frame 19 of 72
-19:04:48  ok  Render frame 20 of 72
-19:04:49  ok  Render frame 21 of 72
-19:04:49  ok  Render frame 22 of 72
-19:04:49  ok  Render frame 23 of 72
-19:04:50  ok  Render frame 24 of 72
-19:04:50  ok  Render frame 25 of 72
-19:04:50  ok  Render frame 26 of 72
-19:04:51  ok  Render frame 27 of 72
-19:04:51  ok  Render frame 28 of 72
-19:04:51  ok  Render frame 29 of 72
-19:04:52  ok  Render frame 30 of 72
-19:04:52  ok  Render frame 31 of 72
-19:04:52  ok  Render frame 32 of 72
-19:04:53  ok  Render frame 33 of 72
-19:04:53  ok  Render frame 34 of 72
-19:04:54  ok  Render frame 35 of 72
-19:04:54  ok  Render frame 36 of 72
-19:04:54  ok  Render frame 37 of 72
-19:04:55  ok  Render frame 38 of 72
-19:04:55  ok  Render frame 39 of 72
-19:04:55  ok  Render frame 40 of 72
-19:04:56  ok  Render frame 41 of 72
-19:04:56  ok  Render frame 42 of 72
-19:04:56  ok  Render frame 43 of 72
-19:04:56  ok  Render frame 44 of 72
-19:04:57  ok  Render frame 45 of 72
-19:04:57  ok  Render frame 46 of 72
-19:04:57  ok  Render frame 47 of 72
-19:04:58  ok  Render frame 48 of 72
-19:04:58  ok  Render frame 49 of 72
-19:04:58  ok  Render frame 50 of 72
-19:04:59  ok  Render frame 51 of 72
-19:04:59  ok  Render frame 52 of 72
-19:04:59  ok  Render frame 53 of 72
-19:05:00  ok  Render frame 54 of 72
-19:05:00  ok  Render frame 55 of 72
-19:05:00  ok  Render frame 56 of 72
-19:05:01  ok  Render frame 57 of 72
-19:05:01  ok  Render frame 58 of 72
-19:05:01  ok  Render frame 59 of 72
-19:05:02  ok  Render frame 60 of 72
-19:05:02  ok  Render frame 61 of 72
-19:05:02  ok  Render frame 62 of 72
-19:05:03  ok  Render frame 63 of 72
-19:05:03  ok  Render frame 64 of 72
-19:05:03  ok  Render frame 65 of 72
-19:05:04  ok  Render frame 66 of 72
-19:05:04  ok  Render frame 67 of 72
-19:05:04  ok  Render frame 68 of 72
-19:05:05  ok  Render frame 69 of 72
-19:05:05  ok  Render frame 70 of 72
-19:05:05  ok  Render frame 71 of 72
-19:05:06  ok  Render frame 72 of 72
-19:05:06  ok  Save the file
-19:05:06  ok  Check for video support
-19:05:07  ok  Cut the frames into a video
-19:05:07  ok  Play the animation in the viewport
+19:38:23  ok  Load the helper kit
+19:38:23  ok  Start a new file and clear it
+19:38:23  ok  Remove the default objects
+19:38:23  ok  Mix the toon colors
+19:38:23  ok  Paint the evening sky
+19:38:23  ok  Add the sun and the key light
+19:38:23  ok  Lay out the meadow, the hills and the path
+19:38:23  ok  Raise the mountain with its snow cap
+19:38:23  ok  Build the torii gate
+19:38:23  ok  Plant two cherry trees
+19:38:23  ok  Let the clouds drift
+19:38:23  ok  Scatter the falling petals
+19:38:23  ok  Set up the camera with a slow move forward
+19:38:23  ok  Choose the render settings
+19:38:23  ok  Show the camera view in the viewport
+19:38:23  ok  Summarize the scene
+19:38:24  ok  Look at frame 36
+19:38:24  ok  Take a screenshot of the window
+19:38:24  ok  Start the render
+19:38:24  ok  Render frame 1 of 72
+19:38:25  ok  Render frame 2 of 72
+19:38:25  ok  Render frame 3 of 72
+19:38:25  ok  Render frame 4 of 72
+19:38:26  ok  Render frame 5 of 72
+19:38:26  ok  Render frame 6 of 72
+19:38:26  ok  Render frame 7 of 72
+19:38:26  ok  Render frame 8 of 72
+19:38:27  ok  Render frame 9 of 72
+19:38:27  ok  Render frame 10 of 72
+19:38:27  ok  Render frame 11 of 72
+19:38:28  ok  Render frame 12 of 72
+19:38:28  ok  Render frame 13 of 72
+19:38:28  ok  Render frame 14 of 72
+19:38:29  ok  Render frame 15 of 72
+19:38:29  ok  Render frame 16 of 72
+19:38:29  ok  Render frame 17 of 72
+19:38:30  ok  Render frame 18 of 72
+19:38:30  ok  Render frame 19 of 72
+19:38:30  ok  Render frame 20 of 72
+19:38:31  ok  Render frame 21 of 72
+19:38:31  ok  Render frame 22 of 72
+19:38:31  ok  Render frame 23 of 72
+19:38:32  ok  Render frame 24 of 72
+19:38:32  ok  Render frame 25 of 72
+19:38:32  ok  Render frame 26 of 72
+19:38:33  ok  Render frame 27 of 72
+19:38:33  ok  Render frame 28 of 72
+19:38:33  ok  Render frame 29 of 72
+19:38:34  ok  Render frame 30 of 72
+19:38:34  ok  Render frame 31 of 72
+19:38:34  ok  Render frame 32 of 72
+19:38:34  ok  Render frame 33 of 72
+19:38:35  ok  Render frame 34 of 72
+19:38:35  ok  Render frame 35 of 72
+19:38:35  ok  Render frame 36 of 72
+19:38:36  ok  Render frame 37 of 72
+19:38:36  ok  Render frame 38 of 72
+19:38:36  ok  Render frame 39 of 72
+19:38:37  ok  Render frame 40 of 72
+19:38:37  ok  Render frame 41 of 72
+19:38:37  ok  Render frame 42 of 72
+19:38:38  ok  Render frame 43 of 72
+19:38:38  ok  Render frame 44 of 72
+19:38:38  ok  Render frame 45 of 72
+19:38:39  ok  Render frame 46 of 72
+19:38:39  ok  Render frame 47 of 72
+19:38:39  ok  Render frame 48 of 72
+19:38:40  ok  Render frame 49 of 72
+19:38:40  ok  Render frame 50 of 72
+19:38:40  ok  Render frame 51 of 72
+19:38:41  ok  Render frame 52 of 72
+19:38:41  ok  Render frame 53 of 72
+19:38:41  ok  Render frame 54 of 72
+19:38:42  ok  Render frame 55 of 72
+19:38:42  ok  Render frame 56 of 72
+19:38:42  ok  Render frame 57 of 72
+19:38:43  ok  Render frame 58 of 72
+19:38:43  ok  Render frame 59 of 72
+19:38:43  ok  Render frame 60 of 72
+19:38:44  ok  Render frame 61 of 72
+19:38:44  ok  Render frame 62 of 72
+19:38:44  ok  Render frame 63 of 72
+19:38:44  ok  Render frame 64 of 72
+19:38:45  ok  Render frame 65 of 72
+19:38:45  ok  Render frame 66 of 72
+19:38:45  ok  Render frame 67 of 72
+19:38:46  ok  Render frame 68 of 72
+19:38:46  ok  Render frame 69 of 72
+19:38:46  ok  Render frame 70 of 72
+19:38:47  ok  Render frame 71 of 72
+19:38:47  ok  Render frame 72 of 72
+19:38:47  ok  Save the file
+19:38:48  ok  Cut the frames into a video
+19:38:50  ok  Check the quality
+19:38:50  ok  Make a contact sheet
+19:38:50  ok  Play the animation in the viewport

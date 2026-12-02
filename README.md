@@ -38,9 +38,26 @@ Haupt-Thread von Blender mit einem 3D-Viewport als Kontext. Variablen bleiben zw
 Anfragen erhalten. Der Wert von `result`, die Ausgabe und Fehler kommen zurück.
 
 ```sh
-python3 client.py --ping
-python3 client.py -l "Würfel anlegen" -c "bpy.ops.mesh.primitive_cube_add()"
+python3 client.py ping
+python3 client.py run -l "Würfel anlegen" -c "add('cube', flat('Rot', '#e8463a'), 'Kiste')"
 ```
+
+`client.py` ist das Werkzeug der KI. Ein Aufruf ist ein Schritt:
+
+| Befehl | Was er tut |
+|---|---|
+| `ping` | Zustand von Blender |
+| `help` | Kurzreferenz der Hilfsfunktionen für `run` |
+| `run -l TEXT -c CODE` | Python-Code in Blender ausführen, auch aus Datei oder Standardeingabe |
+| `scene` | kurze Zusammenfassung der Szene |
+| `look DATEI` | kleines Bild eines Einzelbilds, für die KI zum Ansehen |
+| `shot DATEI` | Foto des Blender-Fensters, so wie Menschen es sehen |
+| `render ORDNER` | alle Bilder rendern |
+| `video ORDNER DATEI` | Bilder in Blender zu einem H.264-Video schneiden |
+| `sheet ORDNER DATEI` | acht Bilder der Animation in einem kleinen Bild |
+| `check [ORDNER] [--video DATEI]` | Qualitätsprüfung, siehe unten |
+| `save DATEI`, `log DATEI` | Blend-Datei speichern, Protokoll in eine Datei schreiben |
+| `stats` | was die Sitzung die KI bisher gekostet hat |
 
 ## Was Menschen sehen
 
@@ -50,6 +67,86 @@ python3 client.py -l "Würfel anlegen" -c "bpy.ops.mesh.primitive_cube_add()"
 - Dieselbe Liste liegt als Text „AI First Log“ in der Blend-Datei.
 - Jeder Schritt ist ein Undo-Schritt. Wer die Kontrolle übernimmt, kann die Schritte der KI
   einzeln zurücknehmen.
+
+## Wenig Tokens
+
+Eine KI zahlt für jedes Zeichen, das sie schreibt oder liest, und für jedes Bild, das sie
+ansieht. Der Client ist so gebaut, dass davon wenig anfällt:
+
+| Maßnahme | Wirkung |
+|---|---|
+| Hilfsfunktionen in `kit.py` (Toon-Material, Tuschelinie, Formen, Licht, Kamera, Keyframes). Der Client lädt sie einmal in Blender. | Die KI schreibt sie nicht in jeder Sitzung neu. Preis: die Kurzreferenz, 1.479 Zeichen, einmal pro Sitzung zu lesen. |
+| Schleifen laufen im Client (`render`) | ein Befehl statt einer Anfrage pro Bild. In Blender bleibt jedes Bild ein eigener, sichtbarer Schritt. |
+| Der Client löst Dateinamen auf | kurze Namen statt langer Pfade im Code |
+| Kurze Antworten | kein Text bei Erfolg, Ergebnis als kompaktes JSON, lange Ausgabe auf 1.500 Zeichen gekürzt, Fehlermeldungen nur mit den Zeilen der KI |
+| `scene` | gleichnamige Objekte stehen in einer Zeile: 952 Zeichen für die 195 Objekte der Demo |
+| `look` und `sheet` | ein Bild mit 480 × 270 Pixeln statt 1280 × 720, acht Bilder der Animation in einem |
+| `log` | das Protokoll geht direkt in eine Datei und nicht durch die KI |
+| `stats` | zählt Befehle, Zeichen und Pixel der Sitzung mit |
+
+Gemessen an der Demo. Die Szene ist dieselbe: Alle 72 Bilder sind Bit für Bit gleich wie
+vorher.
+
+| | vorher | nachher |
+|---|---|---|
+| Befehle der KI | 94 | 27 |
+| Zeichen geschrieben | 32.614 | 6.276 |
+| Zeichen gelesen | 3.552 | 2.613 |
+| davon Bauen der Szene (14 Schritte) | 11.422 | 5.735 |
+| davon Rendern der 72 Bilder | 18.990 in 72 Befehlen | 31 in einem Befehl |
+| Bilder angesehen | keines | 2 (590.400 Pixel) |
+| Qualitätsprüfung | keine | läuft mit und besteht |
+
+Was diese Zahlen nicht sagen:
+
+- Gezählt sind Zeichen und nicht Tokens. Wie viele Tokens daraus werden, hängt vom Modell ab
+  und ist hier nicht gemessen.
+- Die „KI“ der Demo ist ein Skript. Ein Sprachmodell braucht zusätzlich Tokens zum Nachdenken
+  und für Fehlversuche. Das ist hier nicht gemessen.
+- „Vorher“ zählt Code und Beschriftung jeder Anfrage, „nachher“ die ganze Befehlszeile. Etwa
+  die Hälfte der 18.990 Zeichen beim Rendern war der lange Ausgabepfad, der in jeder der 72
+  Anfragen stand. Mit einem kurzen Pfad wäre der Abstand kleiner.
+- Vorher sah das Skript kein einziges Bild an. Nachher sind es zwei kleine. Nach Anthropics
+  Faustregel (etwa ein Token je 28 × 28 Pixel) sind das rund 750 Tokens. Ein Einzelbild und
+  acht Bilder der Animation in voller Größe wären nach derselben Rechnung rund 10.600.
+- Die Hilfsfunktionen sparen nur dort, wo sie passen. Für einen anderen Stil schreibt die KI
+  eigenen Code, so wie im Test die Studio-Szene.
+
+## Qualitätsprüfung
+
+`client.py check` prüft die Szene, die gerenderten Bilder und das Video. Ist alles in Ordnung,
+kommt kein Text zurück. Fehler (E) sind Mängel in jedem Stil und geben Exit-Code 1. Hinweise
+(W) hängen vom Stil ab und geben Exit-Code 0: Eine Nachtszene ist dunkel, ein Schnitt ist ein
+Sprung.
+
+| | Name | Was gefunden wird |
+|---|---|---|
+| E | `no-camera` | keine Kamera in der Szene |
+| E | `nothing-in-view` | die Kamera sieht im ersten, mittleren und letzten Bild kein Objekt |
+| E | `no-material` | ein Objekt im Bild hat kein Material (rendert grau) |
+| E | `missing-image` | eine Bilddatei einer Textur fehlt |
+| E | `missing-frames` | Bilder fehlen, in der Mitte oder am Ende |
+| E | `wrong-size` | Bilder haben nicht die eingestellte Größe |
+| E | `black-frame` | schwarze Bilder |
+| E | `single-color` | Bilder aus einer einzigen Farbe |
+| E | `missing-texture` | das Pink einer fehlenden Textur im Bild |
+| E | `no-motion` | alle Bilder zeigen dasselbe |
+| E | `video-missing`, `video-unreadable` | kein Video oder keine lesbare Videodatei |
+| E | `video-frames`, `video-rate`, `video-size` | Video hat andere Bildzahl, Bildrate oder Größe als die Bilder |
+| E | `video-content` | Video zeigt am Anfang, in der Mitte oder am Ende etwas anderes als die Bilder |
+| W | `default-names` | drei oder mehr Objekte heißen noch „Cube.001“ |
+| W | `tone-mapped` | die Farbumsetzung verändert die gewählten Farben flacher Materialien |
+| W | `dark`, `blown-out`, `low-contrast` | sehr dunkel, große rein weiße Flächen, kaum Kontrast |
+| W | `jump` | das Bild springt von einem Bild zum nächsten |
+
+**Die Prüfung findet kaputte Ergebnisse und keine hässlichen.** Ob ein Bild gut aussieht, ob
+eine Bewegung stimmt und ob eine Szene langweilt, erkennt sie nicht. Dafür ist `sheet` da:
+ein Bild mit acht Bildern der Animation, zum Ansehen für einen Menschen.
+
+Weitere Grenzen: Die Schwellen sind feste Werte, an zwei Stilen und der Demo erprobt. Bei
+anderen Stilen können Hinweise falsch anschlagen. `nothing-in-view` rechnet mit dem Quader um
+jedes Objekt, ein verdecktes Objekt gilt als sichtbar. `video-content` vergleicht drei Bilder
+grob. Es findet ein falsches Video und keine kleinen Fehler der Kodierung.
 
 ## Getestet
 
@@ -73,6 +170,19 @@ davon bündeln 12 Einzelprüfungen der Eingabe-Ereignisse. Alle bestehen im Voll
 | Protokoll: Schritte stehen in Logdatei und Text, jeder Schritt ist ein Undo-Schritt | Anfragen über den Kanal |
 | Kanal lässt sich nicht öffnen: Eingabe bleibt frei, Blender bleibt bedienbar | Start mit unbrauchbarem Verzeichnis |
 
+`test_qc.py` prüft die Qualitätsprüfung und die sparsamen Befehle, 34 Punkte, alle bestehen:
+
+- Zwei saubere Szenen in verschiedenem Stil bestehen ohne einen einzigen Fehler oder Hinweis:
+  eine Toon-Szene und eine beleuchtete Studio-Szene mit Blenders üblicher Farbumsetzung.
+- 22 absichtlich eingebaute Mängel werden gefunden, jeder unter seinem Namen, und jeder Name
+  aus der Tabelle oben kommt dabei mindestens einmal vor. Sonst wird nichts gemeldet, außer
+  wenn es zum Mangel gehört: Ein schwarzes Bild ist auch ein Sprung.
+- Ein Objekt ohne Material hinter der Kamera ist kein Fehler.
+- Die fehlende Textur ist echt gerendert, die Videos sind echte, von Blender geschnittene
+  Videos. Die übrigen Bildmängel sind veränderte Kopien sauberer Bilder.
+- Fehlermeldungen kommen gekürzt an, lange Ausgabe wird gekürzt, `scene`, `look`, `sheet` und
+  `stats` liefern, was sie sollen.
+
 Simulierte und echte Ereignisse landen in derselben Warteschlange, und dort sitzt der Filter.
 Drei Dinge passieren davor oder daneben und sind eigens behandelt. Alle drei hat erst die
 Prüfung nach dem ersten Durchlauf gefunden:
@@ -95,18 +205,24 @@ das Fenster und Öffnen einer Datei über das System.
 
 ## Demo
 
-`demo_anime.py` ist die „KI“ in klein: ein Skript, das über den Kanal eine Szene im
-Toon-Stil baut (harte Schattenstufen, Tuschelinien), 72 Bilder rendert und sie in Blender zu
-einem Video schneidet. Die Eingabe war dabei die ganze Zeit gesperrt.
+`demo_anime.py` ist die „KI“ in klein: ein Skript, das `client.py` so aufruft, wie eine KI es
+täte. Es baut eine Szene im Toon-Stil (harte Schattenstufen, Tuschelinien), rendert 72 Bilder
+und schneidet sie in Blender zu einem Video. Die Eingabe war dabei die ganze Zeit gesperrt.
+Am Ende läuft die Qualitätsprüfung. Findet sie einen Fehler, bricht die Demo mit Exit-Code 1
+ab.
 
 ![Bild 36 der Demo](demo/frame36.jpg)
 
 - Ergebnis: [`demo/demo.mp4`](demo/demo.mp4), 3 s, 1280 × 720, 24 Bilder
   pro Sekunde, H.264, von Blender selbst geschrieben.
-- 91 Schritte in 26 s: 14 zum Bauen, 72 zum Rendern, 5 für Bildschirmfoto, Speichern, Schnitt
-  und Abspielen. Die Liste steht in [`demo/actions.txt`](demo/actions.txt).
+- 27 Befehle der KI, daraus 96 Schritte in Blender in 28 s. Die Liste steht in
+  [`demo/actions.txt`](demo/actions.txt).
 - Das ist eine Vorführung des Kanals mit einfachen Formen. Figuren, Mimik oder eine ganze
   Folge sind damit nicht gezeigt.
+
+Acht Bilder der Animation in einem (`client.py sheet`), zum Beurteilen durch einen Menschen:
+
+![Übersicht über die Animation](demo/sheet.jpg)
 
 ## Der Umbau
 
@@ -146,11 +262,13 @@ einem Video schneidet. Die Eingabe war dabei die ganze Zeit gesperrt.
 git apply patches/ai-first.patch
 # bauen (hier: build_files/cmake/config/blender_release.cmake, WITH_ASSERT_RELEASE=OFF), dann:
 B=/pfad/zu/Blender.app/Contents/MacOS/Blender
-python3 test_ai_first.py "$B"            # alle Tests, öffnet mehrmals ein Fenster
+python3 test_ai_first.py "$B"            # Tests der Sperre, öffnet mehrmals ein Fenster
+python3 test_qc.py "$B"                  # Tests der Qualitätsprüfung und der Befehle
 
 "$B" &                                   # startet gesperrt
-python3 client.py --ping                 # Zustand abfragen
-python3 demo_anime.py /pfad/zur/ausgabe  # Demo bauen und rendern
+python3 client.py ping                   # Zustand abfragen
+python3 client.py help                   # Hilfsfunktionen für `run`
+python3 demo_anime.py /pfad/zur/ausgabe  # Demo bauen, rendern und prüfen
 "$B" --human-input                       # normales Blender mit offenem Kanal
 ```
 
