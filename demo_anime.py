@@ -131,6 +131,7 @@ key(cam, N, location=(0.2, -10.6, 1.75))
     ("run", "-l", "Show the camera view in the viewport", "-c",
      "viewport()\nbpy.context.scene.frame_set(1)"),
     ("scene",),
+    ("check",),   # the scene, before 72 frames are spent on it
     ("look", "look.jpg", "--frame", "MIDDLE"),
     ("shot", "window.png"),
     ("render", "frames"),

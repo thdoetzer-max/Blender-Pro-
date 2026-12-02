@@ -75,7 +75,7 @@ ansieht. Der Client ist so gebaut, dass davon wenig anfällt:
 
 | Maßnahme | Wirkung |
 |---|---|
-| Hilfsfunktionen in `kit.py` (Toon-Material, Tuschelinie, Formen, Licht, Kamera, Keyframes). Der Client lädt sie einmal in Blender. | Die KI schreibt sie nicht in jeder Sitzung neu. Preis: die Kurzreferenz, 1.479 Zeichen, einmal pro Sitzung zu lesen. |
+| Hilfsfunktionen in `kit.py` (Toon-Material, Tuschelinie, Formen, Licht, Kamera, Keyframes). Der Client lädt sie einmal in Blender. | Die KI schreibt sie nicht in jeder Sitzung neu. Preis: die Kurzreferenz, 1.670 Zeichen, einmal pro Sitzung zu lesen. |
 | Schleifen laufen im Client (`render`) | ein Befehl statt einer Anfrage pro Bild. In Blender bleibt jedes Bild ein eigener, sichtbarer Schritt. |
 | Der Client löst Dateinamen auf | kurze Namen statt langer Pfade im Code |
 | Kurze Antworten | kein Text bei Erfolg, Ergebnis als kompaktes JSON, lange Ausgabe auf 1.500 Zeichen gekürzt, Fehlermeldungen nur mit den Zeilen der KI |
@@ -89,9 +89,9 @@ vorher.
 
 | | vorher | nachher |
 |---|---|---|
-| Befehle der KI | 94 | 27 |
-| Zeichen geschrieben | 32.614 | 6.276 |
-| Zeichen gelesen | 3.552 | 2.613 |
+| Befehle der KI | 94 | 28 |
+| Zeichen geschrieben | 32.614 | 6.299 |
+| Zeichen gelesen | 3.552 | 2.804 |
 | davon Bauen der Szene (14 Schritte) | 11.422 | 5.735 |
 | davon Rendern der 72 Bilder | 18.990 in 72 Befehlen | 31 in einem Befehl |
 | Bilder angesehen | keines | 2 (590.400 Pixel) |
@@ -129,8 +129,6 @@ Sprung.
 | E | `wrong-size` | Bilder haben nicht die eingestellte Größe |
 | E | `black-frame` | schwarze Bilder |
 | E | `single-color` | Bilder aus einer einzigen Farbe |
-| E | `missing-texture` | das Pink einer fehlenden Textur im Bild |
-| E | `no-motion` | alle Bilder zeigen dasselbe |
 | E | `video-missing`, `video-unreadable` | kein Video oder keine lesbare Videodatei |
 | E | `video-frames`, `video-rate`, `video-size` | Video hat andere Bildzahl, Bildrate oder Größe als die Bilder |
 | E | `video-content` | Video zeigt am Anfang, in der Mitte oder am Ende etwas anderes als die Bilder |
@@ -138,6 +136,8 @@ Sprung.
 | W | `tone-mapped` | die Farbumsetzung verändert die gewählten Farben flacher Materialien |
 | W | `dark`, `blown-out`, `low-contrast` | sehr dunkel, große rein weiße Flächen, kaum Kontrast |
 | W | `jump` | das Bild springt von einem Bild zum nächsten |
+| W | `no-motion` | alle Bilder zeigen dasselbe (kann auch ein Standbild mit Absicht sein) |
+| W | `missing-texture` | das Pink einer fehlenden Textur oder eines kaputten Shaders im Bild (kann auch eine gewollte Farbe sein) |
 
 **Die Prüfung findet kaputte Ergebnisse und keine hässlichen.** Ob ein Bild gut aussieht, ob
 eine Bewegung stimmt und ob eine Szene langweilt, erkennt sie nicht. Dafür ist `sheet` da:
@@ -170,7 +170,7 @@ davon bündeln 12 Einzelprüfungen der Eingabe-Ereignisse. Alle bestehen im Voll
 | Protokoll: Schritte stehen in Logdatei und Text, jeder Schritt ist ein Undo-Schritt | Anfragen über den Kanal |
 | Kanal lässt sich nicht öffnen: Eingabe bleibt frei, Blender bleibt bedienbar | Start mit unbrauchbarem Verzeichnis |
 
-`test_qc.py` prüft die Qualitätsprüfung und die sparsamen Befehle, 34 Punkte, alle bestehen:
+`test_qc.py` prüft die Qualitätsprüfung und die sparsamen Befehle, 39 Punkte, alle bestehen:
 
 - Zwei saubere Szenen in verschiedenem Stil bestehen ohne einen einzigen Fehler oder Hinweis:
   eine Toon-Szene und eine beleuchtete Studio-Szene mit Blenders üblicher Farbumsetzung.
@@ -182,6 +182,9 @@ davon bündeln 12 Einzelprüfungen der Eingabe-Ereignisse. Alle bestehen im Voll
   Videos. Die übrigen Bildmängel sind veränderte Kopien sauberer Bilder.
 - Fehlermeldungen kommen gekürzt an, lange Ausgabe wird gekürzt, `scene`, `look`, `sheet` und
   `stats` liefern, was sie sollen.
+- Nennt die KI eigene Variablen wie Hilfsfunktionen (`col`, `key`, `camera`), laufen die
+  übrigen Hilfsfunktionen und die Befehle des Clients weiter. Sie verliert nur die eine,
+  die sie überschrieben hat, und kann sie zurückholen.
 
 Simulierte und echte Ereignisse landen in derselben Warteschlange, und dort sitzt der Filter.
 Drei Dinge passieren davor oder daneben und sind eigens behandelt. Alle drei hat erst die
@@ -208,14 +211,14 @@ das Fenster und Öffnen einer Datei über das System.
 `demo_anime.py` ist die „KI“ in klein: ein Skript, das `client.py` so aufruft, wie eine KI es
 täte. Es baut eine Szene im Toon-Stil (harte Schattenstufen, Tuschelinien), rendert 72 Bilder
 und schneidet sie in Blender zu einem Video. Die Eingabe war dabei die ganze Zeit gesperrt.
-Am Ende läuft die Qualitätsprüfung. Findet sie einen Fehler, bricht die Demo mit Exit-Code 1
-ab.
+Die Qualitätsprüfung läuft zweimal: vor dem Rendern für die Szene und am Ende für Bilder und
+Video. Findet sie einen Fehler, bricht die Demo mit Exit-Code 1 ab.
 
 ![Bild 36 der Demo](demo/frame36.jpg)
 
 - Ergebnis: [`demo/demo.mp4`](demo/demo.mp4), 3 s, 1280 × 720, 24 Bilder
   pro Sekunde, H.264, von Blender selbst geschrieben.
-- 27 Befehle der KI, daraus 96 Schritte in Blender in 28 s. Die Liste steht in
+- 28 Befehle der KI, daraus 97 Schritte in Blender in 28 s. Die Liste steht in
   [`demo/actions.txt`](demo/actions.txt).
 - Das ist eine Vorführung des Kanals mit einfachen Formen. Figuren, Mimik oder eine ganze
   Folge sind damit nicht gezeigt.

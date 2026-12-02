@@ -86,14 +86,22 @@ def find_session(pid=None):
 
 
 def blender_side():
-    """(code that loads kit.py and qc.py into Blender, version of that code)."""
+    """(code that loads kit.py and qc.py into Blender, version of that code).
+
+    Both files run in one namespace of their own, `_aif`. Their public names are then copied
+    into the namespace of the agent's code. A variable of the agent with the name of a helper
+    can so never break the helpers, they do not look their names up in the agent's namespace.
+    """
     sources = []
     for name in BLENDER_SIDE:
         with open(os.path.join(HERE, name), encoding="utf-8") as fh:
             sources.append((name, fh.read()))
     version = hashlib.sha1("".join(s for _n, s in sources).encode("utf-8")).hexdigest()[:12]
-    code = "".join('exec(compile({!r}, "<{:s}>", "exec"), globals())\n'.format(source, name)
-                   for name, source in sources)
+    code = '_aif = {"__name__": "aif_kit"}\n' + "".join(
+        'exec(compile({!r}, "<{:s}>", "exec"), _aif)\n'.format(source, name)
+        for name, source in sources)
+    code += ('globals().update((name, value) for name, value in _aif.items() '
+             'if not name.startswith("_"))\n')
     return code + "_aif_kit = {!r}\n".format(version), version
 
 
@@ -329,6 +337,8 @@ def build_parser():
 def command(args, blender, out, stdin):
     """Run one command. Returns (exit code, characters of code read from a file or stdin)."""
     name = args.command
+    # What Blender prints by itself ("Info: Saved ...") is of no use to the agent.
+    blender.output = lambda text: None
     if name == "help":
         pass
     elif name == "ping":
@@ -357,38 +367,38 @@ def command(args, blender, out, stdin):
         out(text if args.full else cap(text))
         return 0, extra
     elif name == "scene":
-        out(blender.run("result = aif_scene()", label="Summarize the scene", undo=False, kit=True))
+        out(blender.run("result = _aif['aif_scene']()", label="Summarize the scene", undo=False, kit=True))
     elif name == "look":
         path = os.path.abspath(args.file)
         label = "Look at the picture" if args.frame is None else "Look at frame {:d}".format(
             args.frame)
         out.picture(args.file, blender.run(
-            "result = aif_look({!r}, {:d}, {!r})".format(path, args.width, args.frame),
+            "result = _aif['aif_look']({!r}, {:d}, {!r})".format(path, args.width, args.frame),
             label=label, undo=False, kit=True))
     elif name == "render":
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)
         start, end = blender.run(
-            "scene = bpy.context.scene\nresult = [scene.frame_start, scene.frame_end]",
+            "result = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]",
             label="Start the render", undo=False, kit=True)
         start = start if args.start is None else args.start
         end = end if args.end is None else args.end
         time_start = time.monotonic()
         for frame in range(start, end + 1):
             # One request per frame, so people see every frame as a step in the log.
-            blender.run("aif_render_frame({:d}, {!r})".format(
+            blender.run("_aif['aif_render_frame']({:d}, {!r})".format(
                 frame, os.path.join(directory, "{:04d}.png".format(frame))),
                 label="Render frame {:d} of {:d}".format(frame - start + 1, end - start + 1),
                 undo=False, kit=True)
         out("{:d} frames in {:s}, {:.0f} s".format(end - start + 1, args.directory,
                                                    time.monotonic() - time_start))
     elif name == "video":
-        frames = blender.run("result = aif_encode({!r}, {!r})".format(
+        frames = blender.run("result = _aif['aif_encode']({!r}, {!r})".format(
             os.path.abspath(args.directory), os.path.abspath(args.file)),
             label="Cut the frames into a video", undo=False, kit=True)
         out("{:s}, {:d} frames".format(args.file, frames))
     elif name == "sheet":
-        out.picture(args.file, blender.run("result = aif_sheet({!r}, {!r}, {:d}, {:d}, {:d})".format(
+        out.picture(args.file, blender.run("result = _aif['aif_sheet']({!r}, {!r}, {:d}, {:d}, {:d})".format(
             os.path.abspath(args.directory), os.path.abspath(args.file), args.count, args.columns,
             args.width), label="Make a contact sheet", undo=False, kit=True))
     elif name == "shot":
@@ -404,7 +414,7 @@ def command(args, blender, out, stdin):
         with open(args.file, "w", encoding="utf-8") as fh:
             fh.write(text)
     elif name == "check":
-        found = blender.run("result = qc_run({!r}, {!r}, {!r})".format(
+        found = blender.run("result = _aif['qc_run']({!r}, {!r}, {!r})".format(
             args.directory and os.path.abspath(args.directory),
             args.video and os.path.abspath(args.video), args.frames),
             label="Check the quality", undo=False, kit=True)

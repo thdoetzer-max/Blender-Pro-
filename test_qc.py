@@ -135,7 +135,8 @@ def expect(name, result, code, findings):
     check(name, result == (code, sorted(findings)), "exit %d, %s" % (result[0], result[1] or "nothing"))
 
 
-def test_client():
+def test_client(directory):
+    os.chdir(directory)
     trace = ('Traceback (most recent call last):\n'
              '  File "/x/scripts/startup/bl_ai_first.py", line 282, in _handle\n'
              '    exec(code_compiled, namespace)\n'
@@ -154,6 +155,26 @@ def test_client():
           code == 1 and re.fullmatch(
               r"line 2 of your code\nline \d+ of kit\.py in add\nKeyError: 'torus'\n", text),
           text.strip().replace("\n", " | "))
+    run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_scene = 7")
+    code, text = cli("run", "-l", "Use a helper", "-c",
+                     "result = toon('Shadow Test', '#ffffff', '#000000').name")
+    check("variables of the agent named like helpers do not break the other helpers",
+          code == 0 and text == '"Shadow Test"\n', text.strip())
+    code, text = cli("scene")
+    check("nor the commands of the client", code == 0 and text.startswith("frames "),
+          text.split("\n")[0])
+    code, text = cli("run", "-l", "Use a lost helper", "-c", "flat('Lost', '#ffffff')")
+    check("the helper the agent overwrote is its own variable now",
+          code == 1 and "line 1 of your code" in text and "not callable" in text,
+          text.strip().replace("\n", " | "))
+    run("for name in ('col', 'key', 'material', 'camera', 'flat', 'aif_scene'):\n"
+        "    globals()[name] = _aif[name]")
+    code, text = cli("run", "-l", "Use the helper again", "-c",
+                     "result = flat('Back', '#ffffff').name")
+    check("and it can get the helper back", code == 0 and text == '"Back"\n', text.strip())
+    code, text = cli("save", "quiet.blend")
+    check("what Blender prints by itself is not passed on to the agent",
+          code == 0 and text == "" and os.path.getsize("quiet.blend") > 1000, repr(text))
     code, text = cli("run", "-l", "Print a lot", "-c", "print('z' * 9000)\nresult = {'a': [1, 2]}")
     check("long printed text is cut, the result is compact",
           code == 0 and len(text) < 1700 and text.endswith('{"a":[1,2]}\n'), "%d characters" % len(text))
@@ -220,7 +241,7 @@ def test_gate(directory):
     run(LOST_IMAGE.format(path=os.path.join(work, "gone.png")))
     cli("render", "lost", "--end", "2")
     expect("a texture whose file is gone: found in the scene and as pink in the frames",
-           gate("lost", "--frames", "2"), 1, ["E missing-image", "E missing-texture"])
+           gate("lost", "--frames", "2"), 1, ["E missing-image", "W missing-texture"])
     run("bpy.data.objects.remove(bpy.data.objects['Sign'])\n"
         "bpy.data.images.remove(bpy.data.images['Lost Picture'])")
     expect("the scene is clean again after the planted defects", gate("toon", "--video", "toon.mp4"), 0, [])
@@ -232,7 +253,8 @@ def test_gate(directory):
     expect("frames in half the size", gate("tiny"), 1, ["E wrong-size"])
     expect("one black frame", gate("black"), 1, ["E black-frame", "W jump"])
     expect("two frames of plain gray", gate("plain"), 1, ["E single-color", "W jump"])
-    expect("every frame the same picture", gate("still"), 1, ["E no-motion"])
+    expect("every frame the same picture: a hint, it may be a held shot",
+           gate("still"), 0, ["W no-motion"])
     expect("frames far too dark: a hint", gate("dark"), 0, ["W dark", "W low-contrast"])
     expect("the upper part pure white: a hint", gate("white"), 0, ["W blown-out"])
     expect("hardly any contrast: a hint", gate("gray"), 0, ["W low-contrast"])
@@ -271,7 +293,7 @@ def main():
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
         process, _path, _session = start(blender, directory)
         try:
-            test_client()
+            test_client(directory)
             test_gate(directory)
         finally:
             os.chdir(HERE)

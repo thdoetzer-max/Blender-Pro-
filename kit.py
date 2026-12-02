@@ -1,13 +1,17 @@
 """Helper kit that client.py loads into Blender, so the agent does not have to send it.
 
-The functions end up in the namespace the agent's code runs in. REFERENCE below is what the
+The helpers run in a namespace of their own and are copied into the one the agent's code runs
+in. So a variable of the agent with the name of a helper (`col`, `key`, `camera`) costs it that
+one helper and breaks nothing else. REFERENCE below is what the
 agent has to read to use them (`client.py help`). Keep it short: it is the price of the kit in
 every session. Only general helpers belong here, nothing that is made for one scene.
 """
 
 REFERENCE = """\
 Code sent with `client.py run` already has bpy, math, random, Vector and these helpers.
-Colors are sRGB hex strings, angles are degrees.
+Colors are sRGB hex strings. rot= is in degrees, all else is as in bpy (radians).
+A helper name you assign to is your variable from then on (back with name = _aif["name"]),
+the other helpers keep working.
   clear(frames=1, fps=24)      remove all objects, set the frame range
   toon(name, base, shadow, split=0.35)   material with two flat colors, needs a light
   flat(name, color, strength=1)          material with one unlit color
@@ -23,8 +27,9 @@ Colors are sRGB hex strings, angles are degrees.
   render_setup(width, height, fps=24, samples=32, flat_colors=True)
   viewport(shading="RENDERED", camera=True)   what people see in the window
 Set `result = ...` to get a value back, print() works too.
-Other commands: scene | look FILE [--frame N] | render DIR | video DIR FILE | sheet DIR FILE |
-check [DIR] [--video FILE] | stats. check prints only problems: E must be fixed, W is a hint.
+Other commands: scene | look FILE [--frame N] | shot FILE | render DIR | video DIR FILE |
+sheet DIR FILE | check [DIR] [--video FILE] | save FILE | log FILE | stats.
+check prints only problems: E must be fixed, W is a hint.
 """
 
 import math

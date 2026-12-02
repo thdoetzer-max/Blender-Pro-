@@ -1,6 +1,6 @@
 """Quality gate for what the agent made. client.py loads this into Blender after kit.py.
 
-It finds output that is broken: missing or black frames, the pink of a missing texture, an
+It finds output that is broken: missing or black frames, a texture whose file is gone, an
 empty camera view, a video that does not match its frames. It can not tell a good picture from
 a dull one, that stays a job for a person (see `client.py sheet`).
 
@@ -209,7 +209,7 @@ def qc_frames(directory, expect=None):
     texts = {
         "black-frame": ("E", "black frames: "),
         "single-color": ("E", "frames with one plain color and nothing else: "),
-        "missing-texture": ("E", "the pink of a missing texture in frames: "),
+        "missing-texture": ("W", "the pink of a missing texture or a failed shader in frames: "),
         "dark": ("W", "very dark frames: "),
         "blown-out": ("W", "large areas of pure white in frames: "),
         "low-contrast": ("W", "hardly any contrast in frames: "),
@@ -219,7 +219,7 @@ def qc_frames(directory, expect=None):
             found.append([level, code, text + _ranges(codes[code])])
     if steps:
         if max(step for _number, step in steps) < 1e-4:
-            found.append(["E", "no-motion", "all {:d} frames show the same picture".format(
+            found.append(["W", "no-motion", "all {:d} frames show the same picture".format(
                 len(numbers))])
         else:
             median = float(np.median([step for _number, step in steps]))
