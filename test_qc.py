@@ -9,6 +9,7 @@ own name, with nothing else reported that is not part of the planted defect.
 """
 import contextlib
 import io
+import json
 import os
 import re
 import sys
@@ -201,6 +202,16 @@ def test_gate(directory):
     cli("render", "toon")
     cli("video", "toon", "toon.mp4")
     expect("clean toon scene with frames and video: no finding", gate("toon", "--video", "toon.mp4"), 0, [])
+    # The outline is a hull around the object. It once shaded the object it surrounds, and
+    # every outlined object came out in its shadow color only.
+    text = run("import numpy as np\npixels = aif_pixels({!r})[:, :, :3]\n"
+               "def share(color):\n"
+               "    return float((np.abs(pixels - np.array(color)).max(axis=2) < 0.04).mean())\n"
+               "result = [share(col_srgb) for col_srgb in ((0.435, 0.561, 0.839), "
+               "(0.278, 0.388, 0.678))]".format(os.path.join(work, "toon", "0001.png")))
+    lit, shadow = json.loads(text)
+    check("an object with an ink outline shows its lit color and its shadow color",
+          lit > 0.002 and shadow > 0.002, "lit %.3f, shadow %.3f of the picture" % (lit, shadow))
     code, text = cli("look", "look.jpg", "--width", "240")
     check("look writes a small picture and says its size",
           code == 0 and text == "look.jpg 240x135\n" and os.path.getsize("look.jpg") > 1000, text.strip())

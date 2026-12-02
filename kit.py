@@ -119,6 +119,9 @@ def ink(ob, width=0.03):
     if mat is None:
         mat = flat("Ink", "#1c1626")
         mat.use_backface_culling = True
+        # For shadows too. Otherwise the hull shades the object it surrounds, and the object
+        # shows nothing but its shadow color.
+        mat.use_backface_culling_shadow = True
     ob.data.materials.append(mat)
     mod = ob.modifiers.new("Ink", 'SOLIDIFY')
     mod.thickness = width

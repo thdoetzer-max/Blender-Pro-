@@ -84,8 +84,9 @@ ansieht. Der Client ist so gebaut, dass davon wenig anfällt:
 | `log` | das Protokoll geht direkt in eine Datei und nicht durch die KI |
 | `stats` | zählt Befehle, Zeichen und Pixel der Sitzung mit |
 
-Gemessen an der Demo. Die Szene ist dieselbe: Alle 72 Bilder sind Bit für Bit gleich wie
-vorher.
+Gemessen an der Demo mit derselben Szene: Alle 72 Bilder waren Bit für Bit gleich wie
+vorher. Erst danach kam die Korrektur der Tuschelinie dazu (siehe Demo). Sie ändert die
+Bilder, an den Befehlen der KI und an den Zahlen hier ändert sie nichts.
 
 | | vorher | nachher |
 |---|---|---|
@@ -170,7 +171,7 @@ davon bündeln 12 Einzelprüfungen der Eingabe-Ereignisse. Alle bestehen im Voll
 | Protokoll: Schritte stehen in Logdatei und Text, jeder Schritt ist ein Undo-Schritt | Anfragen über den Kanal |
 | Kanal lässt sich nicht öffnen: Eingabe bleibt frei, Blender bleibt bedienbar | Start mit unbrauchbarem Verzeichnis |
 
-`test_qc.py` prüft die Qualitätsprüfung und die sparsamen Befehle, 39 Punkte, alle bestehen:
+`test_qc.py` prüft die Qualitätsprüfung und die sparsamen Befehle, 40 Punkte, alle bestehen:
 
 - Zwei saubere Szenen in verschiedenem Stil bestehen ohne einen einzigen Fehler oder Hinweis:
   eine Toon-Szene und eine beleuchtete Studio-Szene mit Blenders üblicher Farbumsetzung.
@@ -182,6 +183,8 @@ davon bündeln 12 Einzelprüfungen der Eingabe-Ereignisse. Alle bestehen im Voll
   Videos. Die übrigen Bildmängel sind veränderte Kopien sauberer Bilder.
 - Fehlermeldungen kommen gekürzt an, lange Ausgabe wird gekürzt, `scene`, `look`, `sheet` und
   `stats` liefern, was sie sollen.
+- Ein Objekt mit Tuschelinie zeigt seine helle Farbe und seine Schattenfarbe. Im Stand vor
+  der Korrektur schlägt dieser Punkt fehl (helle Farbe: 0 % des Bilds).
 - Nennt die KI eigene Variablen wie Hilfsfunktionen (`col`, `key`, `camera`), laufen die
   übrigen Hilfsfunktionen und die Befehle des Clients weiter. Sie verliert nur die eine,
   die sie überschrieben hat, und kann sie zurückholen.
@@ -222,10 +225,32 @@ Video. Findet sie einen Fehler, bricht die Demo mit Exit-Code 1 ab.
   [`demo/actions.txt`](demo/actions.txt).
 - Das ist eine Vorführung des Kanals mit einfachen Formen. Figuren, Mimik oder eine ganze
   Folge sind damit nicht gezeigt.
+- Korrigiert: Die Tuschelinie ist eine zweite Hülle um das Objekt, und sie warf ihren
+  Schatten auf das Objekt selbst. Alles mit Linie zeigte deshalb nur seine Schattenfarbe,
+  die harten Schattenstufen fehlten. Die Qualitätsprüfung hat das nicht gemeldet, denn es
+  war hässlich und nicht kaputt. Aufgefallen ist es an einem einzelnen Würfel.
 
 Acht Bilder der Animation in einem (`client.py sheet`), zum Beurteilen durch einen Menschen:
 
 ![Übersicht über die Animation](demo/sheet.jpg)
+
+## Mit Claude Code starten
+
+`desktop/install.sh /pfad/zu/Blender.app` legt einen fertigen Ordner „Blender AI-First“ auf
+den Schreibtisch: die App, den Client, die Anweisungen für Claude Code (`CLAUDE.md`) und
+`Start.command`.
+
+- Doppelklick auf `Start.command` startet das gesperrte Blender, fragt nach dem Modell
+  (Fable, Opus, Sonnet, Haiku oder die Voreinstellung) und öffnet Claude Code in diesem
+  Ordner. Danach sagt man Claude, was es bauen soll.
+- In dem Ordner darf Claude Code `python3 client.py ...` und `./blender.sh` ohne Rückfrage
+  ausführen und Dateien in `out/` schreiben (`.claude/settings.json`). Das ist Absicht und heißt: beliebiger Python-Code in
+  diesem Blender ohne Nachfrage. Die Werkzeuge `mcp__blender__*`, die ein anderes, eigenes
+  Blender steuern würden, sind dort gesperrt.
+- Blender startet mit Werkseinstellungen. Die Einstellungen eines installierten Blender
+  bleiben unberührt.
+- Getestet ist der Starter bis zum Aufruf von `claude` und das Blender aus dem Ordner über
+  den Client. Ein echtes Sprachmodell hat das Werkzeug noch nicht gesteuert.
 
 ## Der Umbau
 
