@@ -37,6 +37,8 @@ else uses it. You see the scene only through the commands below.
 - Stale variables after a long session: `reset` (keeps the helpers). `ping` shows `rss_mb`;
   growing step after step means data piles up.
 - Warnings about your code come on stderr: fix them, they mean deprecated or wrong API.
+- Unsure of a bpy name (5.x renamed much: Emission Color, channelbags, compositor nodes):
+  `api TYPE.PROP`, `api NodeType`, `api op ID` or `api find TEXT` before you guess.
 
 ## Developing this folder (not for operating Blender)
 
