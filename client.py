@@ -9,6 +9,7 @@ From the shell, one command per step of the agent:
     python3 client.py run --timeout 30 scene.py  # stopped after 30 s (600 by default, 0: never)
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
+    python3 client.py inspect "Ball*"           # facts about objects, defaults left out
     python3 client.py render frames/            # all frames, one visible step per frame
     python3 client.py video frames/ film.mp4
     python3 client.py sheet frames/ sheet.jpg   # several frames in one small picture
@@ -323,6 +324,10 @@ def build_parser():
     look.add_argument("file")
     look.add_argument("--frame", type=int)
     look.add_argument("--width", type=int, default=480)
+    look.add_argument("--fast", action="store_true", help="Workbench, solid colors: the layout")
+
+    inspect = commands.add_parser("inspect", help="facts about objects, defaults left out")
+    inspect.add_argument("name", help="object name, * and ? work")
 
     render = commands.add_parser("render", help="render the frames as PNG files")
     render.add_argument("directory")
@@ -392,8 +397,14 @@ def command(args, blender, out, stdin):
         label = "Look at the picture" if args.frame is None else "Look at frame {:d}".format(
             args.frame)
         out.picture(args.file, blender.run(
-            "result = _aif['aif_look']({!r}, {:d}, {!r})".format(path, args.width, args.frame),
+            "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r})".format(
+                path, args.width, args.frame, args.fast),
             label=label, undo=False, kit=True))
+    elif name == "inspect":
+        found, text = blender.run("result = _aif['aif_inspect']({!r})".format(args.name),
+                                  label="Inspect " + args.name, undo=False, kit=True)
+        out(text, None if found else sys.stderr)
+        return (0 if found else 1), 0
     elif name == "render":
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)

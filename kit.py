@@ -25,13 +25,14 @@ the other helpers keep working.
   key(ob, frame, *paths, **values)   set values and keyframe them: key(ob, 24, location=(0,0,2))
   camera(loc, target, lens=35) camera that keeps looking at the point target
   render_setup(width, height, fps=24, samples=32, flat_colors=True)
-  viewport(shading="RENDERED", camera=True)   what people see in the window
+  frame(objects=None, cam=None, margin=0.1)  dolly camera to fit them; None: all but big planes
 Set `result = ...` to get a value back, print() works too.
-Other commands: scene | look FILE [--frame N] | shot FILE | render DIR | video DIR FILE |
-sheet DIR FILE | check [DIR] [--video FILE] | save FILE | log FILE | stats.
+Other commands: scene | inspect NAME | look FILE [--frame N] [--fast] | render DIR |
+video DIR FILE | sheet DIR FILE | check [DIR] [--video FILE] | save FILE | stats.
 check prints only problems: E must be fixed, W is a hint.
 """
 
+import contextlib
 import math
 import os
 import random  # noqa: F401, for the code of the agent
@@ -48,12 +49,18 @@ def col(text):
     return tuple(lin(int(text[i:i + 2], 16) / 255.0) for i in (0, 2, 4))
 
 
+def _nodes(owner):
+    """The node tree of a material or world. Blender 5 always uses it and warns about use_nodes."""
+    if bpy.app.version < (5, 0, 0) and not owner.use_nodes:
+        owner.use_nodes = True
+    return owner.node_tree
+
+
 def material(name):
     mat = bpy.data.materials.new(name)
-    if mat.node_tree is None:
-        mat.use_nodes = True
-    mat.node_tree.nodes.clear()
-    return mat, mat.node_tree
+    tree = _nodes(mat)
+    tree.nodes.clear()
+    return mat, tree
 
 
 def toon(name, base, shadow, split=0.35):
@@ -74,6 +81,8 @@ def toon(name, base, shadow, split=0.35):
     tree.links.new(to_rgb.outputs[0], ramp.inputs[0])
     tree.links.new(ramp.outputs[0], emission.inputs[0])
     tree.links.new(emission.outputs[0], out.inputs[0])
+    # Workbench (look --fast) shows the display color, it does not read the nodes.
+    mat.diffuse_color = (*col(base), 1)
     return mat
 
 
@@ -84,6 +93,7 @@ def flat(name, color, strength=1.0):
     emission.inputs["Strength"].default_value = strength
     out = tree.nodes.new("ShaderNodeOutputMaterial")
     tree.links.new(emission.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(color), 1)
     return mat
 
 
@@ -106,6 +116,7 @@ def gradient(name, stops, axis="Y"):
     tree.links.new(split.outputs[axis], ramp.inputs[0])
     tree.links.new(ramp.outputs[0], emission.inputs[0])
     tree.links.new(emission.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(stops[len(stops) // 2][1]), 1)
     return mat
 
 
@@ -193,10 +204,11 @@ def world(color, strength=1.0):
     scene = bpy.context.scene
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
-    scene.world.use_nodes = True
-    background = next(n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND')
+    background = next(n for n in _nodes(scene.world).nodes if n.type == 'BACKGROUND')
     background.inputs["Color"].default_value = (*col(color), 1)
     background.inputs["Strength"].default_value = strength
+    # The background of Workbench (look --fast).
+    scene.world.color = col(color)
 
 
 def clear(frames=1, fps=24):
@@ -208,17 +220,6 @@ def clear(frames=1, fps=24):
     scene.render.fps = fps
     # Straight moves between keyframes unless the agent asks for something else.
     bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
-
-
-def viewport(shading='RENDERED', camera=True):
-    space = bpy.context.area.spaces.active
-    space.shading.type = shading
-    if camera:
-        space.region_3d.view_perspective = 'CAMERA'
-    space.overlay.show_floor = False
-    space.overlay.show_axis_x = False
-    space.overlay.show_axis_y = False
-    bpy.ops.object.select_all(action='DESELECT')
 
 
 def camera(loc, target, lens=35):
@@ -233,6 +234,88 @@ def camera(loc, target, lens=35):
     track.track_axis = 'TRACK_NEGATIVE_Z'
     track.up_axis = 'UP_Y'
     bpy.context.scene.camera = cam
+    return cam
+
+
+_GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
+
+
+def _has_surface(ob):
+    if ob.hide_render or ob.type not in _GEOMETRY_TYPES:
+        return False
+    return ob.type != 'MESH' or len(ob.data.polygons) > 0
+
+
+def _subjects(scene, depsgraph):
+    """What frame() fits by default: every object with a surface, except planes (a mesh whose
+    box is under 1 % as thick as it is long) that are longer than every solid object, such as
+    ground, sky and backdrop. A scene of planes only keeps them all."""
+    sides = {ob: sorted(ob.evaluated_get(depsgraph).dimensions) for ob in scene.objects
+             if _has_surface(ob)}
+    flat = {ob for ob, s in sides.items() if ob.type == 'MESH' and s[0] < 0.01 * s[2]}
+    solid = max((s[2] for ob, s in sides.items() if ob not in flat), default=None)
+    if solid is None:
+        return list(sides)
+    return [ob for ob, s in sides.items() if ob not in flat or s[2] <= solid]
+
+
+def _aim(cam):
+    """The point a TRACK_TO or DAMPED_TRACK constraint keeps the camera looking at, or None."""
+    for con in cam.constraints:
+        if (con.type in {'TRACK_TO', 'DAMPED_TRACK'} and con.target and not con.mute and
+                con.influence > 0):
+            return con.target.matrix_world.translation
+    return None
+
+
+def frame(objects=None, cam=None, margin=0.1):
+    """Move the camera along its view until the boxes of the objects (at the current frame) just
+    fit into the picture, with `margin` of its width and height free at each side. The camera
+    keeps its direction: a tracking camera moves on the line to its target, and stops before
+    it. An orthographic camera gets a new scale."""
+    if not 0 <= margin < 0.5:
+        raise ValueError("margin is a share of the picture, 0 to 0.5")
+    scene = bpy.context.scene
+    cam = cam or scene.camera
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if objects is None:
+        objects = _subjects(scene, depsgraph)
+    # The orientation that the constraints give, in view coordinates: the camera looks along -Z.
+    view = cam.evaluated_get(depsgraph).matrix_world.normalized()
+    to_view = view.inverted()
+    points = [to_view @ (ob.matrix_world @ Vector(corner))
+              for ob in (o.evaluated_get(depsgraph) for o in objects) for corner in ob.bound_box]
+    if not points:
+        raise ValueError("frame() has no objects to fit")
+    data = cam.data
+    corners = data.view_frame(scene=scene)
+    xs, ys = [v.x for v in corners], [v.y for v in corners]
+    dx, dy = margin * (max(xs) - min(xs)), margin * (max(ys) - min(ys))
+    left, right, bottom, top = min(xs) + dx, max(xs) - dx, min(ys) + dy, max(ys) - dy
+    near = data.clip_start * 1.1
+    if data.type == 'ORTHO':
+        # The frame grows with the scale, the distance does not matter.
+        data.ortho_scale *= max(1e-6, max(max(p.x / right, p.x / left, p.y / top, p.y / bottom)
+                                          for p in points))
+        forward = min(0.0, min(-p.z - near for p in points))
+    else:
+        depth = -corners[0].z
+        left, right, bottom, top = (s / depth for s in (left, right, bottom, top))
+        # A point is inside at a distance of x / right or more (and so on for each side). Moving
+        # forward takes the same off the distance of every point.
+        forward = min(-p.z - max(p.x / right, p.x / left, p.y / top, p.y / bottom, near)
+                      for p in points)
+    target = _aim(cam)
+    if target is not None:
+        # Past its target, the constraint would turn the camera around.
+        ahead = -(to_view @ target).z
+        forward = min(forward, ahead - max(near, 0.01 * ahead))
+    step = view.to_3x3() @ Vector((0.0, 0.0, -forward))
+    if cam.parent:
+        step = (cam.parent.matrix_world @ cam.matrix_parent_inverse).to_3x3().inverted() @ step
+    cam.location += step
+    data.clip_end = max(data.clip_end, 1.1 * (max(-p.z for p in points) - forward))
+    bpy.context.view_layer.update()
     return cam
 
 
@@ -289,6 +372,121 @@ def aif_scene(limit=25):
     return "\n".join(lines)
 
 
+def _num(value):
+    """2 decimals at most, no trailing zeros: 2.50 -> 2.5, 1.00 -> 1, -0.00 -> 0."""
+    text = "{:.2f}".format(value).rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
+def _vec(values):
+    return "(" + ", ".join(_num(v) for v in values) + ")"
+
+
+def _type_name(item):
+    """"Ink (Solidify)" for a modifier or constraint, just the name when it says the type."""
+    kind = item.bl_rna.properties["type"].enum_items[item.type].name
+    return item.name if kind.startswith(item.name.split(".")[0]) else "{:s} ({:s})".format(
+        item.name, kind)
+
+
+def _animated(owner, prefix=""):
+    """["location 1-24", ...]: the animated paths and the frames of their first and last key."""
+    from bpy_extras import anim_utils
+    data = getattr(owner, "animation_data", None)
+    if not data or not data.action:
+        return []
+    bag = anim_utils.action_get_channelbag_for_slot(data.action, data.action_slot)
+    spans = {}
+    for curve in bag.fcurves if bag else ():
+        start, end = curve.range()
+        low, high = spans.get(curve.data_path, (start, end))
+        spans[curve.data_path] = (min(low, start), max(high, end))
+    return [prefix + path + " " + _num(low) + ("" if high == low else "-" + _num(high))
+            for path, (low, high) in spans.items()]
+
+
+def _kind(ob):
+    if ob.type == 'LIGHT':
+        return "{:s} light, energy {:s},".format(ob.data.type.lower(), _num(ob.data.energy))
+    if ob.type == 'CAMERA':
+        data = ob.data
+        kind = "scene camera" if bpy.context.scene.camera == ob else "camera"
+        if data.type == 'PERSP':
+            return "{:s} {:s} mm".format(kind, _num(data.lens))
+        return "{:s} {:s} {:s}".format(kind, data.type.lower(), _num(data.ortho_scale))
+    return ob.type.lower()
+
+
+def _facts(ob):
+    """One to three lines about the object, what has its default value is left out."""
+    head = "{:s}: {:s} at {:s}".format(ob.name, _kind(ob), _vec(ob.location))
+    if len(ob.rotation_mode) == 3:
+        rotation = ob.rotation_euler
+    else:
+        rotation = ob.matrix_basis.to_quaternion().to_euler()
+    # A tracking constraint replaces the rotation, its own value would only mislead.
+    if any(abs(a) > 1e-5 for a in rotation) and _aim(ob) is None:
+        head += " rot " + _vec(math.degrees(a) for a in rotation)
+    if any(abs(s - 1) > 1e-5 for s in ob.scale):
+        head += " scale " + _vec(ob.scale)
+    if ob.type in _GEOMETRY_TYPES and any(ob.dimensions):
+        head += " size " + _vec(ob.dimensions)
+    if ob.parent:
+        head += ", parent " + ob.parent.name
+    details = []
+    if ob.type == 'MESH':
+        faces = len(ob.data.polygons)
+        details.append("{:d} verts, {:d} face{:s}".format(
+            len(ob.data.vertices), faces, "" if faces == 1 else "s"))
+    if ob.material_slots:
+        details.append("materials " + ", ".join(
+            slot.material.name if slot.material else "(empty)" for slot in ob.material_slots))
+    elif ob.type in _GEOMETRY_TYPES:
+        details.append("no material")
+    if ob.modifiers:
+        details.append("modifiers " + ", ".join(
+            _type_name(m) + ("" if m.show_render else " off") for m in ob.modifiers))
+    if ob.constraints:
+        details.append("constraints " + ", ".join(
+            _type_name(c) + (" -> " + c.target.name if getattr(c, "target", None) else "") +
+            (" muted" if c.mute else "") for c in ob.constraints))
+    shown = ob.name in bpy.context.view_layer.objects and not ob.hide_get()
+    hidden = [where for where, hide in (("render", ob.hide_render),
+                                        ("viewport", ob.hide_viewport or not shown)) if hide]
+    if hidden:
+        details.append("hidden in " + " and ".join(hidden))
+    lines = [head] + (["  " + "; ".join(details)] if details else [])
+    paths = _animated(ob) + _animated(ob.data, "data.")
+    if paths:
+        lines.append("  animated " + ", ".join(paths[:6]) + (" ..." if len(paths) > 6 else ""))
+    return lines
+
+
+def aif_inspect(pattern, limit=8):
+    """Facts about the objects whose names match the pattern (* and ? work).
+
+    Returns [found, text]. Without a match the text is one line with names that come close.
+    """
+    import difflib
+    import fnmatch
+    import re
+    scene = bpy.context.scene
+    # The values of animated objects at the current frame, not the last ones keyed.
+    scene.frame_set(scene.frame_current)
+    names = sorted(ob.name for ob in scene.objects)
+    matches = [name for name in names if fnmatch.fnmatchcase(name, pattern)]
+    if not matches:
+        close = difflib.get_close_matches(re.sub(r"[*?\[\]]", "", pattern), names, 3)
+        return [False, "no object {:s}{:s}".format(
+            pattern, ", close: " + ", ".join(close) if close else "")]
+    lines = []
+    for name in matches[:limit]:
+        lines += _facts(scene.objects[name])
+    if len(matches) > limit:
+        lines.append("... and {:d} more".format(len(matches) - limit))
+    return [True, "\n".join(lines)]
+
+
 def aif_render_frame(frame, path):
     scene = bpy.context.scene
     scene.frame_set(frame)
@@ -334,20 +532,76 @@ def _shrink(pixels, width):
     return pixels[rows][:, cols]
 
 
-def aif_look(path, width=480, frame=None):
-    """Render one frame small. Returns [width, height] of the picture."""
+def _shader_color(mat):
+    """The color of the shader at the material output, when it is a plain value."""
+    tree = mat.node_tree
+    for node in tree.nodes if tree else ():
+        if node.type == 'OUTPUT_MATERIAL' and node.is_active_output and \
+                node.inputs["Surface"].is_linked:
+            shader = node.inputs["Surface"].links[0].from_node
+            for name in ("Base Color", "Color"):
+                socket = shader.inputs.get(name)
+                if socket is not None and not socket.is_linked:
+                    return tuple(socket.default_value)
+    return None
+
+
+def _fast_settings(scene):
+    """Workbench in solid colors: the layout, in a fraction of the time of a real render."""
+    shading = scene.display.shading
+    changes = [(scene.render, "engine", 'BLENDER_WORKBENCH'), (scene.display, "render_aa", 'FXAA'),
+               (shading, "light", 'STUDIO'), (shading, "color_type", 'MATERIAL'),
+               (shading, "show_shadows", False), (shading, "show_cavity", False)]
+    # Workbench shows the display color of a material. The color in its nodes is closer to
+    # what the real render shows, where there is one.
+    for mat in bpy.data.materials:
+        color = _shader_color(mat)
+        if color is not None:
+            changes.append((mat, "diffuse_color", color))
+    # An outline (ink) is a hull whose material culls back faces, else it covers the object.
+    # Workbench does not cull by material: the hulls are left out.
+    for ob in scene.objects:
+        slots = ob.material_slots
+        for mod in ob.modifiers:
+            if mod.type == 'SOLIDIFY' and mod.use_flip_normals and mod.show_render and slots:
+                hull = slots[min(mod.material_offset, len(slots) - 1)].material
+                if hull and hull.use_backface_culling:
+                    changes.append((mod, "show_render", False))
+    return changes
+
+
+@contextlib.contextmanager
+def _changed(changes):
+    """Set (owner, name, value) for a while. Everything is put back, also after an error."""
+    before = []
+    try:
+        for owner, name, value in changes:
+            old = getattr(owner, name)
+            # Arrays are views of the property, they would change along.
+            before.append((owner, name, old if isinstance(old, (str, int, float)) else tuple(old)))
+            setattr(owner, name, value)
+        yield
+    finally:
+        for owner, name, value in reversed(before):
+            setattr(owner, name, value)
+
+
+def aif_look(path, width=480, frame=None, fast=False):
+    """Render one frame small, `fast` with Workbench. Returns [width, height] of the picture."""
     import tempfile
     scene = bpy.context.scene
     render = scene.render
-    before = (render.filepath, render.resolution_percentage, scene.frame_current)
+    # The file path as it is: aif_render_frame() sets it, it is put back afterwards.
+    changes = [(render, "filepath", render.filepath), (render, "resolution_percentage", max(
+        1, min(100, math.ceil(100 * width / render.resolution_x))))]
+    frame_before = scene.frame_current
     with tempfile.TemporaryDirectory() as directory:
         png = os.path.join(directory, "look.png")
         try:
-            render.resolution_percentage = max(1, min(100, math.ceil(100 * width / render.resolution_x)))
-            aif_render_frame(scene.frame_current if frame is None else frame, png)
+            with _changed(changes + (_fast_settings(scene) if fast else [])):
+                aif_render_frame(frame_before if frame is None else frame, png)
         finally:
-            render.filepath, render.resolution_percentage = before[:2]
-            scene.frame_set(before[2])
+            scene.frame_set(frame_before)
         return aif_save_image(_shrink(aif_pixels(png)[:, :, :3], width), path)
 
 
