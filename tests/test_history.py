@@ -5,6 +5,7 @@
 Every step is `python3 client.py ...` as a process of its own, the way an agent types it, in a
 session directory of its own.
 """
+import json
 import os
 import sys
 import tempfile
@@ -91,6 +92,28 @@ def test_replay(agent):
           err.strip() == "No step 2 in out/one.py, it has 1", err)
 
 
+def test_dangling(agent):
+    """Variables that point inside an ID (a modifier, a UV map, vertices): a checkpoint, undo
+    and restore follow them while the ID lives, and do not read its memory once it is gone."""
+    agent("run", "-c", "bpy.ops.wm.read_homefile(use_factory_startup=True)")
+    agent("run", "-c", "clear(1)\nm = add('cube', flat('Red', '#e8463a'), 'Inner')\n"
+          "layer = m.data.uv_layers.new(name='Extra')\nmod = m.modifiers.new('S', 'SUBSURF')\n"
+          "verts = m.data.vertices\nitems = [mod, layer, 1]")
+    pid = agent.pid()
+    agent("checkpoint", "K")
+    agent("run", "-c", "mod.levels = 3")
+    agent("restore", "K")
+    code, out, err = agent("run", "-c", "result = [mod.levels, layer.name, len(verts), "
+                           "items[0].levels]")
+    check("restore: variables inside an ID follow, as before", code == 0 and
+          out.strip() == '[1,"Extra",8,1]', out + err)
+    agent("run", "-c", "clear(1)")
+    found = [agent("checkpoint", "D")[0], agent("undo")[0], agent("restore", "D")[0]]
+    code, out, err = agent("ping")
+    check("their ID removed: checkpoint, undo, restore work, Blender stays", found == [0, 0, 0]
+          and code == 0 and json.loads(out)["pid"] == pid, "{} {}".format(found, out + err))
+
+
 def main():
     blender = blender_path()
     with tempfile.TemporaryDirectory() as base:
@@ -112,6 +135,7 @@ def main():
                   "that worked", err)
             test_history(agent)
             test_replay(agent)
+            test_dangling(agent)
         finally:
             agent("stop")
     return finish()

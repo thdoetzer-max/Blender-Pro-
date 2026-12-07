@@ -908,6 +908,8 @@ def _namespace_prepare(namespace):
         kit["_progress"] = _progress_set
         # For `client.py undo`, it needs the variables of the agent and the undo history.
         kit["_undo"] = _undo
+        # For checkpoint and restore: where a variable points, without reading freed memory.
+        kit["_safe_repr"] = _safe_repr
 
 
 def _namespace_reset(namespace):
@@ -1180,6 +1182,10 @@ def _step(code, namespace, timeout, request):
         # SIGTERM stopped it, Blender ends now.
         return response
     try:
+        _owners_note(namespace)
+    except Exception as ex:
+        print("AI-first: variables not noted:", repr(ex), file=sys.stderr, flush=True)
+    try:
         if atomic and not response["ok"]:
             response["rollback"] = _rollback(mark, namespace)
             job = _state.running
@@ -1312,6 +1318,64 @@ def _reloaded(ids):
     return False
 
 
+# Data inside an ID that variables of the agent point to (a modifier, a UV map, vertices), by
+# id() of its Python object: (the object, its ID). Noted at the end of the step that made the
+# variable, while the data is valid. Its repr() reads the memory of its ID, freed once the ID is
+# removed (clear(), a file loaded): a checkpoint or an undo that took the path of such a variable
+# would end Blender. The ID's own Python object says when it was removed (ReferenceError).
+_owned = {}
+# Items of a list or tuple of the agent noted, the first so many.
+OWNED_LIST = 1000
+
+
+def _owners_note(namespace):
+    """Note the ID of the data inside an ID that the agent's variables point to (_owned)."""
+    kinds = (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)
+    seen = {}
+
+    def note(value):
+        if not isinstance(value, kinds) or isinstance(value, bpy.types.ID):
+            return
+        entry = _owned.get(id(value))
+        if entry is not None and entry[0] is value:
+            seen[id(value)] = entry
+            return
+        try:
+            seen[id(value)] = (value, value.id_data)
+        except (ReferenceError, AttributeError):
+            pass
+
+    for value in list(namespace.values()):
+        if type(value) in (list, tuple):
+            for item in value[:OWNED_LIST]:
+                note(item)
+        else:
+            note(value)
+    _owned.clear()
+    _owned.update(seen)
+
+
+def _safe_repr(value):
+    """
+    repr() of data of Blender, as ``bpy.data.objects['Ball'].modifiers['Bevel']``; "" for data
+    that was removed with its ID; None for data whose ID was not noted (_owned): taking its path
+    could read freed memory. Also called by checkpoint and restore (_aif["_safe_repr"]).
+    """
+    if not isinstance(value, bpy.types.ID):
+        entry = _owned.get(id(value))
+        if entry is None or entry[0] is not value:
+            return None
+        if entry[1] is not None:
+            try:
+                entry[1].name
+            except ReferenceError:
+                return ""
+    try:
+        return repr(value)
+    except ReferenceError:
+        return ""
+
+
 def _paths(namespace):
     """
     {variable: (path, points to an ID)} of the variables of the agent that point to data of
@@ -1321,10 +1385,9 @@ def _paths(namespace):
     def where(value):
         if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
             return None
-        try:
-            text = repr(value)
-        except ReferenceError:
-            # Removed before, nothing to point to.
+        text = _safe_repr(value)
+        if not text:
+            # Removed before, nothing to point to; or its path cannot be taken safely.
             return None
         if not text.startswith("bpy.data."):
             return None

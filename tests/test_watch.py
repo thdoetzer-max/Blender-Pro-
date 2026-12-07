@@ -105,9 +105,12 @@ def test_stuck(agent, pid):
     try:
         new = agent.wait_new(pid)
         agent("ping")
+        # Blender 4.x answers nothing while a step runs (README): no answer for so long.
         check("a step without a time limit, stuck past BLENDER_AI_FIRST_WATCH_STUCK: restarted",
               new and not pid_alive(pid) and len(agent.notes) == 2 and
-              agent.notes[1].startswith("the watchdog restarted (stuck "), str(agent.notes))
+              agent.notes[1].startswith(("the watchdog restarted (stuck ",
+                                         "the watchdog restarted (no answer for ")),
+              str(agent.notes))
         check("its scene is back", boxes(agent) == ["Box1", "Box2", "Box3", "Box4"],
               str(boxes(agent)))
     finally:
@@ -136,7 +139,8 @@ def test_memory(agent):
               "'M%d' % i)\nbpy.data.materials.new('Unused')")
         code, out, err = agent("--name", "mem", "gc")
         check("gc: what went, by kind, and the memory before and after", code == 0 and
-              re.fullmatch(r"removed 30 meshes, \d+ materials; Blender \d+ -> \d+ MB\n", out),
+              re.fullmatch(r"removed 30 meshes, \d+ materials(, \d+ [a-z ]+)*; "
+                           r"Blender \d+ -> \d+ MB\n", out),
               out + err)
         code, out, err = agent("--name", "mem", "gc")
         check("gc again: nothing unused", code == 0 and out.startswith("nothing unused; "),

@@ -1756,16 +1756,23 @@ def stop_blender(args, out):
 PATHS = '''\
 def _aif_paths(namespace):
     """Where variables point to: bpy.data.objects['Ball'], "" for data that was removed."""
+    # The channel's, which does not read data whose ID was removed: that would end Blender.
+    safe = globals().get("_aif", {}).get("_safe_repr")
     def where(value):
         if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
             return None
-        try:
-            text = repr(value)
-        except ReferenceError:
-            return ""
-        if text.startswith("bpy.data."):
+        if safe is not None:
+            text = safe(value)
+        elif isinstance(value, bpy.types.ID):
+            try:
+                text = repr(value)
+            except ReferenceError:
+                return ""
+        else:
+            return None
+        if text is None or text.startswith("bpy.data."):
             return text
-        return "" if text.endswith(" invalid>") else None
+        return "" if text.endswith(" invalid>") or not text else None
     paths = {}
     for name, value in namespace.items():
         if type(value) in (list, tuple):
