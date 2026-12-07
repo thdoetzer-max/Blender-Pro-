@@ -530,13 +530,34 @@ class Usage:
             data = {}
         return {key: int(data.get(key, 0)) for key in self.KEYS}
 
-    def add(self, **counts):
+    def add(self, name=None, **counts):
         data = self.read()
         for key, value in counts.items():
             data[key] += value
+        by = self.by_command()
+        if name is not None:
+            row = by.setdefault(name, [0, 0, 0, 0])
+            for index, key in enumerate(("commands", "written", "read", "pixels")):
+                row[index] += counts.get(key, 0)
         with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump(dict(data, session=self.session), fh)
+            json.dump(dict(data, session=self.session, by=by), fh)
         remove_leftovers(os.path.dirname(self.path))
+
+    def by_command(self):
+        """{command: [times, written, read, pixels]} of this session."""
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return data.get("by", {}) if data.get("session") == self.session else {}
+
+    def text_by_command(self):
+        rows = sorted(self.by_command().items(),
+                      key=lambda item: -(item[1][1] + item[1][2] + item[1][3] / 784 * 4))
+        return "\n".join("{:s} {:d}x: {:d} written, {:d} read{:s}".format(
+            name, times, written, read, ", {:d} pixels".format(pixels) if pixels else "")
+            for name, (times, written, read, pixels) in rows) or "nothing counted yet"
 
     def reset(self):
         """From zero, for a fresh measurement."""
@@ -997,6 +1018,10 @@ def build_parser():
     commands.add_parser("scene", help="short summary of the scene")
     stats = commands.add_parser("stats", help="what the session cost the agent so far")
     stats.add_argument("--reset", action="store_true", help="then count from zero")
+    stats.add_argument("--by-command", action="store_true", help="which commands cost what")
+
+    batch = commands.add_parser("do", help="several commands in one call")
+    batch.add_argument("commands", help='"scene; check; look out/a.jpg --fast"')
 
     run = commands.add_parser("run", help="run Python code in Blender")
     run.add_argument("-c", "--code", help="Python code to run")
@@ -1016,6 +1041,7 @@ def build_parser():
     look.add_argument("--frame", type=int)
     look.add_argument("--width", type=positive, default=480)
     look.add_argument("--fast", action="store_true", help="Workbench, solid colors: the layout")
+    look.add_argument("--crop", metavar="NAME", help="only the part this object fills")
 
     preview = commands.add_parser("preview", help="frames of the animation in one small "
                                   "picture, fast like look --fast, nothing else rendered")
@@ -1211,8 +1237,8 @@ def command(args, blender, out, stdin):
         out(blender.run("result = _aif['aif_summary']()", kit=True))
     elif name == "look":
         out.picture(args.file, blender.run(
-            "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r})".format(
-                target(args.file), args.width, args.frame, args.fast), kit=True))
+            "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r}, {!r})".format(
+                target(args.file), args.width, args.frame, args.fast, args.crop), kit=True))
     elif name == "preview":
         out.picture(args.file, blender.run(
             "result = _aif['aif_preview']({!r}, {:d}, {:d}, {:d})".format(
@@ -1326,6 +1352,51 @@ def command(args, blender, out, stdin):
     return 0, 0
 
 
+def batch_parts(text):
+    """The commands of `do`, split at the ; outside quotes: run -c "a; b" stays one command."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";")
+    lexer.whitespace_split = True
+    parts, words = [], []
+    for token in lexer:
+        if token == ";" or set(token) == {";"}:
+            parts.append(words)
+            words = []
+        else:
+            words.append(token)
+    parts.append(words)
+    return [words for words in parts if words]
+
+
+def run_batch(args, blender, out, stdin):
+    """Several commands in one call: one process, one connection. Stops at the first that fails.
+    Returns (exit code, characters of code read from files)."""
+    parser = build_parser()
+    extra = 0
+    for words in batch_parts(args.commands):
+        if words[0] in ("start", "stop", "do", "stats"):
+            out("do runs commands on the Blender that runs, not {:s}".format(words[0]),
+                sys.stderr)
+            return 1, extra
+        try:
+            sub = parser.parse_args(words)
+        except SystemExit:
+            return 2, extra
+        sub.pid = args.pid
+        out.full = getattr(sub, "full", None)
+        if sub.command == "help":
+            code, more = show_help(sub.names, out), 0
+        else:
+            try:
+                code, more = command(sub, blender, out, stdin)
+            except BlenderError as ex:
+                out(command_error(str(ex)), sys.stderr)
+                code, more = 1, 0
+        extra += more
+        if code:
+            return code, extra
+    return 0, extra
+
+
 def main(argv=None, stdin=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
@@ -1348,21 +1419,24 @@ def main(argv=None, stdin=None):
     blender.output_note = lambda text: out(text, sys.stderr)
     usage = Usage(blender)
     if args.command == "stats":
-        print(usage.text())
+        print(usage.text_by_command() if args.by_command else usage.text())
         if args.reset:
             usage.reset()
         return 0
 
     extra = 0
     try:
-        code, extra = command(args, blender, out, stdin)
+        if args.command == "do":
+            code, extra = run_batch(args, blender, out, stdin)
+        else:
+            code, extra = command(args, blender, out, stdin)
     except BlenderError as ex:
         out(command_error(str(ex)), sys.stderr)
         code = 1
     counts = dict(commands=1, written=len(COMMAND_PREFIX + shlex.join(argv)) + extra,
                   read=out.read, pictures=out.pictures, pixels=out.pixels,
                   requests=blender.requests)
-    usage.add(**counts)
+    usage.add(args.command, **counts)
     blender.close()
     return code
 

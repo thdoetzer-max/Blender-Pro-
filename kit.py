@@ -47,7 +47,10 @@ is yours (back: key = _aif["key"]).
       never); --full: long output is not shortened; --atomic: if it fails or is stopped, the
       scene goes back to how it was before; stderr says what it changed: + added, - removed,
       ~ moved, Box.001 copies (did it run twice?); --quiet: not that
-  stats [--reset]   what this session cost you so far; --reset: then count from zero
+  stats [--reset] [--by-command]   what this session cost you so far; --reset: then count from
+      zero; --by-command: which commands cost what
+  do "CMD; CMD ..."   several commands in one call: one process and connection, and you write
+      python3 client.py once; stops at the first that fails
   save FILE   save the scene as a .blend file
   api NAME [--grep TEXT] [--full] | api op ID | api find TEXT   the bpy API of this Blender,
       not as remembered: TYPE[.PROP] (Scene.eevee), a node type's inputs, an op's parameters;
@@ -239,8 +242,9 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   diff A B [--out FILE]   what changed between two pictures: share, where, how much; --out: a
       picture with the change in red
   measure A B   how two objects stand: per axis gap or overlap, which is above, middles apart
-  look FILE [--frame N] [--width 480] [--fast]   one frame as a small picture; --fast:
-      Workbench in solid colors, the layout in a fraction of the time
+  look FILE [--frame N] [--width 480] [--fast] [--crop NAME]   one frame as a small picture;
+      --fast: Workbench in solid colors, the layout in a fraction of the time; --crop: only
+      the part NAME fills, in detail
   preview FILE [--count 8] [--columns 4] [--width 240]   frames of the animation in one
       picture, fast like look --fast, nothing rendered
   sheet DIR FILE [--count 8] [--columns 4] [--width 320]   rendered frames in one picture
@@ -4106,9 +4110,44 @@ def _png(image):
                 setattr(image, name, value)
 
 
-def aif_look(path, width=480, frame=None, fast=False):
-    """Render one frame small, `fast` with Workbench. Returns [width, height] of the picture,
-    which is never wider than the render."""
+def _crop_settings(scene, name, width):
+    """Render settings for a picture of the part of the frame an object fills, with a little
+    room around it, at about `width` pixels: a detail without a big picture."""
+    from bpy_extras.object_utils import world_to_camera_view
+    ob = bpy.data.objects.get(name)
+    if ob is None:
+        import difflib
+        close = difflib.get_close_matches(name, bpy.data.objects.keys(), 3)
+        raise ValueError("no object {:s}{:s}".format(
+            name, ", close: " + ", ".join(close) if close else ""))
+    if scene.camera is None:
+        raise RuntimeError("no camera: make one with camera(...)")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    shown = ob.evaluated_get(depsgraph)
+    points = [world_to_camera_view(scene, scene.camera, shown.matrix_world @ Vector(c))
+              for c in shown.bound_box]
+    points = [p for p in points if p.z > 0]
+    if not points:
+        raise ValueError("{:s} is behind the camera".format(name))
+    room = 0.05
+    x0 = max(0.0, min(p.x for p in points) - room)
+    x1 = min(1.0, max(p.x for p in points) + room)
+    y0 = max(0.0, min(p.y for p in points) - room)
+    y1 = min(1.0, max(p.y for p in points) + room)
+    if x1 - x0 < 0.01 or y1 - y0 < 0.01:
+        raise ValueError("{:s} is not in the picture: frame() it first".format(name))
+    render = scene.render
+    percentage = max(1, min(100, math.ceil(100 * width / ((x1 - x0) * render.resolution_x))))
+    return [(render, "use_border", True), (render, "use_crop_to_border", True),
+            (render, "border_min_x", x0), (render, "border_max_x", x1),
+            (render, "border_min_y", y0), (render, "border_max_y", y1),
+            (render, "resolution_percentage", percentage)]
+
+
+def aif_look(path, width=480, frame=None, fast=False, crop=None):
+    """Render one frame small, `fast` with Workbench; crop: only the part an object fills, in
+    more detail. Returns [width, height] of the picture, which is never wider than the
+    render."""
     import tempfile
     scene = bpy.context.scene
     render = scene.render
@@ -4119,8 +4158,9 @@ def aif_look(path, width=480, frame=None, fast=False):
     with tempfile.TemporaryDirectory() as directory:
         png = os.path.join(directory, "look.png")
         try:
-            with _changed(changes + (_fast_settings(scene) if fast else [])), \
-                    _png(render.image_settings):
+            extra = (_fast_settings(scene) if fast else []) + (
+                _crop_settings(scene, crop, width) if crop else [])
+            with _changed(changes + extra), _png(render.image_settings):
                 aif_render_frame(frame_before if frame is None else frame, png)
         finally:
             scene.frame_set(frame_before)

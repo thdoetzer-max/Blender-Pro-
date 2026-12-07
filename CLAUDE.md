@@ -29,6 +29,8 @@ else uses it. You see the scene only through the commands below.
 ## Rules
 
 - Everything you make goes into `out/`.
+- Several commands at once: `do "scene; check; look out/a.jpg --fast"` (one call, stops at
+  the first that fails). Numbers before pictures: `visible`, `imgstats`, `measure`, `track`.
 - `run` stops code after 100 s (`--timeout S`, 0 = no limit), before your tool gives up at
   120 s. A stopped step leaves Blender usable, the scene as far as the code got.
 - A command your tool killed stops its step (a render between frames); the next command says
