@@ -428,6 +428,27 @@ def _code_run(request):
         _directory_leave()
 
 
+def _context_override():
+    """
+    The largest 3D viewport of the file, so operators that need one can run. Headless Blender
+    has no window on a screen, but the file still holds windows, screens and areas, and many
+    operators (keyframes, view3d, modes) only run with an area of their kind in the context.
+    """
+    wm = bpy.context.window_manager
+    for window in wm.windows:
+        screen = window.screen
+        areas = [area for area in screen.areas if area.type == 'VIEW_3D']
+        if not areas:
+            continue
+        area = max(areas, key=lambda area: area.width * area.height)
+        for region in area.regions:
+            if region.type == 'WINDOW':
+                return {"window": window, "screen": screen, "area": area, "region": region}
+    if wm.windows:
+        return {"window": wm.windows[0]}
+    return {}
+
+
 def _code_answer(code, namespace, timeout):
     """
     Run the code, its output and warnings caught. Returns the response.
@@ -451,7 +472,8 @@ def _code_answer(code, namespace, timeout):
                 # Python hides deprecations outside of __main__, the agent has to learn of them.
                 warnings.simplefilter("default")
                 warnings.showwarning = _warnings_to(stderr, log)
-                value = _exec(_compile(code), namespace, timeout)
+                with bpy.context.temp_override(**_context_override()):
+                    value = _exec(_compile(code), namespace, timeout)
     except _Timeout:
         # The last line would name the class of this module, say what happened instead.
         error = _trace_without_last_line() + (

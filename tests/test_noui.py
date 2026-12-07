@@ -155,7 +155,7 @@ ERRORS = re.compile(r"Traceback|Exception in|\w+Error: |noui:|interface stays")
 
 
 def run(blender, code, label="Test"):
-    return blender.run(code, label=label, kit=True)
+    return blender.run(code, kit=True)
 
 
 def ui_gone(state):
