@@ -403,6 +403,7 @@ tube("Line", [(x, y, 0.04) for x, y in points], 0.04, paint)
 car = add("cube", pbr("Car", "#c0392b", roughness=0.3), "Car", scale=(0.9, 0.45, 0.35))
 follow(car, road)
 camera((0, -16, 9), (0, 0, 0))
+frame(["Line", "Car"])
 ''', 'track Car --step 24; ' + RECIPE_FILM),
 }
 
@@ -1291,6 +1292,11 @@ def build_parser():
     imgstats = commands.add_parser("imgstats", help="numbers of a picture instead of looking")
     imgstats.add_argument("file")
 
+    critique = commands.add_parser("critique", help="the composition judged by rules of thumb")
+    critique.add_argument("file", nargs="?", help="a picture of the camera; else a small render")
+    critique.add_argument("--frame", type=int)
+    critique.add_argument("--width", type=int, default=320, help="of the render (320)")
+
     diff = commands.add_parser("diff", help="what changed between two pictures")
     diff.add_argument("first")
     diff.add_argument("second")
@@ -1509,6 +1515,14 @@ def command(args, blender, out, stdin):
             return 1, 0
         out(blender.run("result = _aif['aif_imgstats']({!r})".format(
             os.path.abspath(args.file)), kit=True))
+    elif name == "critique":
+        if args.file and not os.path.isfile(args.file):
+            out("No file {:s}".format(args.file), sys.stderr)
+            return 1, 0
+        lines = blender.run("result = _aif['aif_critique']({!r}, {!r}, {:d})".format(
+            os.path.abspath(args.file) if args.file else None, args.frame, args.width),
+            kit=True)
+        out("\n".join(lines))
     elif name == "diff":
         for path in (args.first, args.second):
             if not os.path.isfile(path):

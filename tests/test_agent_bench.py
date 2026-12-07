@@ -205,11 +205,13 @@ def main():
         result = bench(blender, fake, log, "do", "--briefs", "night,dance")
         check("an unknown brief: one line with the names there are, nothing runs",
               result[0] == 2 and "unknown brief dance; there are: turntable, drop, wave, night, "
-              "import" in result[2], show(*result))
+              "import, snowman, bounce, orbit" in result[2], show(*result))
 
         names = [name for name, *_rest in agent_bench.BRIEFS]
-        check("the briefs of the real benchmark: five, each with proofs that say what they prove",
-              names == ["turntable", "drop", "wave", "night", "import"] and
+        check("the briefs of the real benchmark: five a recipe covers, three none does, each "
+              "with proofs that say what they prove",
+              names == ["turntable", "drop", "wave", "night", "import", "snowman", "bounce",
+                        "orbit"] and
               all(proofs and all(p.what for p in proofs) for *_r, proofs in agent_bench.BRIEFS),
               str(names))
     finally:

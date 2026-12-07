@@ -23,7 +23,7 @@ else uses it. You see the scene only through the commands below.
    `restore NAME`; one step back: `undo`.
 3. Look before you render: `scene`, `inspect NAME`, `look out/look.jpg --fast` for the layout,
    `look out/look.jpg` for the real picture; then read the picture. Subject cut off or out
-   of view: `frame()`.
+   of view: `frame()`. `critique` judges the composition by rules of thumb.
 4. `check` before rendering. Then `render out/frames`, `video out/frames out/film.mp4`,
    `check out/frames --video out/film.mp4`. Fix every `E`, read every `W` and decide.
 5. `sheet out/frames out/sheet.jpg` and read it: the check finds broken output, not ugly

@@ -166,6 +166,34 @@ def chair(prove):
 
 chair.what = "out/chair.blend: the chair stands on z 0 and is 1 m high"
 
+
+def clean(prove):
+    code, text = prove("check")
+    found = [line for line in text.splitlines() if line.startswith("E ")]
+    return code == 0 and not found, (" | ".join(found) or text.strip())[-300:]
+
+
+clean.what = "check of the scene finds no E"
+
+
+def bright(path, above):
+    def proof(prove):
+        code, text = prove("imgstats", path)
+        value = number(r"brightness (\d+(?:\.\d+)?)", text)
+        return code == 0 and value is not None and value > above, text.strip()[-200:]
+    proof.what = "{:s} is bright (brightness over {:g})".format(path, above)
+    return proof
+
+
+def meshes(count):
+    def proof(prove):
+        code, text = prove("run", "-c", 'print("MESHES", sum(o.type == "MESH" and '
+                                        'o.dimensions.z > 0.02 for o in bpy.data.objects))')
+        found = number(r"MESHES (\d+)", text)
+        return code == 0 and found is not None and found >= count, text.strip()[-200:]
+    proof.what = "at least {:d} solid meshes".format(count)
+    return proof
+
 # (name, brief, setup, proofs). A setup is commands of client.py run in the folder of the brief
 # before the agent starts.
 BRIEFS = [
@@ -186,6 +214,16 @@ BRIEFS = [
      [("run", "-c", NEW), ("run", "-c", CHAIR), ("export", "chair.glb", "--objects", "Chair"),
       ("run", "-c", NEW)],
      [chair]),
+    # Briefs no recipe covers: does the agent manage without code to start from?
+    ("snowman", "A snowman of three snowballs with a carrot nose and two coal eyes, standing on "
+     "snow: a still at 640x360, saved as out/snowman.png.", None,
+     [still("out/snowman.png", 640, 360), bright("out/snowman.png", 0.35), meshes(3), clean]),
+    ("bounce", "A ball bounces three times across the floor and squashes a little where it "
+     "lands. 48 frames at 320x180, rendered to out/frames, the film as out/film.mp4.", None,
+     [film(48), moves(0, 23, 0.5)]),
+    ("orbit", "Three small moons circle a planet. 48 frames at 320x180, rendered to out/frames, "
+     "the film as out/film.mp4.", None,
+     [film(48), moves(0, 23, 0.3), meshes(4)]),
 ]
 for _name, _brief, _setup, _proofs in BRIEFS:
     for _proof in _proofs:

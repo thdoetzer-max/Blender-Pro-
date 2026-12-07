@@ -187,6 +187,9 @@ A texture again into the same input replaces the one before.
   follow(ob, path, frames=None, turn=True)   ob moves along the curve path from start to end
       over frames (start, end); turn: faces where it goes
   cut(frame, cam)   cam is the scene camera from frame on
+  critique [FILE] [--frame N] [--width W]   the composition by rules of thumb: size, placement,
+      headroom, tilt, exposure, separation, room ahead, balance; "-" lines to fix, with the
+      fix; no FILE: a render W wide (320)
 ## animation: keyframes
   key(ob, frame, *paths, interp="LINEAR", **values)   set values and keyframe them:
       key(ob, 24, location=(0,0,2)); one axis: location_z=2; rot=, rot_z= in degrees;
@@ -4261,6 +4264,182 @@ def _aif_in_view(scene, camera, ob):
     """qc.py's test of the box against the view, when qc.py is loaded."""
     test = globals().get("_in_view")
     return True if test is None else test(scene, camera, ob)
+
+
+# critique: the composition of a picture judged by rules of thumb, for an agent that cannot
+# trust its own eye on a small preview. Each finding is a line: "-" to fix, with the fix, "+"
+# holds, "~" a note. The score starts at 10 and loses the weight of each "-".
+_CRITIQUE_WEIGHTS = {"small": 2, "cramped": 2, "placement": 1, "headroom": 1, "sky": 1,
+                     "tilted": 1, "dark": 2, "bright": 2, "separation": 2, "room": 1,
+                     "balance": 1}
+
+
+def _critique_box(scene, camera, objects):
+    """(left, right, bottom, top) on the picture, 0 to 1 and y up, of the objects' boxes, cut
+    to the picture; None when nothing of them is in front of the camera and in the picture."""
+    from bpy_extras.object_utils import world_to_camera_view
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points = [world_to_camera_view(scene, camera, shown.matrix_world @ Vector(corner))
+              for shown in (ob.evaluated_get(depsgraph) for ob in objects)
+              for corner in shown.bound_box]
+    points = [p for p in points if p.z > 0]
+    if not points:
+        return None
+    box = (max(0.0, min(p.x for p in points)), min(1.0, max(p.x for p in points)),
+           max(0.0, min(p.y for p in points)), min(1.0, max(p.y for p in points)))
+    return box if box[1] > box[0] and box[3] > box[2] else None
+
+
+def _critique_thirds(value):
+    """How a position 0 to 1 sits: "center", "third" or None, and the nearest of them."""
+    for name, at, room in (("center", 0.5, 0.05), ("third", 1 / 3, 0.06), ("third", 2 / 3, 0.06)):
+        if abs(value - at) <= room:
+            return name
+    return None
+
+
+def aif_critique(path=None, frame=None, width=320):
+    """Judge the composition of the camera's picture at frame: the picture in path, else a
+    small render. Returns lines; the first has the score."""
+    import os
+    import tempfile
+    import numpy as np
+    scene = bpy.context.scene
+    camera = scene.camera
+    if camera is None:
+        raise RuntimeError("no camera: make one with camera(...)")
+    now = scene.frame_current
+    frame = now if frame is None else int(frame)
+    temp = None
+    try:
+        if frame != now:
+            scene.frame_set(frame)
+        if path is None:
+            temp = os.path.join(tempfile.mkdtemp(prefix="aif-critique-"), "look.png")
+            aif_look(temp, width=width, frame=frame)
+        px = aif_pixels(os.path.abspath(path or temp))[:, :, :3]
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        subjects = _subjects(scene, depsgraph)
+        box = _critique_box(scene, camera, subjects) if subjects else None
+        # Where the subjects go: their box a few frames on (or back, at the end).
+        later = None
+        if box and scene.frame_end > scene.frame_start:
+            other = frame + 4 if frame + 4 <= scene.frame_end else frame - 4
+            if scene.frame_start <= other <= scene.frame_end:
+                scene.frame_set(other)
+                later = (other, _critique_box(scene, camera, subjects))
+                scene.frame_set(frame)
+        right = camera.matrix_world.to_3x3().col[0].normalized()
+    finally:
+        if scene.frame_current != now:
+            scene.frame_set(now)
+        if temp:
+            with contextlib.suppress(OSError):
+                os.remove(temp)
+                os.rmdir(os.path.dirname(temp))
+    height, wide = px.shape[:2]
+    luma = px @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    found = []  # (sign, key, text)
+    if box is None:
+        found.append(("-", "small", "nothing in the picture: no subject in front of the camera; "
+                                    "frame() them"))
+    else:
+        left, right_edge, bottom, top = box
+        share = (right_edge - left) * (top - bottom)
+        cut = [side for side, edge in (("left", left <= 0.0), ("right", right_edge >= 1.0),
+                                       ("bottom", bottom <= 0.0), ("top", top >= 1.0)) if edge]
+        if share < 0.04:
+            found.append(("-", "small", "the subjects fill {:s}% of the picture: frame() them or "
+                          "a longer lens".format(_num(100 * share))))
+        elif share > 0.85 or len(cut) >= 2:
+            found.append(("-", "cramped", "the subjects fill {:s}%{:s}: frame(margin=0.15)".format(
+                _num(100 * share), ", cut at " + " and ".join(cut) if cut else "")))
+        else:
+            found.append(("+", "size", "the subjects fill {:s}% of the picture{:s}".format(
+                _num(100 * share), ", cut at the " + cut[0] if cut else "")))
+        cx, cy = (left + right_edge) / 2, (bottom + top) / 2
+        x_at, y_at = _critique_thirds(cx), _critique_thirds(cy)
+        where = "x {:s}, y {:s}".format(_num(cx), _num(cy))
+        if x_at == "center" and y_at in ("center", None) and share < 0.6:
+            found.append(("~", "placement", "centered ({:s}): calm and symmetric; on a third "
+                          "(x 0.33 or 0.67) it reads livelier".format(where)))
+        elif x_at or share >= 0.6:
+            found.append(("+", "placement", "the subjects sit {:s}{:s}".format(
+                where, " on a third" if x_at == "third" else "")))
+        else:
+            found.append(("-", "placement", "the subjects sit at {:s}: neither centered nor on a "
+                          "third (x 0.33 or 0.67); aim the camera or move them".format(where)))
+        if top >= 0.98 and bottom > 0.2:
+            found.append(("-", "headroom", "no headroom: the top touches the edge while {:s}% "
+                          "below is empty; aim the camera higher".format(_num(100 * bottom))))
+        elif 1 - top > 0.5 and cy < 0.35:
+            found.append(("-", "sky", "{:s}% of the picture is above the subjects: aim lower or "
+                          "frame()".format(_num(100 * (1 - top)))))
+        if later and later[1]:
+            moved = (later[1][0] + later[1][1]) / 2 - cx
+            if later[0] < frame:
+                moved = -moved
+            ahead = 1 - right_edge if moved > 0 else left
+            if abs(moved) > 0.01 and ahead < 0.15:
+                found.append(("-", "room", "no room ahead: the subjects move {:s} but {:s}% is "
+                              "left in front of them; leave space where they go".format(
+                                  "right" if moved > 0 else "left", _num(100 * ahead))))
+        # Separation: the subjects against the rest of the picture.
+        rows = slice(int((1 - top) * height), max(int((1 - bottom) * height),
+                                                  int((1 - top) * height) + 1))
+        cols = slice(int(left * wide), max(int(right_edge * wide), int(left * wide) + 1))
+        inside = np.zeros(luma.shape, dtype=bool)
+        inside[rows, cols] = True
+        lit = float(luma[inside].mean())
+        if share > 0.5 or lit < 0.1:
+            pass  # Most of the picture, or too dark: inside and around say little.
+        elif inside.any() and (~inside).any():
+            a, b = float(luma[inside].mean()), float(luma[~inside].mean())
+            hue = float(np.abs(px[inside].mean(axis=0) - px[~inside].mean(axis=0)).max())
+            if abs(a - b) < 0.05 and hue < 0.08:
+                found.append(("-", "separation", "the subjects ({:s}) hardly stand out from "
+                              "around them ({:s}): a rim light, a darker background or a color "
+                              "that differs".format(_num(a), _num(b))))
+            else:
+                found.append(("+", "separation", "subjects {:s}, around them {:s}".format(
+                    _num(a), _num(b))))
+    roll = math.degrees(math.asin(max(-1.0, min(1.0, right.z))))
+    if 1.0 < abs(roll) < 45.0:
+        found.append(("-", "tilted", "the horizon leans {:s} degrees: aim() the camera again "
+                      "for a level picture".format(_num(roll))))
+    # Exposure is judged on the subjects: a dark background is low key, no fault.
+    mean = float(luma.mean())
+    white = float((px.min(axis=2) > 0.98).mean())
+    lit = lit if box is not None else mean
+    if lit < 0.1:
+        found.append(("-", "dark", "dark: the subjects {:s}, the picture {:s}; more light on "
+                      "them, or exposure()".format(_num(lit), _num(mean))))
+    elif white > 0.05 or lit > 0.85:
+        found.append(("-", "bright", "bright: {:s}% clipped white, the subjects {:s}; less "
+                      "light, or exposure()".format(_num(100 * white), _num(lit))))
+    else:
+        found.append(("+", "exposure", "subjects {:s}, the picture {:s}, {:s}% clipped".format(
+            _num(lit), _num(mean), _num(100 * white))))
+        if mean < 0.12:
+            found.append(("~", "low key", "low key: a dark picture with lit subjects"))
+    # Balance: where the detail is, by clear changes from pixel to pixel (not render noise).
+    edges = np.abs(np.diff(luma, axis=1))[:-1, :] + np.abs(np.diff(luma, axis=0))[:, :-1]
+    edges = edges * (edges > 0.03)
+    if float(edges.sum()) > 0:
+        weight_x = float((edges.sum(axis=0) * np.linspace(0, 1, edges.shape[1])).sum() /
+                         edges.sum())
+        if abs(weight_x - 0.5) > 0.22:
+            found.append(("-", "balance", "the detail sits on the {:s} (x {:s}), the other side "
+                          "is empty: move the camera or add something there".format(
+                              "left" if weight_x < 0.5 else "right", _num(weight_x))))
+    score = max(1, 10 - sum(_CRITIQUE_WEIGHTS.get(key, 1) for sign, key, _t in found
+                            if sign == "-"))
+    fixes = sum(1 for sign, _k, _t in found if sign == "-")
+    head = "composition {:d}/10 at frame {:d} ({:d}x{:d}): {:s}".format(
+        score, frame, wide, height, "{:d} to fix".format(fixes) if fixes else "nothing to fix")
+    order = {"-": 0, "~": 1, "+": 2}
+    return [head] + ["{:s} {:s}".format(sign, text)
+                     for sign, _k, text in sorted(found, key=lambda f: order[f[0]])]
 
 
 def aif_imgstats(path):
