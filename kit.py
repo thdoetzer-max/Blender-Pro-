@@ -3820,6 +3820,20 @@ def _auto_engine():
 _DRAWN = ('BLENDER_WORKBENCH', 'BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT')
 # The engines Cycles stood in for, each said once to the agent.
 _STOOD_IN = set()
+# Set once a render failed for want of a GPU context, where Blender opens it with the first
+# picture (no gpu.init: Blender 4.x).
+_NO_CONTEXT = []
+
+
+def _drawing_fails(scene):
+    """True where a render with the scene's engine needs a GPU this Blender does not have."""
+    if scene.render.engine not in _DRAWN:
+        return False
+    if _gpu_off() or _NO_CONTEXT:
+        return True
+    import gpu as gpu_module
+    # Without gpu.init the context opens with the first picture: before it, none is known.
+    return hasattr(gpu_module, "init") and _gpu_device() is None
 
 
 @contextlib.contextmanager
@@ -3831,7 +3845,7 @@ def _stand_in(scene):
     emission override, one sample. Workbench shaded (look --fast, --shading) and EEVEE render
     the scene's materials and lights at low samples: the layout, not the Workbench look."""
     engine = scene.render.engine
-    if engine not in _DRAWN or _gpu_device() is not None:
+    if not _drawing_fails(scene):
         yield
         return
     import _cycles
@@ -3881,8 +3895,22 @@ def _stand_in(scene):
 
 def _render_still():
     """bpy.ops.render.render(write_still=True) of the scene, Cycles standing in for an engine
-    that needs a GPU where this Blender has none (_stand_in)."""
-    with _stand_in(bpy.context.scene):
+    that needs a GPU where this Blender has none (_stand_in). Where the context opens with the
+    first picture, a render that fails without one is done again by Cycles."""
+    scene = bpy.context.scene
+    try:
+        with _stand_in(scene):
+            bpy.ops.render.render(write_still=True)
+        return
+    except RuntimeError as ex:
+        import gpu as gpu_module
+        words = ("gpu", "context", "opengl", "egl", "vulkan", "metal", "display", "shader")
+        if (scene.render.engine not in _DRAWN or _NO_CONTEXT or hasattr(gpu_module, "init")
+                or _gpu_device() is not None or
+                not any(word in str(ex).lower() for word in words)):
+            raise
+    _NO_CONTEXT.append(True)
+    with _stand_in(scene):
         bpy.ops.render.render(write_still=True)
 
 

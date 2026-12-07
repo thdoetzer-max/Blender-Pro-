@@ -725,7 +725,9 @@ def init_folder(directory, force, out):
         return 1
     there = [name for name in files if os.path.exists(os.path.join(directory, name))]
     if there and not force:
-        out("There already: {:s}; init --force replaces them".format(" ".join(there)),
+        # With / on Windows too: the names as CLAUDE.md and help write them.
+        out("There already: {:s}; init --force replaces them".format(
+            " ".join(name.replace(os.sep, "/") for name in there)),
             sys.stderr)
         return 1
     for name, text in files.items():
@@ -1848,8 +1850,10 @@ def frame_count(directory):
 def command(args, blender, out, stdin):
     """Run one command. Returns (exit code, characters of code read from a file or stdin)."""
     name = args.command
-    # What Blender prints by itself ("Info: Saved ...") is of no use to the agent.
+    # What Blender prints by itself ("Info: Saved ...") is of no use to the agent. What the
+    # helpers say on stderr is ("no GPU drawing ..."), and counted.
     blender.output = lambda text: None
+    blender.output_error = lambda text: out(text, sys.stderr)
     if name in ("help", "recipe"):
         # Printed already, Blender or not: here it is only counted.
         return args.help_exit, 0
