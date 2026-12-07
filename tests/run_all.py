@@ -1,0 +1,51 @@
+"""Runs every test that works without a person, one after the other, and sums them up.
+
+    python3 tests/run_all.py [BLENDER]      # BLENDER as for the single tests, or $AIF_BLENDER
+
+A test file is one line in the summary: its checks, how many failed, how long it took.
+The exit code is 1 when anything failed.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TESTS = ["test_channel.py", "test_session.py", "test_kit.py", "test_qc.py"]
+
+
+def main():
+    args = sys.argv[1:]
+    rows = []
+    failed = False
+    for name in TESTS:
+        path = os.path.join(HERE, name)
+        if not os.path.exists(path):
+            continue
+        start = time.monotonic()
+        process = subprocess.run([sys.executable, path, *args], capture_output=True, text=True)
+        seconds = time.monotonic() - start
+        out = process.stdout + process.stderr
+        passed = len(re.findall(r"^ok    ", out, re.M))
+        fails = re.findall(r"^FAIL  (.*)$", out, re.M)
+        skipped = re.search(r"^skipped: (.*)$", out, re.M)
+        if skipped:
+            status = "skipped (" + skipped.group(1) + ")"
+        elif process.returncode == 0 and not fails and "all passed" in out:
+            status = "all passed"
+        else:
+            failed = True
+            status = "FAILED, exit {:d}".format(process.returncode)
+            print(out[-3000:])
+        rows.append((name, passed, len(fails), seconds, status))
+        print("{:<18s} {:3d} ok {:2d} failed {:6.1f} s  {:s}".format(
+            name, passed, len(fails), seconds, status), flush=True)
+    total = sum(row[1] for row in rows)
+    print("{:d} checks passed in {:d} files, {:s}".format(
+        total, len(rows), "something FAILED" if failed else "nothing failed"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
