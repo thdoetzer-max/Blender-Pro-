@@ -57,7 +57,8 @@ preview FILE [--count 8] (frames of the animation in one fast picture) |
 render DIR [--every N] [--missing] | video DIR FILE | sheet DIR FILE |
 check [DIR] [--video FILE] | save FILE | checkpoint [NAME] | restore NAME |
 reset (forget your variables) | stats [--reset].
-run stops code after --timeout S (600, 0: never).
+run stops code after --timeout S (100, 0: never). restore finds a crashed Blender's
+checkpoints too (listed as old:NAME).
 check prints only problems: E must be fixed, W is a hint.
 """
 

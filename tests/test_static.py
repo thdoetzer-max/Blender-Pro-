@@ -30,7 +30,9 @@ def main():
     both = sorted(top_level_names("kit.py") & top_level_names("qc.py"))
     check("kit.py and qc.py define no name twice, qc.py would replace the one of kit.py",
           not both, ", ".join(both))
-    for name in ("client.py", "server.py", "kit.py", "qc.py", "noui.py"):
+    tests = sorted("tests/" + name for name in os.listdir(os.path.join(ROOT, "tests"))
+                   if name.endswith(".py"))
+    for name in ["client.py", "server.py", "kit.py", "qc.py", "noui.py"] + tests:
         with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
             source = fh.read()
         try:
@@ -40,6 +42,12 @@ def main():
             ok = False
             print(ex)
         check("{:s} compiles".format(name), ok)
+    # Every test file is run by run_all.py, so a test nobody runs is a test that proves nothing.
+    import run_all
+    files = set(name for name in os.listdir(HERE) if name.startswith("test_") and name.endswith(".py"))
+    check("run_all.py runs every test file", files == set(run_all.TESTS),
+          "not run: %s, missing: %s" % (sorted(files - set(run_all.TESTS)),
+                                        sorted(set(run_all.TESTS) - files)))
     return finish()
 
 

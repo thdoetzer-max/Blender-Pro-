@@ -27,8 +27,11 @@ else uses it. You see the scene only through the commands below.
 ## Rules
 
 - Everything you make goes into `out/`.
-- `run` stops code after 600 s (`--timeout S`, 0 = no limit). A stopped step leaves Blender
-  usable, the scene as far as the code got.
+- `run` stops code after 100 s (`--timeout S`, 0 = no limit), before your tool gives up at
+  120 s. A stopped step leaves Blender usable, the scene as far as the code got.
+- A command your tool killed stops its step (a render between frames); the next command says
+  `previous step stopped: ...`. Continue a render with `render DIR --missing`.
+- Blender crashed: `start` names the checkpoints to `restore NAME` and its output file.
 - Do not call operators that open a dialog or wait for mouse or keys. There is no window.
 - Do not `stop` Blender unless the user asks.
 - Stale variables after a long session: `reset` (keeps the helpers). `ping` shows `rss_mb`;
