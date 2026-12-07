@@ -1,8 +1,8 @@
 """Tests for the quality gate (qc.py) and the token-saving commands of client.py.
 
-    python3 test_qc.py /path/to/Blender.app/Contents/MacOS/Blender
+    python3 tests/test_qc.py /path/to/blender       # or a Python with the bpy module
 
-Starts one AI-first Blender with a session directory of its own and drives it through
+Starts one headless AI-first Blender with a session directory of its own and drives it through
 client.py, the way an agent does. Two clean scenes of different style have to pass without a
 single finding. Then one defect after the other is planted, and each has to be found under its
 own name, with nothing else reported that is not part of the planted defect.
@@ -17,8 +17,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from harness import blender_path, check, finish, start, stop  # noqa: E402
 import client  # noqa: E402
-from test_ai_first import check, exited, failures, start  # noqa: E402
 
 NEW_FILE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 
@@ -119,8 +119,8 @@ def cli(*argv, stdin=None):
     return code, out.getvalue() + err.getvalue()
 
 
-def run(code, label="Test"):
-    exit_code, text = cli("run", "-l", label, "-c", code)
+def run(code, _what=""):
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         raise RuntimeError(text)
     return text
@@ -139,7 +139,7 @@ def expect(name, result, code, findings):
 def test_client(directory):
     os.chdir(directory)
     trace = ('Traceback (most recent call last):\n'
-             '  File "/x/scripts/startup/bl_ai_first.py", line 282, in _handle\n'
+             '  File "/x/server.py", line 282, in _handle\n'
              '    exec(code_compiled, namespace)\n'
              '    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^\n'
              '  File "<ai-first>", line 4, in <module>\n'
@@ -151,32 +151,32 @@ def test_client(directory):
     text = client.cap("a" * 5000)
     check("long output is cut to its start and end", len(text) < 1700 and "3500 characters" in text)
 
-    code, text = cli("run", "-l", "Make a mistake", "-c", "x = 1\nadd('torus', None)")
+    code, text = cli("run", "-c", "x = 1\nadd('teapot', None)")
     check("a mistake in the code comes back short, with the line of the agent",
-          code == 1 and re.fullmatch(
-              r"line 2 of your code\nline \d+ of kit\.py in add\nKeyError: 'torus'\n", text),
+          code == 1 and re.fullmatch(r"line 2 of your code\nline \d+ of kit\.py in add\n"
+                                     r"ValueError: no kind 'teapot', kinds: [a-z ]+\n", text),
           text.strip().replace("\n", " | "))
-    run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_scene = 7")
-    code, text = cli("run", "-l", "Use a helper", "-c",
+    run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_summary = 7")
+    code, text = cli("run", "--quiet", "-c",
                      "result = toon('Shadow Test', '#ffffff', '#000000').name")
     check("variables of the agent named like helpers do not break the other helpers",
           code == 0 and text == '"Shadow Test"\n', text.strip())
     code, text = cli("scene")
     check("nor the commands of the client", code == 0 and text.startswith("frames "),
           text.split("\n")[0])
-    code, text = cli("run", "-l", "Use a lost helper", "-c", "flat('Lost', '#ffffff')")
+    code, text = cli("run", "-c", "flat('Lost', '#ffffff')")
     check("the helper the agent overwrote is its own variable now",
           code == 1 and "line 1 of your code" in text and "not callable" in text,
           text.strip().replace("\n", " | "))
-    run("for name in ('col', 'key', 'material', 'camera', 'flat', 'aif_scene'):\n"
+    run("for name in ('col', 'key', 'material', 'camera', 'flat', 'aif_summary'):\n"
         "    globals()[name] = _aif[name]")
-    code, text = cli("run", "-l", "Use the helper again", "-c",
+    code, text = cli("run", "--quiet", "-c",
                      "result = flat('Back', '#ffffff').name")
     check("and it can get the helper back", code == 0 and text == '"Back"\n', text.strip())
     code, text = cli("save", "quiet.blend")
     check("what Blender prints by itself is not passed on to the agent",
           code == 0 and text == "" and os.path.getsize("quiet.blend") > 1000, repr(text))
-    code, text = cli("run", "-l", "Print a lot", "-c", "print('z' * 9000)\nresult = {'a': [1, 2]}")
+    code, text = cli("run", "-c", "print('z' * 9000)\nresult = {'a': [1, 2]}")
     check("long printed text is cut, the result is compact",
           code == 0 and len(text) < 1700 and text.endswith('{"a":[1,2]}\n'), "%d characters" % len(text))
 
@@ -281,9 +281,8 @@ def test_gate(directory):
            gate("toon", "--video", "short.mp4"), 1, ["E video-frames"])
     run("aif_encode({!r}, {!r}, fps=12)".format(os.path.join(work, "toon"), os.path.join(work, "slow.mp4")))
     expect("the video runs at half the speed", gate("toon", "--video", "slow.mp4"), 1, ["E video-rate"])
-    run("render = bpy.context.scene.render\nrender.resolution_x, render.resolution_y = 160, 90\n"
-        "aif_encode({!r}, {!r})\nrender.resolution_x, render.resolution_y = 320, 180".format(
-            os.path.join(work, "toon"), os.path.join(work, "small.mp4")))
+    # A video has the size of its frames: the frames in half the size make it.
+    cli("video", "tiny", "small.mp4")
     expect("the video is smaller than the frames", gate("toon", "--video", "small.mp4"), 1, ["E video-size"])
     expect("the video shows another scene than the frames",
            gate("toon", "--video", "studio.mp4"), 1, ["E video-content"])
@@ -298,25 +297,18 @@ def test_gate(directory):
 
 
 def main():
-    blender = os.path.abspath(sys.argv[1])
+    blender = blender_path()
     with tempfile.TemporaryDirectory() as directory:
         os.chmod(directory, 0o700)
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
-        process, _path, _session = start(blender, directory)
+        process, _session = start(blender, directory)
         try:
             test_client(directory)
             test_gate(directory)
         finally:
             os.chdir(HERE)
-            try:
-                client.Blender(pid=process.pid).request(
-                    type="exec", code="bpy.ops.wm.quit_blender()", label="Quit", undo=False)
-            except (client.BlenderError, OSError, ValueError, RuntimeError):
-                pass
-            if not exited(process, 20):
-                process.kill()
-    print("%d failed" % len(failures) if failures else "all passed")
-    return 1 if failures else 0
+            stop(process)
+    return finish()
 
 
 if __name__ == "__main__":

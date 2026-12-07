@@ -1,0 +1,1808 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+The channel of a headless Blender that only an AI agent operates. No window, no people.
+
+Start::
+
+   blender -b --factory-startup --python server.py
+   python3 server.py                  # with the bpy module from PyPI
+
+or let the agent do it: ``python3 client.py start``.
+
+A TCP server on the loopback interface runs Python code on the main thread of Blender.
+Every request needs the token from the session file, which only the current user can read.
+Requests of several clients run one after the other.
+
+Request, one JSON object per line::
+
+   {"token": "...", "type": "exec", "code": "...", "timeout": 600, "cwd": "/work"}
+
+Response, one JSON object per line::
+
+   {"ok": true, "stdout": "...", "stderr": "...", "result": ..., "ms": 12.3}
+
+The code runs in a namespace that is kept between requests, in the directory ``"cwd"`` (the one
+of the client, so relative paths mean the same to both). The value of the variable ``result``
+is sent back. Code that is a single expression sends its value, like a REPL: nothing for None
+and for the ``{'FINISHED'}`` of an operator. Results are plain JSON: vectors, matrices and
+arrays of Blender become lists, sets sorted lists, floats keep 6 significant digits. A result
+longer than ``RESULT_SIZE_MAX`` is left out, a line in ``"stderr"`` says so. ``"stderr"`` (only
+there when not empty) has what the code wrote to stderr and the warnings of its own lines.
+
+Code that fails answers ``{"ok": false, "error": "<its trace>"}``. When its fix is known (a name of
+Blender 4.x that 5.x lacks, an operator whose poll failed), or names come close to a wrong key,
+attribute or operator, at most two short lines at the end of the trace say so (``hint: ...``,
+``close: ...``).
+
+Code that runs longer than ``"timeout"`` seconds is stopped with an error, so a runaway loop does
+not cost the scene (no limit when it is missing or 0). With ``"kit": VERSION`` the code runs only
+when the helper kit of client.py is loaded in that version, else the error is ``KIT_MISSING``.
+
+``"step": true`` makes the code a step of the agent (``client.py run``): Blender's own undo
+history keeps the scene after it, so ``_aif["_undo"](N)`` (``client.py undo N``) can go back.
+``"changes"`` of the answer says in one line what it added, removed and moved, unless
+``"quiet"``. With ``"atomic"`` a step that fails or is stopped leaves the scene as it was before
+it, ``"rollback"`` of the answer says so.
+
+A client that hangs up before its answer (killed by the time limit of the agent's tool, say) has its
+code stopped like a timeout, or not run at all while it still waits: nobody reads that answer, and
+the next request must not wait behind it. The next answer has a ``"note"`` that says so.
+Blender may swallow that stop in a long call into C, as a render. So helpers of the kit that make
+many such calls (a render of many frames) ask ``_cancelled()`` between them: before each step the
+server puts its own in the namespace of the kit, ``_aif["_cancelled"]``.
+
+``"type": "ping"`` returns the state, ``"type": "reset"`` forgets the variables of the agent
+(bpy and the helper kit stay), ``"type": "quit"`` ends Blender after the answer. SIGTERM ends it
+like a quit request, also while code runs.
+
+Environment variables:
+
+- ``BLENDER_AI_FIRST_DIR``: directory for the session files (``~/.blender-ai-first``).
+- ``BLENDER_AI_FIRST_PORT``: port of the channel (9977, any free port if it is in use).
+"""
+
+import bpy
+
+PORT_DEFAULT = 9977
+REQUEST_SIZE_MAX = 16 * 1024 * 1024
+# Characters of JSON. A longer result would flood the context of the agent, it is left out.
+RESULT_SIZE_MAX = 100000
+# The file name of the agent's code in tracebacks and warnings, client.py looks for it.
+CODE_NAME = "<ai-first>"
+# The answer to code that needs the helper kit when it is not loaded, client.py loads it then.
+KIT_MISSING = "aif-kit-missing"
+# Undo steps Blender keeps, two per step of the agent (before and after it): about 50 steps that
+# `undo` can go back, queries included. Blender shares the data a step did not change with the
+# steps before: an undo step that changed nothing costs about 0.1 MB in a scene of 2000 objects.
+UNDO_STEPS = 100
+# The name of an undo step that keeps the scene after a step of the agent, then its number.
+# `undo` counts only these, Blender's own and the other ones of server.py are passed over.
+UNDO_STEP = "aif step "
+# Names in the line on what a step changed, more are counted.
+CHANGES_NAMES_MAX = 4
+
+
+class _State:
+    __slots__ = (
+        "clean",
+        "closed",
+        "home",
+        "jobs",
+        "lock",
+        "namespace",
+        "note",
+        "port",
+        "pushes",
+        "quit",
+        "running",
+        "session_path",
+        "socket",
+        "started",
+        "token",
+    )
+
+    def __init__(self):
+        import queue
+        import threading
+        import time
+
+        # The undo step after the last step of the agent while nothing else ran since: the scene
+        # is still that one, `undo` starts from it. None once code ran that is no step.
+        self.clean = None
+        # Set when the channel is closed, requests are not accepted anymore.
+        self.closed = False
+        # The directory Blender started in. Requests without "cwd" run there.
+        self.home = None
+        self.jobs = queue.Queue()
+        # For "left" and "watchdog" of a job, which a connection and the main thread both use.
+        self.lock = threading.Lock()
+        self.namespace = {}
+        # One line for the next answer: the step before was stopped, its client had left.
+        self.note = ""
+        self.port = 0
+        # Undo steps pushed so far, each is named after its number.
+        self.pushes = 0
+        # Set by a quit request or SIGTERM, Blender ends once the answer is sent.
+        self.quit = False
+        # The job that runs on the main thread now, None in between.
+        self.running = None
+        self.session_path = ""
+        self.socket = None
+        self.started = time.monotonic()
+        self.token = ""
+
+
+_state = None
+
+
+# -----------------------------------------------------------------------------
+# Running requests (main thread)
+
+def _memory_mb():
+    """Resident memory of Blender now, in MB. The peak where /proc is missing, None on Windows."""
+    import os
+    import sys
+
+    try:
+        with open("/proc/self/statm", "rb") as fh:
+            return round(int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import resource
+    except ImportError:
+        return None
+    # Kilobytes on Linux, bytes on macOS.
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / (1048576 if sys.platform == "darwin" else 1024))
+
+
+def _status():
+    import os
+    import time
+
+    return {
+        "blender": bpy.app.version_string,
+        "file": bpy.data.filepath,
+        "pid": os.getpid(),
+        # Growing from step to step: data that is never removed, or a leak.
+        "rss_mb": _memory_mb(),
+        "up_s": round(time.monotonic() - _state.started),
+    }
+
+
+class _Timeout(BaseException):
+    """
+    Stops code that runs longer than the timeout of its request. Not an ``Exception``,
+    so ``except Exception`` in that code does not catch it.
+    """
+
+
+class _ClientLeft(BaseException):
+    """
+    Stops code whose client hung up, like `_Timeout`: nobody waits for its answer anymore.
+    """
+
+
+class _Terminate(BaseException):
+    """
+    Raised by SIGTERM. Stops the code that runs, then Blender ends like after a quit request.
+    """
+
+
+class _Watchdog:
+    """
+    Raises `_Timeout` in the thread that creates it once ``seconds`` have passed (never for 0),
+    or the exception given to `fire` by another thread, unless `stop` was called before.
+    Only the first of them is sent.
+
+    Python checks for this exception between its own instructions only. A long call into C
+    (a render, a bake, ``time.sleep``) can not be interrupted, the exception arrives when that
+    call returns and Python runs again. Code that must not wait for that asks `_cancelled`.
+    """
+    __slots__ = (
+        "fired",
+        "ident",
+        "lock",
+        "noticed",
+        "running",
+        "set_async_exc",
+        "timer",
+    )
+
+    def __init__(self, seconds):
+        import ctypes
+        import threading
+
+        # Prepared here, so `stop` runs as little Python as possible.
+        self.ident = ctypes.c_ulong(threading.get_ident())
+        self.set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        # Checking `running` and sending the exception are one step under the lock,
+        # so the exception is never sent after `stop`.
+        self.lock = threading.Lock()
+        self.running = True
+        # The class of the exception once it was sent.
+        self.fired = None
+        # Set once the code asked `_cancelled` and learned that it has to end.
+        self.noticed = False
+        self.timer = None
+        if 0.0 < seconds < threading.TIMEOUT_MAX:
+            self.timer = threading.Timer(seconds, self.fire, (_Timeout,))
+            self.timer.daemon = True
+            self.timer.start()
+
+    def fire(self, exception):
+        """
+        Stop the code with the class ``exception``, from any thread. Nothing once it ended.
+        """
+        import ctypes
+
+        with self.lock:
+            if self.running and self.fired is None:
+                self.fired = exception
+                self.set_async_exc(self.ident, ctypes.py_object(exception))
+
+    def stop(self):
+        """
+        Call right after the code ended. No exception arrives after this.
+        """
+        with self.lock:
+            self.running = False
+            if self.fired is not None:
+                # Sent but maybe not raised yet, the code ended in between.
+                # Take it back, it must not hit Blender's own code later.
+                self.set_async_exc(self.ident, None)
+        if self.timer is not None:
+            self.timer.cancel()
+
+
+def _cancelled():
+    """
+    ``_cancelled()`` of the kit (``_aif["_cancelled"]``): True once the step that runs has to end,
+    its time is up or its client hung up. For helpers that Python can not stop half way, as a
+    render of many frames, whose stop Blender may swallow: they ask between frames and end once it
+    is True. The step then counts as stopped (timeout or client left), whatever they return or
+    raise.
+    """
+    job = _state.running if _state is not None else None
+    watchdog = job["watchdog"] if job is not None else None
+    if watchdog is None or watchdog.fired is None:
+        return False
+    watchdog.noticed = True
+    return True
+
+
+def _watch(watchdog):
+    """
+    Let `_client_left` stop the job that runs with ``watchdog``, once its client hung up.
+    """
+    job = _state.running if _state is not None else None
+    if job is None:
+        return
+    with _state.lock:
+        job["watchdog"] = watchdog
+        left = job["left"] is not None
+    if left:
+        # It hung up before its code began.
+        watchdog.fire(_ClientLeft)
+
+
+def _client_left(state, job):
+    """
+    The client of the job hung up (connection thread). Its code is stopped when it runs, it is
+    not run when it waits.
+    """
+    import time
+
+    with state.lock:
+        job["left"] = time.monotonic()
+        watchdog = job["watchdog"]
+    if watchdog is not None:
+        watchdog.fire(_ClientLeft)
+
+
+def _compile(code):
+    """
+    Code that is a single expression is compiled to give its value, all other code gives None.
+    """
+    try:
+        return compile(code, CODE_NAME, "eval")
+    except SyntaxError:
+        pass
+    # Outside of the except block: a mistake in the code is reported alone, without the one above.
+    return compile(code, CODE_NAME, "exec")
+
+
+def _exec(code_compiled, namespace, timeout):
+    """
+    Run the code, stopped by `_Timeout` after ``timeout`` seconds (0 for no limit), or by
+    `_ClientLeft` once its client hung up. Returns the value of an expression.
+    """
+    watchdog = _Watchdog(timeout)
+    value = None
+    try:
+        _watch(watchdog)
+        value = eval(code_compiled, namespace)
+    except (Exception, _Timeout, _ClientLeft):
+        if not watchdog.noticed:
+            raise
+    finally:
+        watchdog.stop()
+    if watchdog.noticed:
+        # It ended early, also with an error of its own, because `_cancelled` told it to:
+        # stopped all the same. Raised here, so the trace has no other error in it.
+        raise watchdog.fired
+    return value
+
+
+def _float(number):
+    """
+    6 significant digits: 0.30000000000000004 is 0.3, the float32 1.0000001 is 1.0, -0.0 is 0.0.
+    """
+    return float("{:.6g}".format(number)) + 0.0
+
+
+def _floats(values):
+    """
+    The parts of a vector of mathutils. It computes in float32: a part below a millionth of the
+    largest is noise of that math (cos(90 degrees) is -4.37114e-08), it becomes 0.
+    """
+    values = [float(value) for value in values]
+    noise = max(map(abs, values), default=0.0) * 1e-6
+    return [0.0 if abs(value) < noise else _float(value) for value in values]
+
+
+def _repr(value):
+    try:
+        return repr(value)
+    except Exception:
+        return "<{:s}>".format(type(value).__name__)
+
+
+def _sorted(values):
+    try:
+        return sorted(values)
+    except TypeError:
+        return sorted(values, key=_repr)
+
+
+def _plain(value):
+    """
+    The value as JSON data the agent can use, with short floats. Data of Blender is its path
+    (``bpy.data.objects['Box']``), other objects their ``repr``.
+    """
+    import json
+    import idprop.types
+    import mathutils
+
+    arrays = (list, tuple, bpy.types.bpy_prop_array, idprop.types.IDPropertyArray)
+    vectors = (mathutils.Vector, mathutils.Euler, mathutils.Quaternion, mathutils.Color)
+
+    def key(name):
+        name = plain(name, 1)
+        return name if isinstance(name, str) else json.dumps(name)
+
+    def plain(value, depth):
+        if value is None or isinstance(value, (bool, int, str)):
+            return value
+        if isinstance(value, float):
+            return _float(value)
+        if depth > 32:
+            return _repr(value)
+        depth += 1
+        if isinstance(value, arrays):
+            return [plain(item, depth) for item in value]
+        if isinstance(value, dict):
+            return {key(name): plain(item, depth) for name, item in value.items()}
+        if isinstance(value, (set, frozenset)):
+            return [plain(item, depth) for item in _sorted(value)]
+        if isinstance(value, vectors):
+            return _floats(value)
+        if isinstance(value, mathutils.Matrix):
+            # A column is an axis or the move, its parts are of one size, the rows mix them.
+            return [list(row) for row in zip(*(_floats(column) for column in value.col))]
+        if isinstance(value, idprop.types.IDPropertyGroup):
+            return plain(value.to_dict(), depth)
+        if type(value).__module__ == "numpy" and hasattr(value, "tolist"):
+            return plain(value.tolist(), depth)
+        return _repr(value)
+
+    return plain(value, 0)
+
+
+def _result(value):
+    """
+    (the value as plain JSON data, "") or (None, the line that says why it is not sent).
+    """
+    import json
+
+    try:
+        value = _plain(value)
+        size = len(json.dumps(value, separators=(",", ":")))
+    except Exception as ex:
+        # Data removed by the code, or an int of more than 4300 digits.
+        return None, "result not sent: {:s}: {!s}\n".format(type(ex).__name__, ex)
+    if size > RESULT_SIZE_MAX:
+        return None, (
+            "result not sent: {:d} characters of JSON, more than {:d}. "
+            "Return a summary, or write it to a file\n"
+        ).format(size, RESULT_SIZE_MAX)
+    return value, ""
+
+
+def _warnings_to(stderr, log):
+    """
+    ``showwarning`` for the agent's code. A warning about its own lines goes to it, in short and
+    once per step. Every warning also goes to the output of Blender, as without the channel.
+    Those of kit.py and qc.py are not the agent's to fix, they only go there.
+    """
+    import warnings
+
+    seen = set()
+
+    def show(message, category, filename, lineno, file=None, line=None):
+        text = warnings.formatwarning(message, category, filename, lineno, line)
+        if file is not None:
+            file.write(text)
+            return
+        if filename == CODE_NAME and (lineno, category, str(message)) not in seen:
+            seen.add((lineno, category, str(message)))
+            stderr.write("line {:d} of your code: {:s}: {!s}\n".format(
+                lineno, category.__name__, message,
+            ))
+        try:
+            log.write(text)
+        except (OSError, ValueError):
+            # The output of Blender is closed, the agent's answer matters more.
+            pass
+
+    return show
+
+
+def _directory_enter(cwd):
+    """
+    Go to the directory of the client. Returns an error in one line, "" when that worked.
+    """
+    import os
+
+    if cwd is None:
+        return ""
+    try:
+        os.chdir(cwd)
+    except (OSError, TypeError, ValueError) as ex:
+        return "Blender can not work in the directory of the client {!r}: {:s}".format(
+            cwd, getattr(ex, "strerror", None) or str(ex),
+        )
+    return ""
+
+
+def _directory_leave():
+    """
+    Back to the directory Blender started in, so a request without "cwd" runs there.
+    """
+    import os
+
+    if _state.home is not None:
+        try:
+            os.chdir(_state.home)
+        except OSError:
+            # Removed since, the session paths are absolute and do not need it.
+            pass
+
+
+def _namespace_prepare(namespace):
+    namespace.setdefault("__name__", "__ai_first__")
+    namespace.setdefault("bpy", bpy)
+    # In place of the one of kit.py, which says False: the kit was loaded by a request.
+    kit = namespace.get("_aif")
+    if isinstance(kit, dict):
+        kit["_cancelled"] = _cancelled
+        # For `client.py undo`, it needs the variables of the agent and the undo history.
+        kit["_undo"] = _undo
+
+
+def _namespace_reset(namespace):
+    """
+    Forget the variables of the agent. Kept: bpy and the helper kit of client.py, that is
+    ``_aif``, its version ``_aif_kit`` and its helpers, also those the agent had assigned to.
+    """
+    kit = {name: namespace[name] for name in ("_aif", "_aif_kit") if name in namespace}
+    namespace.clear()
+    _namespace_prepare(namespace)
+    helpers = kit.get("_aif")
+    if isinstance(helpers, dict):
+        namespace.update(
+            (name, value) for name, value in helpers.items() if not name.startswith("_")
+        )
+    namespace.update(kit)
+
+
+def _trace_without_last_line():
+    import traceback
+
+    return traceback.format_exc().rstrip("\n").rpartition("\n")[0]
+
+
+def _code_run(request):
+    code = request.get("code")
+    if not isinstance(code, str):
+        return {"ok": False, "error": "The request has no code"}
+    timeout = request.get("timeout") or 0.0
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return {"ok": False, "error": "The timeout is not a number"}
+
+    namespace = _state.namespace
+    _namespace_prepare(namespace)
+    kit = request.get("kit")
+    if kit is not None and namespace.get("_aif_kit") != kit:
+        return {"ok": False, "error": KIT_MISSING}
+    error = _directory_enter(request.get("cwd"))
+    if error:
+        return {"ok": False, "error": error}
+    try:
+        if request.get("step"):
+            return _step(code, namespace, timeout, request)
+        try:
+            return _code_answer(code, namespace, timeout)
+        finally:
+            # It may have changed the scene: `undo` keeps it before it goes back.
+            _state.clean = None
+    finally:
+        _directory_leave()
+
+
+def _context_override():
+    """
+    The largest 3D viewport of the file, so operators that need one can run. Headless Blender
+    has no window on a screen, but the file still holds windows, screens and areas, and many
+    operators (keyframes, view3d, modes) only run with an area of their kind in the context.
+    """
+    wm = bpy.context.window_manager
+    for window in wm.windows:
+        screen = window.screen
+        areas = [area for area in screen.areas if area.type == 'VIEW_3D']
+        if not areas:
+            continue
+        area = max(areas, key=lambda area: area.width * area.height)
+        for region in area.regions:
+            if region.type == 'WINDOW':
+                return {"window": window, "screen": screen, "area": area, "region": region}
+    if wm.windows:
+        return {"window": wm.windows[0]}
+    return {}
+
+
+def _code_answer(code, namespace, timeout):
+    """
+    Run the code, its output and warnings caught. Returns the response.
+    """
+    import contextlib
+    import io
+    import sys
+    import time
+    import traceback
+    import warnings
+
+    namespace.pop("result", None)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    log = sys.stderr
+    error = ""
+    time_start = time.perf_counter()
+    started = time.monotonic()
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with warnings.catch_warnings():
+                # Python hides deprecations outside of __main__, the agent has to learn of them.
+                warnings.simplefilter("default")
+                warnings.showwarning = _warnings_to(stderr, log)
+                with bpy.context.temp_override(**_context_override()):
+                    value = _exec(_compile(code), namespace, timeout)
+    except _Timeout:
+        # The last line would name the class of this module, say what happened instead.
+        error = _trace_without_last_line() + (
+            "\nTimeoutError: stopped after {:g} s; give it more with --timeout S\n".format(timeout)
+        )
+    except _ClientLeft:
+        # Nobody reads this answer. The next one says what happened.
+        job = _state.running
+        left = job["left"] if job is not None and job["left"] is not None else time.monotonic()
+        _state.note = "previous step stopped: its client left after {:.0f} s".format(
+            max(0.0, left - started),
+        )
+        error = _trace_without_last_line() + "\nstopped: the client left\n"
+    except _Terminate:
+        error = _trace_without_last_line() + "\nBlender was ended (SIGTERM) while the code ran\n"
+    except BaseException:
+        # Also `SystemExit`, the code of the agent must not end Blender by accident.
+        error = _hinted(traceback.format_exc(), code)
+    ms = round((time.perf_counter() - time_start) * 1000.0, 1)
+
+    response = {"ok": not error, "stdout": stdout.getvalue(), "ms": ms}
+    if error:
+        response["error"] = error
+    else:
+        result, note = _result(_result_value(namespace, value))
+        if note:
+            stderr.write(note)
+        else:
+            response["result"] = result
+    if stderr.getvalue():
+        response["stderr"] = stderr.getvalue()
+    return response
+
+
+def _result_value(namespace, value):
+    """
+    The variable ``result``, else the value of code that is one expression.
+    """
+    if "result" in namespace:
+        return namespace.pop("result")
+    if isinstance(value, set) and value == {"FINISHED"}:
+        # What an operator returns when it did its work: nothing to say.
+        return None
+    return value
+
+
+# -----------------------------------------------------------------------------
+# Steps of the agent: undo, rollback, what a step changed (main thread)
+#
+# Blender's own undo works headless: an undo step keeps the scene in memory, sharing the data
+# that did not change with the step before. Measured with the bpy module of Blender 5.3: a push
+# takes 0.5 ms in the start scene, 10 ms with 2000 objects; going back one step 3 ms and 100 to
+# 200 ms. A copy of the file per step (save_as_mainfile) would take 25 ms to write and 340 ms to
+# open with 2000 objects, so Blender's undo it is.
+
+class _UndoMirror:
+    """
+    Blender's undo history as this channel made it, for Blender before 5.3: its Python has no
+    ``window_manager.undo_stack``. As that one: ``steps`` (each with ``name`` and ``type``),
+    ``active_index``, ``active``. Only `_undo_push` adds steps, operators that run from Python
+    add none (measured with 5.3, which shows its history). Blender keeps ``undo_steps`` + 1
+    steps, a push after going back drops the ones after, loading a file empties it.
+    """
+
+    class Step:
+        __slots__ = ("name", "type")
+
+        def __init__(self, name, kind):
+            self.name, self.type = name, kind
+
+    def __init__(self):
+        self.steps, self.active_index = [], -1
+
+    @property
+    def active(self):
+        return self.steps[self.active_index] if self.steps else None
+
+    def push(self, name):
+        mode = bpy.context.mode
+        del self.steps[self.active_index + 1:]
+        self.steps.append(self.Step(name, "GLOBAL_UNDO" if mode in ("OBJECT", "POSE") else mode))
+        del self.steps[:max(0, len(self.steps) - bpy.context.preferences.edit.undo_steps - 1)]
+        self.active_index = len(self.steps) - 1
+
+    def back(self):
+        self.active_index -= 1
+
+    def clear(self):
+        self.steps, self.active_index = [], -1
+
+
+_undo_mirror = _UndoMirror()
+
+
+def _undo_stack():
+    """Blender's undo history: its own from 5.3 on (None while empty), else `_undo_mirror`."""
+    if "undo_stack" in bpy.types.WindowManager.bl_rna.properties:
+        return bpy.context.window_manager.undo_stack
+    return _undo_mirror
+
+
+def _undo_back():
+    """One undo step back, in the mirror too."""
+    bpy.ops.ed.undo()
+    if _undo_stack() is _undo_mirror:
+        _undo_mirror.back()
+
+
+def _undo_history():
+    """Blender's undo history, None while it is empty: at the start, after a file was loaded."""
+    stack = _undo_stack()
+    return stack if stack is not None and len(stack.steps) else None
+
+
+def _undo_push(step=False):
+    """
+    Keep the scene as it is now in Blender's undo history, ``step``: after a step of the agent.
+    Returns the name of that undo step, None when Blender can not, without a window.
+    """
+    edit = bpy.context.preferences.edit
+    if edit.undo_steps != UNDO_STEPS:
+        # Blender keeps 32, the queries of the agent are steps too. Again after the agent's code
+        # reset the preferences.
+        edit.undo_steps = UNDO_STEPS
+    _state.pushes += 1
+    name = "{:s}{:d}".format(UNDO_STEP if step else "aif ", _state.pushes)
+    try:
+        with bpy.context.temp_override(**_context_override()):
+            bpy.ops.ed.undo_push(message=name)
+            if _undo_stack() is _undo_mirror:
+                _undo_mirror.push(name)
+    except (RuntimeError, TypeError):
+        return None
+    return name
+
+
+def _step(code, namespace, timeout, request):
+    """
+    Run a step of the agent (``client.py run``), then keep the scene after it in the undo
+    history, also after an error: `_undo` can take it back. An "atomic" step that fails or is
+    stopped is taken back at once. The answer says in "changes" what the step changed.
+    """
+    import sys
+
+    atomic = bool(request.get("atomic"))
+    mark = before = None
+    try:
+        # The scene before the step: an atomic step that fails goes back to it. Blender writes
+        # into an undo step which data changed since the one before (an undo too, a command that
+        # is no step, the step before) and forgets it then. So the one after the step differs
+        # from this one only in what the step did: `undo` sees exactly whether it changed
+        # something. So it is needed right after a step too: two undo steps per step, 1 ms in
+        # all, 20 ms with 2000 objects.
+        # Set again after the step. Not after a rollback: going back leaves marks of its own.
+        _state.clean = None
+        mark = _undo_push()
+        before = _snapshot()
+    except Exception as ex:
+        # Never a reason not to run the step.
+        print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
+    response = _code_answer(code, namespace, timeout)
+    if _state.quit:
+        # SIGTERM stopped it, Blender ends now.
+        return response
+    try:
+        if atomic and not response["ok"]:
+            response["rollback"] = _rollback(mark, namespace)
+            job = _state.running
+            if job is not None and job["left"] is not None and _state.note:
+                # Its client left, the next answer says what became of the step.
+                _state.note += " " + response["rollback"]
+            if response["rollback"].startswith("(rolled back"):
+                return response
+        _state.clean = _undo_push(step=True)
+        if before is not None and not request.get("quiet"):
+            changes = _changes(before, _snapshot())
+            if changes:
+                response["changes"] = changes
+    except Exception as ex:
+        print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
+    return response
+
+
+def _undo_clean():
+    """The name of the undo step the scene still is, after a step of the agent; else None."""
+    stack = _undo_history()
+    if _state.clean is None or stack is None or stack.active is None:
+        return None
+    return _state.clean if stack.active.name == _state.clean else None
+
+
+def _rollback(mark, namespace):
+    """
+    Back to the undo step ``mark``: the scene before an atomic step that failed. Returns the line
+    for the agent, in parentheses.
+    """
+    stack = _undo_history()
+    if mark is None:
+        return "(not rolled back: Blender has no undo history here)"
+    if stack is None or not any(step.name == mark for step in stack.steps):
+        return "(not rolled back: the step loaded a file)"
+    paths = _paths(namespace)
+    # The scene the step left: Blender goes back from an undo step to the one before.
+    _undo_push()
+    try:
+        with bpy.context.temp_override(**_context_override()):
+            for _step_back in range(len(stack.steps)):
+                stack = _undo_stack()
+                if stack.active is None or stack.active.name == mark:
+                    break
+                _undo_back()
+    except RuntimeError as ex:
+        return "(not rolled back: {!s})".format(ex).replace("\n", " ")
+    finally:
+        gone = _repoint(namespace, paths)
+    return "(rolled back{:s})".format(
+        "; variables now invalid: " + ", ".join(gone) if gone else "")
+
+
+def _undo(count=1):
+    """
+    ``client.py undo N``: back N steps of the agent that changed the scene. Steps that changed
+    nothing, as queries, are passed over: going back over one, Blender reloads no data-block,
+    so references to all of them stay valid. Over a change it reloads those that changed. The
+    other undo steps in between (`_step`) are passed over too.
+    Returns [steps taken back, the line for the agent].
+    """
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("undo takes a whole number of 1 or more, not {!r}".format(count))
+    namespace = _state.namespace
+    nothing = "Nothing to undo: the history starts when Blender starts or loads a file"
+    if _undo_history() is None:
+        return [0, nothing]
+    before = _snapshot()
+    paths = _paths(namespace)
+    if not _undo_clean():
+        # The scene as it is now, with what commands that are no step changed since the last
+        # step. Going back from it takes those back, that does not count.
+        _undo_push()
+    undone = 0
+    with bpy.context.temp_override(**_context_override()):
+        for _step_back in range(UNDO_STEPS + 2):
+            stack = _undo_stack()
+            if undone == count or stack is None or stack.active_index < 1:
+                break
+            step = stack.active.name.startswith(UNDO_STEP)
+            # A step in edit mode keeps the mesh being edited, no data-block: a change.
+            edit = stack.active.type != 'GLOBAL_UNDO'
+            ids = _ids() if step else ()
+            try:
+                _undo_back()
+            except RuntimeError:
+                break
+            if step and (edit or _reloaded(ids)):
+                undone += 1
+    gone = _repoint(namespace, paths)
+    if not undone:
+        return [0, nothing]
+    changes = _changes(before, _snapshot())
+    return [undone, "undid {:s} step{:s}{:s}{:s}{:s}".format(
+        "{:d} of {:d}".format(undone, count) if undone < count else str(undone),
+        "s" if count > 1 else "", ", no more history" if undone < count else "",
+        ": " + changes if changes else "",
+        "; variables now invalid: " + ", ".join(gone) if gone else "",
+    )]
+
+
+def _ids():
+    """All data-blocks of the file."""
+    return [
+        item
+        for prop in bpy.types.BlendData.bl_rna.properties if prop.type == 'COLLECTION'
+        for item in getattr(bpy.data, prop.identifier)
+    ]
+
+
+def _reloaded(ids):
+    """
+    True when an undo step changed the data-blocks ``ids``: it reloaded one of them, which makes
+    the old reference invalid, or added or removed some.
+    """
+    if len(_ids()) != len(ids):
+        return True
+    for item in ids:
+        try:
+            item.name
+        except ReferenceError:
+            return True
+    return False
+
+
+def _paths(namespace):
+    """
+    {variable: (path, points to an ID)} of the variables of the agent that point to data of
+    Blender, as ``bpy.data.objects['Ball']``; a list of them (None for other items) for a list
+    or tuple. Taken before the scene goes back, which frees the data that changed.
+    """
+    def where(value):
+        if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            return None
+        try:
+            text = repr(value)
+        except ReferenceError:
+            # Removed before, nothing to point to.
+            return None
+        if not text.startswith("bpy.data."):
+            return None
+        return text, isinstance(value, bpy.types.ID)
+
+    paths = {}
+    for name, value in namespace.items():
+        if type(value) in (list, tuple):
+            found = [where(item) for item in value]
+            if any(found):
+                paths[name] = found
+        else:
+            found = where(value)
+            if found:
+                paths[name] = found
+    return paths
+
+
+def _repoint(namespace, paths):
+    """
+    After the scene went back: the variables of `_paths` point to the data of their path again,
+    like after ``client.py restore``. Returns the names of those whose data is not there
+    anymore. A reference to an ID then raises ReferenceError when used; one to data inside an
+    ID becomes None, its memory may be gone.
+    """
+    gone = []
+
+    def again(found, value):
+        if not found:
+            return value, False
+        path, is_id = found
+        try:
+            return eval(path, {"bpy": bpy}), False
+        except Exception:
+            return (value if is_id else None), True
+
+    for name, found in paths.items():
+        if name not in namespace:
+            continue
+        value = namespace[name]
+        if isinstance(found, list):
+            pairs = [again(item, old) for item, old in zip(found, value)]
+            items = [item for item, _dead in pairs]
+            if type(value) is list:
+                value[:] = items
+            else:
+                namespace[name] = tuple(items)
+            dead = any(dead for _item, dead in pairs)
+        else:
+            namespace[name], dead = again(found, value)
+        if dead:
+            gone.append(name)
+    return gone
+
+
+def _snapshot():
+    """
+    What `_changes` compares: {object name: its local transform as bytes}, the names of the
+    materials. 0.5 ms for 2000 objects. The local transform is right without an update of the
+    depsgraph, the world matrix only after one.
+    """
+    import array
+
+    objects = bpy.data.objects
+    names = objects.keys()
+    matrices = array.array("f", bytes(64 * len(names)))
+    objects.foreach_get("matrix_basis", matrices)
+    data = matrices.tobytes()
+    return (
+        {name: data[64 * index:64 * (index + 1)] for index, name in enumerate(names)},
+        bpy.data.materials.keys(),
+    )
+
+
+def _changes(before, after):
+    """
+    One line on what changed between two `_snapshot`: "+ Crate, Lamp; - Cube; ~ 3 moved;
+    + material Wood", "" for nothing. New names like Crate.001 next to a Crate are copies, mostly
+    of a step that ran twice: the line says so.
+    """
+    import re
+
+    def names(found):
+        text = ", ".join(found[:CHANGES_NAMES_MAX])
+        if len(found) > CHANGES_NAMES_MAX:
+            text += " +{:d} more".format(len(found) - CHANGES_NAMES_MAX)
+        return text
+
+    def added(old, new, kind, data):
+        """The parts on the names that came and went, of objects or materials."""
+        old_set, new_set = set(old), set(new)
+        came = [name for name in new if name not in old_set]
+        copies = []
+        for name in came:
+            match = re.fullmatch(r"(.+)\.\d{3,}", name)
+            # Copies that kit.py makes on purpose (scatter, ring) are marked.
+            if match and match.group(1) in new_set and data[name].get("aif_copy_of") is None:
+                copies.append(name)
+        parts = []
+        came = [name for name in came if name not in copies]
+        if came:
+            parts.append("+ " + kind + names(came))
+        if copies:
+            parts.append("+ {:s}{:s} (cop{:s}: step ran twice?)".format(
+                kind, names(copies), "ies" if len(copies) > 1 else "y"))
+        went = [name for name in old if name not in new_set]
+        if went:
+            parts.append("- " + kind + names(went))
+        return parts
+
+    objects, materials = before
+    objects_now, materials_now = after
+    parts = added(list(objects), list(objects_now), "", bpy.data.objects)
+    moved = sum(1 for name, matrix in objects_now.items()
+                if name in objects and objects[name] != matrix)
+    if moved:
+        parts.append("~ {:d} moved".format(moved))
+    parts += added(materials, materials_now, "material ", bpy.data.materials)
+    return "; ".join(parts)
+
+
+def _request_execute(request):
+    kind = request.get("type", "exec")
+    if kind == "exec":
+        return _code_run(request)
+    if kind == "ping":
+        return {"ok": True, "result": _status()}
+    if kind == "reset":
+        _namespace_reset(_state.namespace)
+        return {"ok": True, "result": None}
+    if kind == "quit":
+        _state.quit = True
+        return {"ok": True, "result": None}
+    return {"ok": False, "error": "Unknown request type {!r}, known: exec ping reset quit".format(
+        kind,
+    )}
+
+
+def _job_run(state, job):
+    """
+    The answer to the job, None for code whose client hung up while it waited: it is not run.
+    """
+    request = job["request"]
+    with state.lock:
+        if job["left"] is not None and request.get("type", "exec") == "exec":
+            return None
+        state.running = job
+    try:
+        response = _request_execute(request)
+    except BaseException as ex:
+        response = {"ok": False, "error": "Internal error: {!r}".format(ex)}
+    finally:
+        state.running = None
+    if state.note and job["left"] is None:
+        response["note"] = state.note
+        state.note = ""
+    return response
+
+
+def _job_finish(job, response):
+    job["response"] = response
+    job["done"].set()
+
+
+# -----------------------------------------------------------------------------
+# Errors that name the fix (main thread, right after the agent's code failed)
+
+# At most this many lines are added to an error, one line each: every error costs the agent
+# the tokens to read them.
+HINTS_MAX = 2
+# Characters of a line of names; a collection can hold thousands, it is cut.
+HINT_WIDTH = 110
+# Names of a collection or an object looked at, at most. More would slow the answer.
+NAMES_MAX = 5000
+
+# Errors whose fix is known: mostly names of Blender 4.x and older that 5.x does not have, as the
+# agent writes them from what it learned. A pattern of the error ("Type: message") and the line
+# that names the fix; {0} is the first group of the pattern, {compositor} how this Blender takes a
+# compositor node group. Every fix was checked on Blender 5.3 (tests/test_hints.py runs them).
+FIXES = (
+    (r'"bpy\.ops\.(?:im|ex)port_(?:mesh|scene)\.(obj|stl|ply)"',
+     "5.x: bpy.ops.wm.{0}_import / bpy.ops.wm.{0}_export"),
+    (r'"bpy\.ops\.wm\.collada_',
+     "Collada is gone in 5.x: bpy.ops.wm.usd_export or bpy.ops.export_scene.gltf"),
+    (r"'Scene' object has no attribute 'node_tree'",
+     "5.x: tree = bpy.data.node_groups.new('Comp', 'CompositorNodeTree'); {compositor}"),
+    (r"'Action' object has no attribute '(fcurves|groups)'",
+     "5.x: action.layers[0].strips[0].channelbag(ob.animation_data.action_slot).{0}"),
+    (r"'SceneEEVEE' object has no attribute '\w*bloom",
+     "no bloom in 5.x EEVEE: compositor node CompositorNodeGlare, inputs['Type'] 'Bloom'"),
+    (r"'SceneEEVEE' object has no attribute '\w*ssr", "5.x: scene.eevee.use_raytracing"),
+    (r"'SceneEEVEE' object has no attribute '\w*gtao",
+     "5.x: scene.eevee.use_fast_gi, fast_gi_method 'AMBIENT_OCCLUSION_ONLY', fast_gi_distance"),
+    (r"'SceneEEVEE' object has no attribute '(use_motion_blur|motion_blur_shutter)'",
+     "5.x: scene.render.{0}"),
+    (r"'SceneEEVEE' object has no attribute 'use_soft_shadows'",
+     "soft shadows are always on in 5.x, a light's shadow_soft_size sets how soft"),
+    (r"'Material' object has no attribute 'shadow_method'",
+     "5.x: ob.visible_shadow = False on the object"),
+    (r"'Mesh' object has no attribute '(?:use_auto_smooth|auto_smooth_angle)'|"
+     r'keyword "use_auto_smooth" unrecognized',
+     "5.x: bpy.ops.object.shade_auto_smooth(angle=A) or mesh.set_sharp_from_angle(angle=A)"),
+    (r"'Mesh' object has no attribute 'calc_normals'",
+     "normals are always up to date in 5.x, leave the call out"),
+    (r"'Mesh' object has no attribute 'calc_normals_split'", "5.x: mesh.corner_normals"),
+    (r"'SequenceEditor' object has no attribute 'sequences(_all)?'",
+     "5.x: sequence_editor.strips{0}"),
+    (r"'module' object has no attribute '(\w*)Sequence'", "5.x: bpy.types.{0}Strip"),
+    (r"Node type CompositorNodeComposite undefined",
+     "5.x: a NodeGroupOutput node, its socket: tree.interface.new_socket('Image', "
+     "in_out='OUTPUT', socket_type='NodeSocketColor')"),
+    (r"Node type CompositorNodeMixRGB undefined",
+     "5.x compositor: ShaderNodeMix, data_type 'RGBA'"),
+    (r"Node type CompositorNode(Math|ValToRGB) undefined", "5.x compositor: ShaderNode{0}"),
+    (r"Node type ShaderNodeTexMusgrave undefined",
+     "5.x: ShaderNodeTexNoise, its noise_type has the Musgrave kinds ('FBM', 'MULTIFRACTAL', ...)"),
+    (r'enum "FFMPEG" not found',
+     "5.x: image_settings.media_type = 'VIDEO' first, then file_format = 'FFMPEG'"),
+    (r'key "(?:Emission|Specular|Subsurface|Transmission|Clearcoat|Clearcoat Roughness|Sheen)" '
+     r'not found',
+     "Principled BSDF 4.0+: Emission Color, Specular IOR Level, Subsurface Weight, "
+     "Transmission Weight, Coat Weight, Sheen Weight"),
+    (r"No module named 'bgl'", "bgl is gone, use the gpu module"),
+    (r"'Object' object has no attribute 'select'", "ob.select_set(True)"),
+    (r"'Object' object has no attribute 'hide'",
+     "ob.hide_set(True), or ob.hide_viewport, hide_render"),
+    (r'bpy_prop_collection: attribute "link" not found',
+     "objects go into a collection: bpy.context.collection.objects.link(ob)"),
+    (r"'Scene' object has no attribute 'update'", "bpy.context.view_layer.update()"),
+    (r"Element-wise multiplication: not supported between 'Matrix'",
+     "matrix products use @: matrix @ vector"),
+    (r"should contain 4 items, not 3", "4 values: a color with alpha (r, g, b, 1), a quaternion"),
+    (r"should contain 3 items, not 4", "3 values: this color has no alpha, (r, g, b)"),
+)
+
+# What an operator whose poll failed most likely lacks, by the start of its name, the first that
+# fits. The agent's code runs with a 3D view in the context (_context_override): what is missing
+# is a mode, an active object, or an editor that a Blender without a window does not have.
+POLL = (
+    ("mesh.", "{op} needs edit mode, now {mode}: bpy.ops.object.mode_set(mode='EDIT') with the "
+              "mesh active, or bmesh"),
+    ("uv.", "{op} needs edit mode with faces selected, now {mode}: "
+            "bpy.ops.object.mode_set(mode='EDIT') with the mesh active"),
+    (("curve.", "armature.", "font.", "lattice."),
+     "{op} needs edit mode, now {mode}: bpy.ops.object.mode_set(mode='EDIT') with it active"),
+    ("pose.", "{op} needs pose mode, now {mode}: bpy.ops.object.mode_set(mode='POSE') with the "
+              "armature active"),
+    (("object.", "rigidbody.", "sculpt.", "paint."),
+     "{op} needs an active object, now {active} in {mode}: run it in "
+     "with bpy.context.temp_override(active_object=ob):"),
+    ("transform.", "{op} needs a 3D view and a selection: set ob.location, ob.rotation_euler, "
+                   "ob.scale instead"),
+    ("node.", "{op} needs a node editor, there is none: tree.nodes.new(TYPE), "
+              "tree.links.new(output, input)"),
+    ("sequencer.", "{op} needs a sequencer, there is none: "
+                   "scene.sequence_editor_create().strips.new_movie(...)"),
+    (("graph.", "action."), "{op} needs an animation editor, there is none: change "
+                            "fcurve.keyframe_points directly"),
+    ("anim.", "{op} needs an animation editor, there is none: ob.keyframe_insert('location', "
+              "frame=F)"),
+    ("image.", "{op} needs an image editor, there is none: image.save() or "
+               "image.save_render(path)"),
+    ("", "{op} needs another mode or editor, now {active} in {mode}; the data API needs neither"),
+)
+
+
+def _hinted(error, code):
+    """
+    ``error``, the trace of the exception that ended the agent's ``code``, with at most two lines
+    that tell the fix: what a 4.x name is in 5.x, what an operator whose poll failed lacks, the
+    names close to a wrong one. Called in the except block that caught it. The lines must never
+    cost the error itself: whatever goes wrong while looking for them, they are left out.
+    """
+    import sys
+
+    try:
+        hints = _hints(sys.exc_info()[1], code, error)
+    except BaseException:
+        # Even a SIGTERM: its handler has set `quit` already, Blender ends after this answer.
+        return error
+    if not hints:
+        return error
+    return error.rstrip("\n") + "\n" + "".join(line + "\n" for line in hints[:HINTS_MAX])
+
+
+def _hints(exc, code, error):
+    """
+    The lines for `_hinted`, at most `HINTS_MAX`. One that can not be found is left out, the
+    others still come.
+    """
+    import re
+
+    message = "{:s}: {!s}".format(type(exc).__name__, exc)
+    hints = []
+    fix = _tried(_hint_fix, message)
+    if fix:
+        hints.append(fix)
+    else:
+        match = re.match(r"RuntimeError: Operator bpy\.ops\.(\w+\.\w+)\.poll\(\)", message)
+        if match:
+            hints.append(_tried(_hint_poll, match.group(1)))
+    match = re.match(r"TypeError: '(\w+)' object is not callable", message)
+    if match and not fix:
+        hints.append(_tried(_hint_shadowed, exc, match.group(1), code))
+    # Python names one close attribute itself, at the end of its message in the trace.
+    suggested = re.findall(r"Did you mean: '(\w+)'\?", error[-500:])
+    hints.append(_tried(_hint_close, exc, message, code, fix, suggested))
+    return [line for line in hints if line][:HINTS_MAX]
+
+
+def _hint_shadowed(exc, kind, code):
+    """
+    The helper the agent's code called that is a variable of the agent now (``frame = 24`` in a
+    step before): its name and how to get it back. None when the call is not to one.
+    """
+    import re
+
+    namespace = _state.namespace if _state is not None else None
+    kit = namespace.get("_aif") if namespace is not None else None
+    if not isinstance(kit, dict):
+        return None
+    # The line of the agent's code where it failed: its last frame in the trace.
+    number, trace = None, exc.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code.co_filename == CODE_NAME:
+            number = trace.tb_lineno
+        trace = trace.tb_next
+    lines = code.splitlines()
+    if number is None or not 0 < number <= len(lines):
+        return None
+    line = lines[number - 1]
+    for name in re.findall(r"\b([A-Za-z_]\w*)\s*\(", line):
+        value = namespace.get(name)
+        if callable(kit.get(name)) and value is not kit[name] and type(value).__name__ == kind:
+            return "hint: {0:s} is your {1:s}, no longer the helper {0:s}(): {0:s} = " \
+                   "_aif[\"{0:s}\"]".format(name, kind)
+    return None
+
+
+def _tried(function, *args):
+    """What `function` returns, None when it fails: a hint is never worth an error of its own."""
+    try:
+        return function(*args)
+    except Exception:
+        return None
+
+
+def _hint_fix(message):
+    """The line of `FIXES` for the error, None when none fits."""
+    import re
+
+    for pattern, text in FIXES:
+        match = re.search(pattern, message)
+        if match:
+            # Blender 5.3 deprecates the property that 5.0 brought, its effects replace it.
+            effects = "compositor_effects" in bpy.types.Scene.bl_rna.properties
+            return "hint: " + text.format(*match.groups(""), compositor=(
+                "scene.compositor_effects.new('Comp').node_group = tree" if effects else
+                "scene.compositing_node_group = tree"
+            ))
+    return None
+
+
+def _hint_poll(op):
+    """What the operator ``op`` ("mesh.subdivide") likely lacks, with the mode and active object."""
+    active = bpy.context.view_layer.objects.active
+    for start, text in POLL:
+        if op.startswith(start):
+            return "hint: " + text.format(
+                op=op, mode=bpy.context.mode, active=active.name if active else "none",
+            )
+    return None
+
+
+def _hint_close(exc, message, code, fix, suggested):
+    """
+    The keys, attributes or operators close to the wrong one that the error names, in one line.
+    Or what is None: no active object, or a .get() that found nothing. Attributes and operators
+    close to one that a known fix replaces would only distract from it.
+    """
+    import ast
+    import re
+
+    match = re.search(r'Calling operator "bpy\.ops\.(\w+)\.(\w+)" error, could not be found',
+                      message)
+    if match:
+        return None if fix else _operator_close(*match.groups())
+    if isinstance(exc, AttributeError) and not fix:
+        name, obj = getattr(exc, "name", None), getattr(exc, "obj", None)
+        if isinstance(name, str) and isinstance(
+                obj, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            # Python finds a name spelled alike itself. These begin with or hold the wrong one:
+            # "rotation" is rotation_euler, not the location Python offers.
+            names = [n for n in _names(dir(obj)) if not n.startswith("_") and n not in suggested]
+            return _names_line("close: ", _close(name, names, alike=False))
+
+    # The rest needs the expression of the agent's code that failed, and its value.
+    node, frame = _failed_at(exc, code)
+    if node is None:
+        return None
+    # The key as it is: the message has its repr, with quotes escaped.
+    key = exc.args[0] if isinstance(exc, KeyError) and exc.args else None
+    match = re.fullmatch(r'bpy_prop_collection\[key\]: key "(.*)" not found',
+                         key if isinstance(key, str) else "", re.S)
+    if match and isinstance(node, ast.Subscript):
+        return _keys_line(match.group(1), _value_of(node.value, frame))
+    match = re.search(r'keyword "(\w+)" unrecognized', message)
+    if match and isinstance(node, ast.Call):
+        op = _value_of(node.func, frame)
+        names = [n for n in op.get_rna_type().properties.keys() if n != "rna_type"]
+        return (_names_line("close: ", _close(match.group(1), names)) or
+                _names_line("takes: ", names))
+    if message.startswith("AttributeError: 'NoneType' object") and isinstance(node, ast.Attribute):
+        value = node.value
+        text = ast.unparse(value)
+        if re.search(r"context\.(?:object|active_object)$|objects\.active$", text):
+            return ("hint: {:s} is None, no object is active: bpy.data.objects[NAME], or "
+                    "bpy.context.view_layer.objects.active = ob".format(text))
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and
+                value.func.attr == "get" and value.args and
+                isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str)):
+            line = _keys_line(value.args[0].value, _value_of(value.func.value, frame))
+            return line and "get({!r}) found nothing; {:s}".format(value.args[0].value, line)
+    return None
+
+
+def _failed_at(exc, code):
+    """
+    (the expression of the agent's code that raised, the frame it ran in), or (None, None).
+    Python 3.11 and newer keep the columns of every instruction: those of the one that raised
+    find the expression in the parsed code.
+    """
+    import ast
+    import itertools
+    import types
+
+    tb = exc.__traceback__
+    step = None
+    while tb is not None:
+        if step is None and tb.tb_frame.f_code.co_filename == CODE_NAME:
+            # The outermost frame of the agent's code: that of this step.
+            step = tb.tb_frame.f_code
+        if tb.tb_next is None:
+            break
+        tb = tb.tb_next
+    if tb is None or step is None:
+        return None, None
+    frame = tb.tb_frame
+    if frame.f_code.co_filename != CODE_NAME or not hasattr(frame.f_code, "co_positions"):
+        # Raised in kit.py or in Python of Blender: not the agent's expression.
+        return None, None
+    # A function of an earlier step has the columns of that step's code, not of `code`.
+    codes = [step]
+    for each in codes:
+        codes.extend(const for const in each.co_consts if isinstance(const, types.CodeType))
+    if not any(each is frame.f_code for each in codes):
+        return None, None
+    position = next(itertools.islice(frame.f_code.co_positions(), tb.tb_lasti // 2, None), None)
+    if position is None or None in position:
+        return None, None
+    line, end_line, column, end_column = position
+    found = None
+    for node in ast.walk(ast.parse(code)):
+        if not isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+            continue
+        if (node.end_lineno, node.end_col_offset) != (end_line, end_column):
+            continue
+        if (node.lineno, node.col_offset) == (line, column):
+            return node, frame
+        # An attribute over several lines starts where its name does.
+        found = node
+    return found, frame
+
+
+def _value_of(node, frame):
+    """
+    The value of an expression of the agent's code in the frame it failed in. Only one that looks
+    things up is run again, names, attributes, subscripts and .get() of constants: anything else
+    could change the scene. ValueError for those.
+    """
+    import ast
+
+    for part in ast.walk(node):
+        if isinstance(part, ast.Call):
+            func = part.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "get" and not part.keywords and
+                    all(isinstance(arg, ast.Constant) for arg in part.args)):
+                raise ValueError("not a lookup")
+        elif isinstance(part, ast.Attribute):
+            if part.attr.startswith("_"):
+                raise ValueError("not a lookup")
+        elif not isinstance(part, (ast.Name, ast.Constant, ast.Subscript, ast.Load, ast.UnaryOp,
+                                   ast.USub)):
+            raise ValueError("not a lookup")
+    expression = compile(ast.Expression(body=node), CODE_NAME, "eval")
+    return eval(expression, frame.f_globals, frame.f_locals)
+
+
+def _names(values):
+    """The strings among the first `NAMES_MAX` values, each once."""
+    import itertools
+
+    return list(dict.fromkeys(
+        value for value in itertools.islice(values, NAMES_MAX) if isinstance(value, str)
+    ))
+
+
+def _close(name, names, alike=True, cutoff=0.6):
+    """
+    At most 4 of ``names`` close to ``name``: those that begin with it, those that hold it, the
+    shortest first; with ``alike`` also those that difflib finds spelled alike.
+    """
+    import difflib
+
+    low = name.lower()
+    if not low:
+        return []
+    names = [n for n in names if n != name]
+    found = sorted((n for n in names if n.lower().startswith(low)), key=len)
+    if len(low) > 2:
+        found += sorted((n for n in names if low in n.lower() and n not in found), key=len)
+    if alike:
+        lowered = {}
+        for n in names:
+            lowered.setdefault(n.lower(), n)
+        found += [lowered[n] for n in difflib.get_close_matches(low, list(lowered), 4, cutoff)
+                  if lowered[n] not in found]
+    return found[:4]
+
+
+def _names_line(start, names):
+    """``start`` and the names, cut to `HINT_WIDTH`. None for no names."""
+    if not names:
+        return None
+    line = start + ", ".join(names)
+    return line if len(line) <= HINT_WIDTH else line[:HINT_WIDTH - 4].rstrip(", ") + " ..."
+
+
+def _keys_line(key, collection):
+    """The keys of a bpy collection close to ``key``; all of them when it has few."""
+    keys = _names(collection.keys())
+    if not keys:
+        return "keys: none, it is empty"
+    return (_names_line("close: ", _close(key, keys)) or
+            (_names_line("keys: ", keys) if len(keys) <= 8 else None))
+
+
+def _operator_close(module, name):
+    """The operators close to ``bpy.ops.module.name``, which does not exist."""
+    import difflib
+
+    modules = [n for n in dir(bpy.ops) if not n.startswith("_")]
+    if module not in modules:
+        modules = difflib.get_close_matches(module, modules, 2, 0.75)
+    else:
+        modules = [module]
+    names = ["{:s}.{:s}".format(part, op) for part in modules
+             for op in dir(getattr(bpy.ops, part)) if not op.startswith("_")]
+    found = _close("{:s}.{:s}".format(module, name), names, cutoff=0.8)[:2]
+    return _names_line("close: ", ["bpy.ops." + n for n in found])
+
+
+# -----------------------------------------------------------------------------
+# Server (other threads, no access to `bpy` data here)
+
+def _hung_up(connection):
+    """
+    True once the client closed its end of the connection. What it sent is not read.
+    """
+    import socket
+
+    try:
+        connection.setblocking(False)
+        try:
+            return connection.recv(1, socket.MSG_PEEK) == b""
+        finally:
+            connection.setblocking(True)
+    except BlockingIOError:
+        # Nothing to read: it waits for its answer.
+        return False
+    except OSError:
+        # Reset by the client.
+        return True
+
+
+def _connection_handle(state, connection):
+    import hmac
+    import json
+    import threading
+
+    with connection:
+        stream = connection.makefile("rwb")
+        while True:
+            try:
+                line = stream.readline(REQUEST_SIZE_MAX + 1)
+            except OSError:
+                return
+            if not line:
+                return
+
+            response = None
+            request = None
+            if len(line) > REQUEST_SIZE_MAX:
+                response = {"ok": False, "error": "The request is too large"}
+            else:
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    response = {"ok": False, "error": "The request is not valid JSON"}
+                if response is None and not isinstance(request, dict):
+                    response = {"ok": False, "error": "The request is not an object"}
+
+            if response is None:
+                token = request.get("token")
+                if not (
+                        isinstance(token, str) and
+                        hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8"))
+                ):
+                    response = {"ok": False, "error": "Invalid token"}
+
+            close = response is not None
+            job = None
+            if response is None:
+                job = {
+                    "request": request,
+                    "done": threading.Event(),
+                    "response": None,
+                    # Set once the answer is written (or the client is gone).
+                    "sent": threading.Event(),
+                    # When the client hung up, by time.monotonic().
+                    "left": None,
+                    # Stops the code of the job while it runs.
+                    "watchdog": None,
+                }
+                state.jobs.put(job)
+                # Done wakes this at once. In between, look every 0.1 s whether the client
+                # is still there: the agent's tool may have killed it after its time limit.
+                while not job["done"].wait(0.1):
+                    if state.closed:
+                        break
+                    if _hung_up(connection):
+                        _client_left(state, job)
+                        job["sent"].set()
+                        return
+                response = job["response"]
+                if response is None:
+                    response = {"ok": False, "error": "The channel was closed"}
+                    close = True
+
+            try:
+                stream.write(json.dumps(response).encode("utf-8") + b"\n")
+                stream.flush()
+            except OSError:
+                # The client hung up while its request ran. Its answer is dropped.
+                return
+            finally:
+                if job is not None:
+                    job["sent"].set()
+            if close:
+                return
+
+
+def _server_run(state, sock):
+    import threading
+
+    while True:
+        try:
+            connection, _address = sock.accept()
+        except OSError:
+            # The socket was closed.
+            return
+        threading.Thread(
+            target=_connection_handle,
+            args=(state, connection),
+            name="ai_first_connection",
+            daemon=True,
+        ).start()
+
+
+def _directory_private(directory):
+    """
+    Close the session directory to others. Who can write there can put a session file of their
+    own in, a client would send its code and the token to them. Not a shared directory like /tmp
+    (sticky), not the home directory, not one of another user.
+    """
+    import os
+    import stat
+
+    if os.name == "nt":
+        return
+    info = os.stat(directory)
+    if not info.st_mode & 0o077 or info.st_mode & stat.S_ISVTX or info.st_uid != os.getuid():
+        return
+    if os.path.realpath(directory) == os.path.realpath(os.path.expanduser("~")):
+        return
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        # A read-only file system, say. The session file is only readable by its user anyway.
+        pass
+
+
+def _server_start(state):
+    import sys
+    import json
+    import os
+    import secrets
+    import socket
+    import threading
+    import time
+
+    # Absolute: code of the agent changes the working directory.
+    directory = os.path.abspath(os.environ.get("BLENDER_AI_FIRST_DIR") or os.path.join(
+        os.path.expanduser("~"), ".blender-ai-first",
+    ))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    _directory_private(directory)
+    try:
+        state.home = os.getcwd()
+    except OSError:
+        # Started in a directory that was removed since.
+        state.home = None
+
+    try:
+        port = int(os.environ.get("BLENDER_AI_FIRST_PORT", PORT_DEFAULT))
+    except ValueError:
+        port = PORT_DEFAULT
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # Only the loopback interface, never reachable from other machines.
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            # In use, for example by another Blender. Use any free port.
+            sock.bind(("127.0.0.1", 0))
+        sock.listen(8)
+
+        pid = os.getpid()
+        state.port = sock.getsockname()[1]
+        state.token = secrets.token_urlsafe(32)
+        state.session_path = os.path.join(directory, "session-{:d}.json".format(pid))
+
+        session = {
+            "pid": pid,
+            "port": state.port,
+            "token": state.token,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "blender": bpy.app.version_string,
+            # What runs this Blender, for renders in a second one (render --detach): the Blender
+            # executable, or the Python that has the bpy module.
+            "executable": bpy.app.binary_path or sys.executable,
+            "module": not bpy.app.binary_path,
+        }
+        # Only readable by the current user, it contains the token.
+        path_temp = state.session_path + ".tmp"
+        if os.path.exists(path_temp):
+            os.remove(path_temp)
+        fd = os.open(path_temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(session, fh)
+        os.replace(path_temp, state.session_path)
+    except BaseException:
+        sock.close()
+        raise
+
+    state.socket = sock
+    threading.Thread(
+        target=_server_run, args=(state, sock), name="ai_first_server", daemon=True,
+    ).start()
+
+
+def _server_stop(state):
+    import os
+    import queue
+
+    state.closed = True
+    if state.socket is not None:
+        try:
+            state.socket.close()
+        except OSError:
+            pass
+        state.socket = None
+    if state.session_path:
+        try:
+            os.remove(state.session_path)
+        except OSError:
+            pass
+        state.session_path = ""
+    # Requests that are waiting would never be answered.
+    response = {"ok": False, "error": "The channel was closed"}
+    while True:
+        try:
+            job = state.jobs.get_nowait()
+        except queue.Empty:
+            break
+        _job_finish(job, response)
+
+
+def _atexit():
+    if _state is not None:
+        _server_stop(_state)
+
+
+# -----------------------------------------------------------------------------
+# Main loop
+
+def _signals(state):
+    import signal
+
+    def _terminate(_signum, _frame):
+        # `kill` ends the channel like a quit request, the session file goes away. Code that
+        # runs is stopped first, else Blender would go on with the next request.
+        if not state.quit:
+            state.quit = True
+            raise _Terminate
+
+    signal.signal(signal.SIGTERM, _terminate)
+    if hasattr(signal, "SIGPIPE"):
+        # Python ignores it, Blender does not let Python do so: an answer to a client that hung
+        # up would end Blender instead of failing to send.
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
+def serve():
+    """
+    Run the channel on the main thread until a quit request, SIGTERM or Ctrl-C.
+    """
+    import atexit
+    import queue
+
+    global _state
+
+    state = _State()
+    _signals(state)
+    _server_start(state)
+    _state = state
+    atexit.register(_atexit)
+    print("AI-first: channel on 127.0.0.1:{:d}, session file {:s}".format(
+        state.port, state.session_path,
+    ), flush=True)
+    _noui()
+    _undo_watch()
+    job = None
+    try:
+        while not state.quit:
+            try:
+                job = state.jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            response = _job_run(state, job)
+            _job_finish(job, response or {"ok": False, "error": "Not run, its client left"})
+    except (KeyboardInterrupt, _Terminate):
+        pass
+    finally:
+        answered = state.quit
+        # Blender ends now, SIGTERM must not stop that half way.
+        state.quit = True
+        if answered and job is not None:
+            # Let the connection thread send the answer to the quit request, or to the code
+            # that SIGTERM stopped.
+            job["sent"].wait(1.0)
+        atexit.unregister(_atexit)
+        _server_stop(state)
+        _state = None
+
+
+def _undo_watch():
+    """
+    Loading a file empties Blender's undo history, so `_undo_mirror` too (before Blender 5.3).
+    """
+    @bpy.app.handlers.persistent
+    def undo_loaded(*_args):
+        _undo_mirror.clear()
+
+    if "undo_stack" not in bpy.types.WindowManager.bl_rna.properties:
+        bpy.app.handlers.load_post.append(undo_loaded)
+
+
+def _noui():
+    """
+    Remove Blender's user interface, nobody sees it here (noui.py, next to this file).
+    """
+    import os
+    import sys
+
+    try:
+        directory = os.path.dirname(os.path.abspath(__file__))
+        if directory not in sys.path:
+            sys.path.append(directory)
+        import noui
+        noui.strip()
+    except Exception as ex:
+        # The channel works with the interface too.
+        print("AI-first: the user interface stays:", ex, flush=True)
+
+
+if __name__ == "__main__":
+    if not bpy.app.background:
+        import sys
+        print("server.py runs headless only: blender -b --factory-startup --python server.py")
+        sys.exit(1)
+    serve()

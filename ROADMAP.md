@@ -1,0 +1,35 @@
+# Roadmap (for agents that develop this folder)
+
+Waves run one after another, in the order of the table: a wave starts only when the one
+before is merged, pushed and `tests/run_all.py` is green. Inside a wave several agents may work
+at once, each on files no other agent of the wave touches. Each improvement has a check in
+`tests/` that fails without it; the lead merges, reviews and pushes. Nothing for people at a screen: only what
+an agent needs to do Blender work alone, with few tokens.
+
+Done: all waves, 1 to 20. 1 AI only (patch, window, overlay, labels, demo gone) · 2 headless
+server, start/stop, sessions, checkpoints, timeout, frame, inspect, look --fast,
+server/client/kit/qc rounds · 4 Blender's own GUI layer stripped at startup · 3 and 5 to 20 as
+in the table. Tested with the bpy module of Blender 5.3 and 5.2: `tests/run_all.py` green on
+both. Not tested: Blender 4.x (`doctor` warns for a version the tests did not run on), Windows
+and macOS (their paths are, by tests that make them up on Linux). Wave 20 measured: five scene
+briefs (`tests/test_bench.py`) done by a scripted agent at 500 to 1100 tokens and 1 to 20 s each.
+
+| Wave | Area | Items (each with a failing-without check) | Files |
+|---|---|---|---|
+| 3 | Bugs | output format forced to PNG for look/render; video size from the frames; even sizes; only frames of the range in video/sheet, qc `extra-frames`; a killed client cancels its step, `run` default timeout under the agent's 120 s; restore finds checkpoints of a crashed Blender; `world()`/`frame()` edge cases; engine list not from the dynamic enum; `key()` nested paths and one index; linked images; no upsampling in look; world positions in scene/inspect; harness reads Blender's output; end-to-end scene only through `client.py` | all |
+| 5 | Discovery | `api` (properties, defaults, enums, node sockets, operator parameters, find, deprecated), rename hints and did-you-mean for keys, `help TOPIC` with a core-only reference, `undo [N]`, `run --atomic`, scene diff after `run` | client, kit, server |
+| 6 | Modelling | `op()`/`ctx()` context-safe operators, `apply()`, `uv()`, `edit(ob)` bmesh, `mesh(verts, faces)`, `boolean()`, `lathe`/`extrude`/`tube`, bundled node-group assets, linked `dup()`, `place_on()` | kit |
+| 7 | Materials | `nodes NAME` as text, `link("A.out -> B.in")`, image textures, `hdri(name)` from Blender's own studio lights, `sky()`; qc `no-uv` | kit, qc |
+| 8 | Light and camera | `lights(style, target)` sized to the subject, `aim()`, `focus()`, `turntable()`, `follow()`, `frame(frames='all')`, `exposure()` | kit |
+| 9 | Animation | `fcurves()`/`loop()`/`shake()` on 5.x channelbags, `track NAME` numbers per frame; qc `motion-ends`, `keys-outside` | kit, qc, client |
+| 10 | Rigging | `rig(ob, bones)` with automatic weights, `pose()`; qc `unweighted` | kit, qc |
+| 11 | Physics | `rigid()`, `cloth()`, `collider()`, `bake()`; frame jumps show baked state; qc `sim-unbaked`, `sim-range` | kit, qc |
+| 12 | Output | `still FILE`, transparent/motion blur/denoise/time limit, `video --fps --crf --audio`, `render --estimate`, engine benchmark and `engine='auto'`, `gpu()`; qc `slow-render`, `transparent-video` | client, kit, qc |
+| 13 | Compositing | `post(bloom, vignette, grain, contrast)` with the 5.x compositor | kit |
+| 14 | Assets | `import FILE --size --ground`, `export FILE` with a round trip, `append`, `deliver` (pack, relative paths, manifest); qc `external-file` | client, kit, qc |
+| 15 | Verification | `visible` (coverage and occlusion per object), `imgstats`, `diff A B`, `pick X Y`, `measure A B`, `look --views`; qc `duplicate`, `floating`, `sunk`, `intersect`, `z-fight`, `mesh-health`, `light-inside`, `size-outlier`, `clip`, `cut-off`, `leaves-view`, `tiny-subject` | qc, kit, client |
+| 16 | Tokens | `do "cmd; cmd"` batch, every command's output measured and cut, `look --crop`, `look --shading` | client, kit |
+| 17 | Recovery | crash recovery at `start`, detached renders with `jobs`/`wait`, live progress of long steps | client, server |
+| 18 | Parallel | frames split across several headless Blenders, merged in order | client |
+| 19 | Compatibility | missing GPU context reported, Blender 5.2 and 5.3 (undo history mirrored, compositor node group, Glare bloom), Windows/macOS install paths, `doctor`, crash hint on GPU errors | all |
+| 20 | Evaluation | scene briefs as benchmark, scripted agent runs (success, tokens, time), a call to a helper taken by a variable gets a hint, independent final verification | tests, server, kit |

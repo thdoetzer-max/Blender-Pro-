@@ -2,58 +2,328 @@
 
 The helpers run in a namespace of their own and are copied into the one the agent's code runs
 in. So a variable of the agent with the name of a helper (`col`, `key`, `camera`) costs it that
-one helper and breaks nothing else. REFERENCE below is what the
-agent has to read to use them (`client.py help`). Keep it short: it is the price of the kit in
-every session. Only general helpers belong here, nothing that is made for one scene.
+one helper and breaks nothing else. REFERENCE below is what the agent reads to use them: its
+core in every session (`client.py help`), a topic or one entry when it needs them. Keep the core
+short: it is the price of the kit in every session. Only general helpers belong here, nothing
+that is made for one scene.
+
+An agent often runs a step again after an error. So a helper that is given a name that exists
+replaces or rebuilds what has it, and the scene does not fill up with copies (Box.001).
 """
 
+# What `client.py help` prints, read from here without running this file. First the core, which
+# the agent reads in every session: keep it short, tests/test_help.py holds its budget. Then the
+# topics, each from a line "## NAME: what it holds" on; `help NAME` prints one. In a topic, a
+# line with two spaces in front starts the entry of a helper (its signature as in its def, then
+# at least three spaces and what it does) or of a command (its arguments as in client.py);
+# lines with more spaces go on with it, `help NAME` prints that entry alone. Lines at the left
+# are notes of the topic. Every helper and every command has one entry, the core's line of
+# commands is made from them. A new helper or command: an entry in the topic of its area. A
+# topic without entries is not listed in the core yet.
 REFERENCE = """\
-Code sent with `client.py run` already has bpy, math, random, Vector and these helpers.
-Colors are sRGB hex strings. rot= is in degrees, all else is as in bpy (radians).
-A helper name you assign to is your variable from then on (back with name = _aif["name"]),
-the other helpers keep working.
-  clear(frames=1, fps=24)      remove all objects, set the frame range
-  toon(name, base, shadow, split=0.35)   material with two flat colors, needs a light
-  flat(name, color, strength=1)          material with one unlit color
-  gradient(name, [(pos, color), ...], axis="Y")   unlit gradient across the object
-  ink(ob, width=0.03)          dark outline around a mesh object
+`run` code has bpy, math, random, Vector and these helpers. One expression returns its value,
+else set `result = ...`; print() works. Paths are relative to your directory.
+Colors: "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1. rot= in degrees, the rest as in bpy. A name
+that exists is replaced, a material rebuilt: steps can run again. A helper's name you assign
+is yours (back: key = _aif["key"]).
+  clear(frames=1, fps=24)   remove all objects and unused data, set the frame range
+  add(kind, mat, name=None, loc=(0,0,0), rot=(0,0,0), scale=None, **op)   new mesh object;
+      kind: plane cube circle sphere ico cylinder cone torus monkey grid
+  flat(name, color)   toon(name, base, shadow)   pbr(name, color, roughness=0.5, metallic=0)
+      materials: unlit; lit and shadow color, needs a light; lit
+  light(kind, name, energy, loc=(0,0,0), target=None)   kind: SUN POINT SPOT AREA
+  world(color, strength=1)   background color
+  camera(loc, target, lens=35)   scene camera, looks at target; frame() moves it to fit all
+  key(ob, frame, location=(0,0,2), rot_z=90, interp="LINEAR")   set values, keyframe them
+  render_setup(width, height, samples=32, engine="EEVEE")   or CYCLES, WORKBENCH
+`check` prints problems only: fix every E, W is a hint.
+## session: the Blender, your code, files
+  start [--blender PATH]   a headless Blender, unless one runs; prints its state
+  stop   quit Blender, only when the user asks
+  ping   state of Blender: version, open file, pid, rss_mb (memory), up_s
+  help [TOPIC|NAME ...]   the core; a topic; the entry of a helper or command
+  run [FILE|-c CODE] [--timeout S] [--full] [--atomic] [--quiet]   your Python code in
+      Blender, from FILE, CODE or stdin (FILE - or none); stopped after S seconds (100, 0:
+      never); --full: long output is not shortened; --atomic: if it fails or is stopped, the
+      scene goes back to how it was before; stderr says what it changed: + added, - removed,
+      ~ moved, Box.001 copies (did it run twice?); --quiet: not that
+  stats [--reset] [--by-command]   what this session cost you so far; --reset: then count from
+      zero; --by-command: which commands cost what
+  do "CMD; CMD ..."   several commands in one call: one process and connection, and you write
+      python3 client.py once; stops at the first that fails
+  save FILE   save the scene as a .blend file
+  api NAME [--grep TEXT] [--full] | api op ID | api find TEXT   the bpy API of this Blender,
+      not as remembered: TYPE[.PROP] (Scene.eevee), a node type's inputs, an op's parameters;
+      find: where a name is (properties, sockets, ops); enum items that really work
+--pid N before a command talks to the Blender of that process, else to the newest.
+Warnings about your code come on stderr: fix them, they mean deprecated or wrong API.
+## objects: make, copy, place and remove objects
+  clear(frames=1, fps=24)   remove all objects and unused data, set frames 1 to `frames`
   add(kind, mat, name=None, loc=(0,0,0), rot=(0,0,0), scale=None, smooth=None,
       ink_width=None, shadow=None, **op)   new mesh object; kind: plane cube circle sphere
-      ico cylinder cone; **op goes to the mesh operator (size=, radius=, vertices=, depth=)
-  light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), **data)   kind: SUN POINT SPOT AREA
-  world(color, strength=1)     background color
-  key(ob, frame, *paths, **values)   set values and keyframe them: key(ob, 24, location=(0,0,2))
-  camera(loc, target, lens=35) camera that keeps looking at the point target
-  render_setup(width, height, fps=24, samples=32, flat_colors=True)
-  viewport(shading="RENDERED", camera=True)   what people see in the window
-Set `result = ...` to get a value back, print() works too.
-Other commands: scene | look FILE [--frame N] | shot FILE | render DIR | video DIR FILE |
-sheet DIR FILE | check [DIR] [--video FILE] | save FILE | log FILE | stats.
-check prints only problems: E must be fixed, W is a hint.
+      ico cylinder cone torus monkey grid; scale: a number or (x, y, z); smooth: True, False
+      or degrees, sharper edges stay (cylinder, cone: 30); ink_width: an outline;
+      shadow=False: casts none; **op goes to the mesh operator (size=, radius=, depth=, ...)
+  text(body, mat, name=None, loc=(0,0,0), rot=(90,0,0), size=1, extrude=0.05,
+      align="CENTER")   3D text centered on loc, read from -Y
+  finish(mat, smooth=True, name=None)   give the object a bpy.ops ..._add() just made the
+      material, smoothing (as in add) and name; returns it
+  parent(child, parent)   child keeps its place in the world; parent None: unparent
+  delete(pattern)   remove the objects matching ("Tree*"; or objects, a list) and their unused
+      data; returns how many
+  scatter(ob, count, area=(-5,5,-5,5), seed=0, scale=(0.8,1.2), rot_z=True, z=None)
+      ob and count-1 linked copies at random in area (x0, x1, y0, y1); returns them
+  ring(ob, count, radius, center=(0,0), face=True)   ob and count-1 linked copies on a
+      circle, turned along it; returns them
+Helpers that make something return it. scatter and ring run again replace their copies.
+## modelling: the shape of objects
+  modifier(ob, kind, name=None, **settings)   add a modifier, or set the one of that name:
+      modifier(ob, "BEVEL", width=0.1); kind as in bpy or as Blender shows it ("Array");
+      returns it
+  apply(ob, transform=True, modifiers=False)   bake into the data, the look stays; transform:
+      True rotation and scale, "all" location too; modifiers: True (those that render, in
+      order) or names
+  boolean(ob, cutter, op="DIFFERENCE", apply=False)   Boolean modifier named after the cutter,
+      op UNION INTERSECT too, the cutter hidden; apply: baked in, cutter removed
+  join(objects, name=None)   join into the first object; returns it
+  separate(ob, by="LOOSE")   split into objects: LOOSE parts, MATERIAL, SELECTED; returns all
+      parts, ob first
+  dup(ob, loc=None, rot=None, scale=None, linked=True, name=None)   copy sharing the mesh
+      (linked=False: its own), placed as given
+  place_on(ob, target=None, gap=0.0)   move ob up or down until its lowest point rests on the
+      target (first over its middle if not over it), else on what is below it, else z=0;
+      a sphere added at z=0 is half sunk
+Mesh data, bmesh, UV, origin, bpy.ops without a context error: help mesh.
+## mesh: mesh data, bmesh, UV, origin; bpy.ops without "poll() failed, context is incorrect"
+  mesh(name, verts, faces=(), edges=(), mat=None, loc=(0,0,0))   object from vertices and
+      faces (lists of vertex indices), checked; closed shapes get outward normals
+  edit(ob)   with edit(ob) as bm: bmesh of the mesh, written back after the block, closed parts
+      with outward normals; no operator, any mode
+  uv(ob, method="smart", **params)   UV unwrap: smart cube cylinder sphere unwrap; params go to
+      its uv operator (uv.smart_project ...)
+  origin(ob, where="BOTTOM")   move the origin, not the shape: BOTTOM, CENTER of its box,
+      GEOMETRY (mean of the vertices) or a point (x, y, z) in the world
+  op(name, /, objects=None, mode=None, select_all=True, **params)   run any operator
+      ("uv.smart_project", params its own) where its poll passes: objects (names too)
+      selected, the first active, in mode (None: EDIT for mesh. uv. curve. armature., else
+      OBJECT), in EDIT all selected unless select_all=False; all comes back after, also on
+      error; returns the active object
+  ctx(objects, mode="OBJECT", select_all=True)   the same for several operators:
+      with ctx(ob, "EDIT"): bpy.ops.mesh.inset(thickness=0.1); ...
+The data API needs no context: prefer it where there is one (ob.location, modifiers, bmesh).
+## shapes: solids from a few numbers, Blender's node groups, array, mirror
+  lathe(name, profile, mat=None, segments=32, loc=(0,0,0), angle=360, rot=(0,0,0))
+      profile [(r, z), ...] turned around Z: vase, glass, column; closed where r is 0; a
+      profile that ends where it starts: a ring; normals out, smooth, UVs
+  extrude(name, outline, depth, mat=None, loc=(0,0,0), bevel=0, rot=(0,0,0))   closed prism:
+      outline [(x, y), ...] filled, z 0 to depth; [outer, hole, ...] for holes; bevel:
+      rounded edges (a Bevel modifier)
+  tube(name, points, radius, mat=None, closed=False, segments=12, smooth=True)   closed
+      mesh along [(x, y, z), ...] or a curve object: cable, pipe, handle; smooth: round
+      bends through the points, False: straight, mitered corners
+  curve(name, points, mat=None, closed=False, smooth=True)   curve through the points, a
+      path; smooth: Bezier, False: straight lines
+  essentials(name=None, target=None, **inputs)   node group Blender ships (Curve to Tube,
+      Scatter on Surface, Bloom ...), appended once; on an object a modifier, on a node
+      tree, material or scene a node; inputs by socket name (profile_resolution=12);
+      essentials(): the names
+  array(ob, count, offset=(1,0,0), relative=True, merge=False)   Array modifier: offset in
+      sizes of ob or (relative=False) meters; merge: weld copies that touch
+  mirror(ob, axis="X", bisect=False)   Mirror modifier at the origin, axis "X", "XY" ...;
+      bisect: cut at the plane first
+Run again, each changes what has its name: no copies.
+## materials: colors and materials
+  col(color)   linear (r, g, b) for bpy, from "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1
+  flat(name, color, strength=1)   material with one unlit color
+  toon(name, base, shadow, split=0.35)   two flat colors, lit and shadow; needs a light
+  pbr(name, color, roughness=0.5, metallic=0, emission=None, strength=1)   lit material
+      (Principled BSDF); emission: it glows in that color
+  gradient(name, stops, axis="Y")   unlit gradient across the object along axis; stops:
+      [(position 0-1, color), ...]
+  ink(ob, width=0.03)   dark outline around a mesh object; again: the new width
+  material(name)   (material, node tree) with the tree emptied, to build your own nodes
+A material made again with its name is rebuilt in place, its objects keep it.
+## textures: image files and patterns into a material
+  texture(mat_or_name, path, kind="color", projection="UV", scale=1.0)   image file into the
+      material: kind color, roughness metal normal bump alpha (read as data); projection
+      BOX needs no UV map; a name makes a white pbr() first; returns the material
+  noise(mat, scale=5, detail=2, colors=("#ffffff", "#000000"), into="color")   cloudy noise:
+      dirt, rock; into: color roughness metal bump alpha; colors may be numbers (0.2, 0.8)
+  voronoi(mat, scale=5, colors=("#ffffff", "#000000"), into="color")   cells, first color in
+      the middle of each
+  checker(mat, scale=5, colors=("#ffffff", "#000000"), into="color")   checkerboard
+  bricks(mat, scale=2.5, colors=("#a04a32", "#7c3a2a"), mortar="#c8c0b0", into="color")
+      bricks in level rows on walls and floors; into="bump": sunk mortar
+  stripes(mat, scale=5, colors=("#ffffff", "#000000"), into="color", axis="Z")   bands of the
+      colors along axis (X Y Z, "XY", or (x, y, z))
+Patterns sit on the object (they move with it, no UV map needed); scale: per unit of the mesh.
+A texture again into the same input replaces the one before.
+## light: lights and the world
+  light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), color=None, target=None, **data)
+      kind: SUN POINT SPOT AREA; target (x, y, z) or an object aims it; **data sets the
+      light: size=, spot_size=, ...
+  world(color, strength=1)   background color, it lights the scene too
+  lights(style="studio", target=None, strength=1.0)   lights placed and aimed by the size
+      of target (None: the subjects), as bright for a coin as for a house; style studio
+      product outdoor night; replaced when run again
+  exposure(target=0.45, width=48)   set the view exposure so the picture's mean is about
+      target: test renders, small; returns the stops
+  hdri(name="studio", strength=1.0, rot=0)   world lit by an HDRI Blender ships: city
+      courtyard forest interior night studio sunrise sunset; or an image file; rot: degrees
+  sky(elevation=35, rotation=0, strength=1.0)   physical daylight sky with its sun, shadows
+      in Cycles and EEVEE; elevation over the horizon, rotation clockwise from +Y, degrees
+## camera: cameras and what they see
+  camera(loc, target, lens=35, ortho=None, name="Camera")   scene camera that looks at
+      target (point or object); ortho: orthographic with that scale
+  frame(objects=None, cam=None, margin=0.1, frames=None)   move the camera along its view
+      until the objects (names too) just fit; None: all but big planes; frames="all": fit
+      them at every frame, for what moves
+  aim(ob, target)   turn a camera, light or object to look at a point or object
+  focus(cam=None, target=None, fstop=2.8)   depth of field, sharp at target (object or
+      meters, None: the subjects); smaller fstop, more blur; fstop=None: off
+  turntable(objects=None, turns=1, cam=None, height=0.3, lens=50)   the camera circles the
+      objects over the frame range, even speed, a clean loop
+  follow(ob, path, frames=None, turn=True)   ob moves along the curve path from start to end
+      over frames (start, end); turn: faces where it goes
+  cut(frame, cam)   cam is the scene camera from frame on
+## animation: keyframes
+  key(ob, frame, *paths, interp="LINEAR", **values)   set values and keyframe them:
+      key(ob, 24, location=(0,0,2)); one axis: location_z=2; rot=, rot_z= in degrees;
+      energy=, lens= of ob.data, strength=, color= of a material or world are found;
+      other paths: key(ob, 24, "data.energy") keys as is, **{"data.energy": 5} sets;
+      interp until the next key: BEZIER EASE_IN EASE_OUT CONSTANT ...
+  keys(ob, path=None)   the frames ob has keys at: [1, 24]
+  fcurves(ob, path=None)   its F-curves, Blender 5 channelbags too ("location", "data.energy")
+  loop(ob, path=None, mode="REPEAT", offset=False)   the keys repeat for ever; MIRROR: there
+      and back; offset: each round goes on from the last (a walk)
+  shake(ob, strength=0.1, scale=8.0, path="location", seed=0)   random shake on top of the
+      motion (handheld camera, rumble); strength in meters, degrees for rotation_euler
+  track NAME [--start N] [--end N] [--step N]   where objects are frame by frame: x y z, the
+      lowest point, speed per second; motion checked by numbers
+## rigging: armatures, bones, weights, poses
+  rig(ob, bones, name=None, weights="AUTO")   armature for the mesh ob: bones [(name, head,
+      tail), (name, head, tail, parent), ...] in world coordinates; ob bound with AUTO
+      weights (bone heat, else ENVELOPE), ENVELOPE or NONE; again: replaced
+  pose(arm, bone, frame=None, rot=None, loc=None, scale=None)   pose a bone, rot in degrees
+      around its own axes; with frame: keyed there
+## physics: rigid bodies, cloth, baking
+  rigid(ob, kind="ACTIVE", mass=1.0, shape="CONVEX_HULL", friction=0.5, bounce=0.1)   ob
+      falls and collides (ACTIVE) or stays (PASSIVE); shape MESH BOX SPHERE too
+  collider(ob, friction=0.5, bounce=0.0)   ob stays and stops what falls: rigid bodies and
+      cloth
+  cloth(ob, preset="cotton", pin=None, quality=5)   ob drapes over colliders; preset cotton
+      silk leather rubber denim; pin: a vertex group that stays; needs a subdivided mesh
+  bake()   compute every simulation over the frames and keep it; run again after changes
+Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake() first.
+## render: settings and output
+  render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
+      engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video);
+      flat_colors: no tone mapping, the colors as chosen
+  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]]   the
+      frames as DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the
+      frames without a file; --estimate: how long it would take, from one small frame;
+      --detach N: in N more Blenders (1), the scene as it is now, each every Nth frame;
+      this one stays free
+  jobs [--cancel ID]   renders in the background: frames done, time a frame, time left
+  wait [ID] [--timeout 100]   until the jobs are done, at most so long; says how far they are
+  video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an
+      H.264 video; Q lossless high medium low; FILE: a sound (wav, mp3) underneath
+  still FILE [--frame N] [--transparent]   one frame at full size to deliver: .png .jpg .exr
+      .webp .tif; --transparent: no background (png exr webp tif)
+  film(transparent=None, motion_blur=None, time_limit=None, denoise=None)   picture settings,
+      None leaves one as it is; time_limit: seconds a frame may take, Cycles (EEVEE 5.3+)
+  use_gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
+## compositing: effects on the rendered picture
+  post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0)   effects in every frame, look
+      and still: bloom glow round bright parts (1 is clear), vignette darker corners 0-1,
+      grain 0-1, contrast -1 to 1, aberration color fringes 0-1; post(): none
+## check: see the scene and find problems
+  scene   short summary of the scene
+  inspect NAME   facts about objects (* and ? work), defaults left out
+  visible [--frame N]   how much of the picture each object covers, in %, and what is hidden
+      behind others: numbers instead of a picture
+  imgstats FILE   brightness, contrast, % white, % black, saturation of a picture
+  diff A B [--out FILE]   what changed between two pictures: share, where, how much; --out: a
+      picture with the change in red
+  measure A B   how two objects stand: per axis gap or overlap, which is above, middles apart
+  look FILE [--frame N] [--width 480] [--fast] [--crop NAME]   one frame as a small picture;
+      --fast: Workbench in solid colors, the layout in a fraction of the time; --crop: only
+      the part NAME fills, in detail
+  preview FILE [--count 8] [--columns 4] [--width 240]   frames of the animation in one
+      picture, fast like look --fast, nothing rendered
+  sheet DIR FILE [--count 8] [--columns 4] [--width 320]   rendered frames in one picture
+  check [DIR] [--video FILE] [--frames N]   quality gate: the scene, rendered frames and their
+      video; prints only problems, E must be fixed, W is a hint; --frames: how many there are
+## assets: import, export, deliver
+  load(path, size=None, ground=True, at=(0,0,0), name=None)   a model file in: obj stl ply fbx
+      glb gltf usd usdz abc, or the objects of a .blend; under an empty, the largest side
+      size, its middle over at, standing on the ground; returns the empty
+  import FILE [--size S] [--at X,Y,Z] [--name N] [--no-ground]   load() as a command, one
+      line on what came in
+  export FILE [--objects PATTERN] [--no-modifiers]   objects to obj stl ply fbx glb gltf usd
+      usdz abc, modifiers applied; read back and compared, one line
+  deliver FILE   save a .blend with every image, font and sound packed in: it opens anywhere
+## recovery: go back, stopped steps, crashes
+  checkpoint [NAME]   keep the scene as it is now; no NAME: list them
+  restore NAME   back to a checkpoint, your variables follow; old:NAME: of a crashed Blender
+  reset   forget your variables, keep bpy and the helpers
+  undo [N]   take back your last N run steps that changed the scene (1), queries are passed
+      over; your variables follow, it names those whose data is gone; not past a file load
+A step stopped by its timeout leaves the scene as far as the code got (run --atomic: as it
+was before). A command your tool killed stops its step; the next one says so. render DIR
+--missing goes on with a render.
+  doctor [--blender PATH]   what this machine can do, with or without a Blender: version,
+      helpers, FFmpeg, GPU (EEVEE, Workbench and look need one), Cycles devices, disk; E, W
+      say what to change
+After a crash, start names the checkpoints left. Crashes on render, or EEVEE very slow: doctor.
 """
 
+import contextlib
 import math
 import os
-import random  # noqa: F401, for the code of the agent
+import random
+import re
 
 import bpy
-from mathutils import Vector  # noqa: F401, for the code of the agent
+from mathutils import Matrix, Vector
 
 
-def col(text):
-    """sRGB hex color to linear RGB."""
+def col(color):
+    """sRGB color to linear RGB: "#rrggbb", "#rgb" (# may be left out) or (r, g, b) from 0 to 1."""
     def lin(c):
         return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-    text = text.lstrip("#")
-    return tuple(lin(int(text[i:i + 2], 16) / 255.0) for i in (0, 2, 4))
+    if isinstance(color, str):
+        match = re.fullmatch(r"#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})", color.strip())
+        if not match:
+            raise ValueError("bad color {!r}, use '#rrggbb'".format(color))
+        text = match.group(1)
+        if len(text) == 3:
+            text = "".join(c * 2 for c in text)
+        return tuple(lin(int(text[i:i + 2], 16) / 255.0) for i in (0, 2, 4))
+    try:
+        rgb = [float(c) for c in color][:3]
+    except (TypeError, ValueError):
+        rgb = []
+    # Colors from 0 to 255 are a common slip, they would all come out white.
+    if len(rgb) != 3 or not all(0.0 <= c <= 1.0 for c in rgb):
+        raise ValueError("bad color {!r}, use (r, g, b) from 0 to 1 or '#rrggbb'".format(color))
+    return tuple(lin(c) for c in rgb)
+
+
+def _nodes(owner):
+    """The node tree of a material or world. Blender 5 always uses it and warns about use_nodes."""
+    if bpy.app.version < (5, 0, 0) and not owner.use_nodes:
+        owner.use_nodes = True
+    return owner.node_tree
 
 
 def material(name):
-    mat = bpy.data.materials.new(name)
-    if mat.node_tree is None:
-        mat.use_nodes = True
-    mat.node_tree.nodes.clear()
-    return mat, mat.node_tree
+    """A material with an empty node tree. The material of that name is reused if there is one:
+    the objects that have it keep it, and a step that runs again makes no Name.001."""
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    tree = _nodes(mat)
+    tree.nodes.clear()
+    return mat, tree
 
 
 def toon(name, base, shadow, split=0.35):
@@ -74,6 +344,8 @@ def toon(name, base, shadow, split=0.35):
     tree.links.new(to_rgb.outputs[0], ramp.inputs[0])
     tree.links.new(ramp.outputs[0], emission.inputs[0])
     tree.links.new(emission.outputs[0], out.inputs[0])
+    # Workbench (look --fast) shows the display color, it does not read the nodes.
+    mat.diffuse_color = (*col(base), 1)
     return mat
 
 
@@ -84,6 +356,7 @@ def flat(name, color, strength=1.0):
     emission.inputs["Strength"].default_value = strength
     out = tree.nodes.new("ShaderNodeOutputMaterial")
     tree.links.new(emission.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(color), 1)
     return mat
 
 
@@ -93,7 +366,9 @@ def gradient(name, stops, axis="Y"):
     coords = tree.nodes.new("ShaderNodeTexCoord")
     split = tree.nodes.new("ShaderNodeSeparateXYZ")
     ramp = tree.nodes.new("ShaderNodeValToRGB")
-    stops = sorted(stops)
+    # By position only: two stops at one place would compare their colors, "#fff" with a tuple.
+    stops = sorted(stops, key=lambda stop: stop[0])
+    axis = axis.upper()
     elements = ramp.color_ramp.elements
     while len(elements) < len(stops):
         elements.new(1.0)
@@ -106,6 +381,25 @@ def gradient(name, stops, axis="Y"):
     tree.links.new(split.outputs[axis], ramp.inputs[0])
     tree.links.new(ramp.outputs[0], emission.inputs[0])
     tree.links.new(emission.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(stops[len(stops) // 2][1]), 1)
+    return mat
+
+
+def pbr(name, color, roughness=0.5, metallic=0.0, emission=None, strength=1.0):
+    """A lit material (Principled BSDF), optionally glowing in the color `emission`."""
+    mat, tree = material(name)
+    bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (*col(color), 1)
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = metallic
+    if emission is not None:
+        bsdf.inputs["Emission Color"].default_value = (*col(emission), 1)
+        bsdf.inputs["Emission Strength"].default_value = strength
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(bsdf.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(color), 1)
+    mat.roughness = roughness
+    mat.metallic = metallic
     return mat
 
 
@@ -114,7 +408,8 @@ def _radians(angles):
 
 
 def ink(ob, width=0.03):
-    """Ink outline: a second, slightly larger hull that is only visible from the inside."""
+    """Ink outline: a second, slightly larger hull that is only visible from the inside. An
+    outline the object has already gets the new width, a second one would only cost time."""
     mat = bpy.data.materials.get("Ink")
     if mat is None:
         mat = flat("Ink", "#1c1626")
@@ -122,44 +417,119 @@ def ink(ob, width=0.03):
         # For shadows too. Otherwise the hull shades the object it surrounds, and the object
         # shows nothing but its shadow color.
         mat.use_backface_culling_shadow = True
-    ob.data.materials.append(mat)
-    mod = ob.modifiers.new("Ink", 'SOLIDIFY')
+    materials = ob.data.materials
+    if mat.name not in [m.name for m in materials if m]:
+        materials.append(mat)
+    mod = ob.modifiers.get("Ink") or ob.modifiers.new("Ink", 'SOLIDIFY')
     mod.thickness = width
     mod.offset = 1.0
     mod.use_flip_normals = True
     mod.use_rim = False
-    mod.material_offset = len(ob.data.materials) - 1
+    mod.material_offset = [m.name if m else "" for m in materials].index(mat.name)
     ob.visible_shadow = True
     return ob
+
+
+def _remove(objects):
+    """Remove the objects, then their data (mesh, curve, light, camera) that no object uses now."""
+    data = list(dict.fromkeys(ob.data for ob in objects if ob.data is not None))
+    # In one go: one by one, every removal looks through the whole file (1 s for 2000).
+    bpy.data.batch_remove(objects)
+    bpy.data.batch_remove([d for d in data if d.users == 0])
+
+
+def _replace(name, ob):
+    """Give the new object `ob` the name. An object that has the name already is removed, and
+    what pointed to it (a child, a constraint, the scene camera) points to `ob` instead."""
+    old = bpy.data.objects.get(name)
+    if old is not None and old != ob:
+        # `ob` takes the place of the old object in its collections, not a second one there.
+        homes = list(ob.users_collection)
+        for collection in homes:
+            collection.objects.unlink(ob)
+        old.user_remap(ob)
+        if not ob.users_collection:
+            for collection in homes:
+                collection.objects.link(ob)
+        _remove([old])
+    ob.name = name
+    _name_data(ob)
+    return ob
+
+
+def _name_data(ob):
+    """Name the data after the object, unless other objects share it."""
+    if ob.data is not None and ob.data.users == 1:
+        ob.data.name = ob.name
+
+
+def _smooth(mesh, smooth):
+    """True: smooth faces, False: flat ones, a number: smooth, but edges between faces at a
+    larger angle (degrees) stay sharp, like the rims of a cylinder."""
+    if smooth is False or smooth is None:
+        mesh.shade_flat()
+        return
+    mesh.shade_smooth()
+    if smooth is True:
+        return
+    if hasattr(mesh, "set_sharp_from_angle"):
+        mesh.set_sharp_from_angle(angle=math.radians(smooth))
+    else:
+        # Blender 4.0 and older.
+        mesh.use_auto_smooth = True
+        mesh.auto_smooth_angle = math.radians(smooth)
+
+
+def _object_mode():
+    """Leave edit (or another) mode, which code of the agent can leave on. The add operators
+    would else put a new mesh into the edited object, and the others refuse to run."""
+    if bpy.context.mode != 'OBJECT' and bpy.context.object is not None:
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def _aim_point(target):
+    """(x, y, z) of a point, or where an object is in the world."""
+    if isinstance(target, bpy.types.Object):
+        bpy.context.view_layer.update()
+        return target.matrix_world.translation.copy()
+    return Vector(target)
 
 
 def finish(mat, smooth=True, name=None):
     """Give the object that an operator just added its material and name."""
     ob = bpy.context.active_object
     ob.data.materials.append(mat)
-    if smooth:
-        ob.data.shade_smooth()
+    _smooth(ob.data, smooth)
     if name:
-        ob.name = name
+        _replace(name, ob)
     return ob
 
 
+# Kind: mesh operator, smooth by default (an angle: edges sharper than that stay sharp).
 _ADD = {
     "plane": ("primitive_plane_add", False),
     "cube": ("primitive_cube_add", False),
     "circle": ("primitive_circle_add", False),
     "sphere": ("primitive_uv_sphere_add", True),
     "ico": ("primitive_ico_sphere_add", True),
-    "cylinder": ("primitive_cylinder_add", True),
-    "cone": ("primitive_cone_add", True),
+    "cylinder": ("primitive_cylinder_add", 30),
+    "cone": ("primitive_cone_add", 30),
+    "torus": ("primitive_torus_add", True),
+    "monkey": ("primitive_monkey_add", True),
+    "grid": ("primitive_grid_add", False),
 }
 
 
 def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=None,
         ink_width=None, shadow=None, **op):
+    if kind not in _ADD:
+        raise ValueError("no kind {!r}, kinds: {:s}".format(kind, " ".join(_ADD)))
     operator, smooth_default = _ADD[kind]
+    _object_mode()
     getattr(bpy.ops.mesh, operator)(location=loc, rotation=_radians(rot), **op)
     ob = finish(mat, smooth_default if smooth is None else smooth, name)
+    if isinstance(scale, (int, float)):
+        scale = (scale, scale, scale)
     if scale is not None:
         ob.scale = scale
     if ink_width:
@@ -169,21 +539,171 @@ def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=N
     return ob
 
 
-def key(ob, frame, *paths, **values):
-    """Keyframe the given paths as they are, and the given values after setting them."""
-    for path in paths:
-        ob.keyframe_insert(path, frame=frame)
-    for path, value in values.items():
-        setattr(ob, path, value)
-        ob.keyframe_insert(path, frame=frame)
+def text(body, mat, name=None, loc=(0, 0, 0), rot=(90, 0, 0), size=1.0, extrude=0.05,
+         align="CENTER"):
+    """3D text. Standing up by default, so that a camera on the -Y side can read it."""
+    data = bpy.data.curves.new(name or "Text", 'FONT')
+    data.body = body
+    data.size = size
+    data.extrude = extrude
+    data.align_x = align.upper()
+    data.align_y = 'CENTER'
+    data.materials.append(mat)
+    ob = bpy.data.objects.new(name or "Text", data)
+    bpy.context.collection.objects.link(ob)
+    if name:
+        _replace(name, ob)
+    ob.location = loc
+    ob.rotation_euler = _radians(rot)
     return ob
 
 
-def light(kind, name, energy, loc=(0, 0, 0), rot=(0, 0, 0), **data):
-    bpy.ops.object.light_add(type=kind, location=loc, rotation=_radians(rot))
-    ob = bpy.context.active_object
-    ob.name = name
+def _fcurves(data):
+    """The F-curves of the action of an ID. Blender 4.4 and newer keep them per slot."""
+    anim = data.animation_data
+    if not anim or not anim.action:
+        return ()
+    if not hasattr(anim, "action_slot"):
+        return anim.action.fcurves
+    from bpy_extras import anim_utils
+    bag = anim_utils.action_get_channelbag_for_slot(anim.action, anim.action_slot)
+    return bag.fcurves if bag else ()
+
+
+def _socket(tree, name):
+    """The open input `name` of the shader of a material or world: "strength" is the Strength
+    of an Emission or the Emission Strength of a Principled BSDF, "color" its (Base) Color."""
+    label = name.replace("_", " ").lower()
+    for node in tree.nodes:
+        if node.type in {'EMISSION', 'BSDF_PRINCIPLED', 'BACKGROUND'}:
+            for socket in node.inputs:
+                if not socket.is_linked and socket.name.lower() in (
+                        label, "base " + label, "emission " + label):
+                    return socket
+    return None
+
+
+def _property(owner, name):
+    """(owner, name) of what key() sets: an input of a material or world, a property of the
+    data of an object (energy of a light, lens of a camera), or else of the owner itself."""
+    tree = getattr(owner, "node_tree", None)
+    if tree is not None and isinstance(owner, (bpy.types.Material, bpy.types.World)):
+        socket = _socket(tree, name)
+        if socket is not None:
+            return socket, "default_value"
+    data = owner.data if isinstance(owner, bpy.types.Object) else None
+    if data is not None and name in data.bl_rna.properties:
+        return data, name
+    return owner, name
+
+
+def _split_path(path):
+    """'modifiers["A.1"].width' -> ('modifiers["A.1"]', 'width'): at the last dot outside []."""
+    depth = 0
+    for i in range(len(path) - 1, -1, -1):
+        depth += {"]": 1, "[": -1}.get(path[i], 0)
+        if path[i] == "." and depth == 0:
+            return path[:i], path[i + 1:]
+    return "", path
+
+
+# Names of add() that key() takes too, and whether the values are degrees.
+_KEY_ALIASES = {"loc": ("location", False), "rot": ("rotation_euler", True)}
+
+
+def _key_target(ob, path):
+    """(owner, name, index, degrees) of a path of key(): "location", "data.energy",
+    "location[2]", "location_z" or ("location", 2). Index -1 is the whole array."""
+    index = -1
+    if isinstance(path, tuple):
+        path, index = path
+    match = re.fullmatch(r"(.+)\[(\d+)\]", path) or re.fullmatch(r"(.+)\.([xyzw])", path)
+    if match:
+        path, number = match.groups()
+        index = int(number) if number.isdigit() else "xyzw".index(number)
+    head, name = _split_path(path)
+    # Blender reads names in double quotes only: modifiers['Bevel'] -> modifiers["Bevel"].
+    head = re.sub(r"\['([^'\]]*)'\]", r'["\1"]', head)
+    owner = ob
+    if head:
+        try:
+            owner = ob.path_resolve(head)
+        except ValueError:
+            raise ValueError("no {!r} in {:s}".format(head, ob.name)) from None
+
+    def resolve(name):
+        name, degrees = _KEY_ALIASES.get(name, (name, False))
+        return (*_property(owner, name), degrees)
+    found = resolve(name)
+    # One axis: location_z, rot_x, scale_y; unless that is the name of a property (shift_x).
+    axis = re.fullmatch(r"(\w+)_([xyzw])", name)
+    if index < 0 and axis and not hasattr(found[0], found[1]):
+        index = "xyzw".index(axis.group(2))
+        found = resolve(axis.group(1))
+    return found[0], found[1], index, found[2]
+
+
+# Easing of the interpolation, for the names that are not one of Blender.
+_EASE = {"EASE_IN": ("SINE", 'EASE_IN'), "EASE_OUT": ("SINE", 'EASE_OUT')}
+
+
+def _interpolate(owner, name, index, frame, interp):
+    """Set the interpolation of the keys at that frame, from them to the next key."""
+    kind, easing = _EASE.get(interp, (interp, 'AUTO'))
+    path = owner.path_from_id(name)
+    for curve in _fcurves(owner.id_data):
+        if curve.data_path != path or index >= 0 and curve.array_index != index:
+            continue
+        # Keys are sorted by frame and mostly made in order: from the end it is a short way.
+        for point in reversed(curve.keyframe_points):
+            if point.co.x < frame - 0.01:
+                break
+            if point.co.x < frame + 0.01:
+                point.interpolation = kind
+                point.easing = easing
+
+
+def key(ob, frame, *paths, interp="LINEAR", **values):
+    """Keyframe the given paths as they are, and the given values after setting them.
+
+    Blender 5 gives keys made from Python a Bezier curve, whatever the preferences say, so the
+    interpolation is always set here."""
+    interp = (interp or "LINEAR").upper()
+    kinds = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items.keys()
+    if interp not in kinds and interp not in _EASE:
+        raise ValueError("no interp {!r}, use LINEAR, BEZIER, EASE_IN, EASE_OUT, CONSTANT, "
+                         "BOUNCE ...".format(interp))
+    targets = [_key_target(ob, path)[:3] for path in paths]
+    for path, value in values.items():
+        owner, name, index, degrees = _key_target(ob, path)
+        if degrees:
+            value = math.radians(value) if index >= 0 else _radians(value)
+        current = getattr(owner, name)
+        if isinstance(value, str) and not isinstance(current, str) and index < 0:
+            # A color, for a property of 3 values (light) or 4 (node input).
+            value = (*col(value), 1.0)[:len(current)]
+        if index >= 0:
+            current[index] = value
+        else:
+            setattr(owner, name, value)
+        targets.append((owner, name, index))
+    for owner, name, index in targets:
+        owner.keyframe_insert(name, index=index, frame=frame)
+        _interpolate(owner, name, index, frame, interp)
+    return ob
+
+
+def light(kind, name, energy, loc=(0, 0, 0), rot=(0, 0, 0), color=None, target=None, **data):
+    _object_mode()
+    bpy.ops.object.light_add(type=kind.upper(), location=loc, rotation=_radians(rot))
+    ob = _replace(name, bpy.context.active_object)
     ob.data.energy = energy
+    if color is not None:
+        ob.data.color = col(color)
+    if target is not None:
+        # A light shines along its -Z axis.
+        direction = _aim_point(target) - Vector(loc)
+        ob.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
     for path, value in data.items():
         setattr(ob.data, path, value)
     return ob
@@ -193,41 +713,69 @@ def world(color, strength=1.0):
     scene = bpy.context.scene
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
-    scene.world.use_nodes = True
-    background = next(n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND')
+    tree = _nodes(scene.world)
+    background = next((n for n in tree.nodes if n.type == 'BACKGROUND'), None)
+    if background is None:
+        # A tree the agent emptied or built without one: a background at the world output.
+        background = tree.nodes.new("ShaderNodeBackground")
+        out = next((n for n in tree.nodes if n.type == 'OUTPUT_WORLD' and n.is_active_output),
+                   None) or tree.nodes.new("ShaderNodeOutputWorld")
+        tree.links.new(background.outputs[0], out.inputs["Surface"])
     background.inputs["Color"].default_value = (*col(color), 1)
     background.inputs["Strength"].default_value = strength
+    # The background of Workbench (look --fast).
+    scene.world.color = col(color)
+
+
+# Data that is removed with the objects once nothing uses it. Materials before images, which
+# they use.
+_UNUSED = ("meshes", "curves", "cameras", "lights", "materials", "node_groups", "textures",
+           "images", "actions")
+
+
+def _purge():
+    """Remove the data that nothing uses, so that names start clean. Removing a material can
+    leave its image unused, so again a few times."""
+    for _round in range(8):
+        unused = [d for kind in _UNUSED for d in getattr(bpy.data, kind) if d.users == 0]
+        if not unused:
+            return
+        bpy.data.batch_remove(unused)
+
+
+def _set_fps(render, fps):
+    """A frame rate such as 24 or 29.97: Blender keeps it as fps / fps_base."""
+    render.fps = max(1, round(fps))
+    render.fps_base = render.fps / fps
 
 
 def clear(frames=1, fps=24):
-    for ob in list(bpy.data.objects):
-        bpy.data.objects.remove(ob)
+    _remove(list(bpy.data.objects))
+    _purge()
     scene = bpy.context.scene
+    scene.timeline_markers.clear()
     scene.frame_start = 1
     scene.frame_end = frames
-    scene.render.fps = fps
-    # Straight moves between keyframes unless the agent asks for something else.
+    _set_fps(scene.render, fps)
+    # Straight moves between keyframes unless the agent asks for something else, also for the
+    # keyframe operators.
     bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
 
 
-def viewport(shading='RENDERED', camera=True):
-    space = bpy.context.area.spaces.active
-    space.shading.type = shading
-    if camera:
-        space.region_3d.view_perspective = 'CAMERA'
-    space.overlay.show_floor = False
-    space.overlay.show_axis_x = False
-    space.overlay.show_axis_y = False
-    bpy.ops.object.select_all(action='DESELECT')
-
-
-def camera(loc, target, lens=35):
-    aim = bpy.data.objects.new("Camera Target", None)
+def camera(loc, target, lens=35, ortho=None, name="Camera"):
+    # Before the old target goes, which may be the object given.
+    point = _aim_point(target)
+    _object_mode()
+    aim = bpy.data.objects.new(name + " Target", None)
     bpy.context.collection.objects.link(aim)
-    aim.location = target
+    aim = _replace(name + " Target", aim)
+    aim.location = point
     bpy.ops.object.camera_add(location=loc)
-    cam = bpy.context.active_object
+    cam = _replace(name, bpy.context.active_object)
     cam.data.lens = lens
+    if ortho:
+        cam.data.type = 'ORTHO'
+        cam.data.ortho_scale = ortho
     track = cam.constraints.new('TRACK_TO')
     track.target = aim
     track.track_axis = 'TRACK_NEGATIVE_Z'
@@ -236,15 +784,266 @@ def camera(loc, target, lens=35):
     return cam
 
 
-def render_setup(width, height, fps=24, samples=32, flat_colors=True):
+def cut(frame, cam):
+    """From `frame` on the scene is seen through `cam`: a marker bound to the camera. Before the
+    first cut the camera of the first cut is used."""
+    markers = bpy.context.scene.timeline_markers
+    marker = next((m for m in markers if m.frame == frame), None) or markers.new(
+        cam.name, frame=frame)
+    marker.name = cam.name
+    marker.camera = cam
+    return marker
+
+
+def delete(pattern):
+    """Remove the objects whose names match the pattern (* ? [ ] work), or the objects given,
+    and their data that no object uses now. Returns how many objects were removed."""
+    import fnmatch
+    objects = []
+    # A list may hold names and patterns too.
+    for item in [pattern] if isinstance(pattern, (str, bpy.types.Object)) else pattern:
+        if isinstance(item, str):
+            objects += [ob for ob in bpy.data.objects if fnmatch.fnmatchcase(ob.name, item)]
+        else:
+            objects.append(item)
+    objects = list(dict.fromkeys(objects))
+    _remove(objects)
+    return len(objects)
+
+
+def parent(child, parent):
+    """Parent the child, or unparent it with None. It stays where it is in the world."""
+    bpy.context.view_layer.update()
+    world = child.matrix_world.copy()
+    child.parent = parent
+    # So the location of the child keeps the numbers it has in the world.
+    child.matrix_parent_inverse = parent.matrix_world.inverted() if parent else Matrix()
+    child.matrix_world = world
+    return child
+
+
+def _copies(ob, count):
+    """[ob] and count - 1 linked copies of it in its collections. Copies that were made of ob
+    before are removed first, so that a step that runs again does not double them."""
+    _remove([o for o in bpy.data.objects if o.get("aif_copy_of") == ob.name and o != ob])
+    # The name of the data may have been taken by the data of the old copies.
+    _name_data(ob)
+    copies = [ob]
+    for i in range(1, count):
+        copy = ob.copy()
+        copy["aif_copy_of"] = ob.name
+        for collection in ob.users_collection:
+            collection.objects.link(copy)
+        copies.append(copy)
+    return copies
+
+
+def scatter(ob, count, area=(-5, 5, -5, 5), seed=0, scale=(0.8, 1.2), rot_z=True, z=None):
+    """ob and count - 1 linked copies at random places in area (x from, x to, y from, y to),
+    the same places for the same seed. ob keeps its own size and turn, so that running the step
+    again changes nothing."""
+    rng = random.Random(seed)
+    size, turn = ob.scale.copy(), ob.rotation_euler.z
+    height = ob.location.z if z is None else z
+    copies = _copies(ob, count)
+    for i, item in enumerate(copies):
+        item.location = (rng.uniform(area[0], area[1]), rng.uniform(area[2], area[3]), height)
+        factor, angle = rng.uniform(*scale), rng.uniform(0.0, 2.0 * math.pi)
+        if i:
+            item.scale = size * factor
+            if rot_z:
+                item.rotation_euler.z = turn + angle
+    return copies
+
+
+def ring(ob, count, radius, center=(0, 0), face=True):
+    """ob and count - 1 linked copies on a circle around center, at the height of ob unless
+    center has a z. With face, each is turned by its angle on the circle (+X points out)."""
+    turn = ob.rotation_euler.z
+    height = center[2] if len(center) > 2 else ob.location.z
+    copies = _copies(ob, count)
+    for i, item in enumerate(copies):
+        angle = 2.0 * math.pi * i / count
+        item.location = (center[0] + radius * math.cos(angle),
+                         center[1] + radius * math.sin(angle), height)
+        if face:
+            item.rotation_euler.z = turn + angle
+    return copies
+
+
+def modifier(ob, kind, name=None, **settings):
+    """Add a modifier and set its settings. The one of that name is set again instead, so that
+    running a step again does not stack a second one."""
+    kind = kind.upper().replace(" ", "_")
+    kinds = bpy.types.Modifier.bl_rna.properties["type"].enum_items
+    # The names Blender shows work too: "Subdivision Surface" is SUBSURF, "Geometry Nodes" NODES.
+    shown = {item.name.upper().replace(" ", "_"): item.identifier for item in kinds}
+    kind = kind if kind in kinds else shown.get(kind, kind)
+    if kind not in kinds:
+        import difflib
+        close = difflib.get_close_matches(kind, list(dict.fromkeys([*kinds.keys(), *shown])), 3)
+        raise ValueError("no modifier kind {!r}{:s}".format(
+            kind, ", close: " + " ".join(close) if close else ""))
+    name = name or kinds[kind].name
+    mod = ob.modifiers.get(name)
+    if mod is not None and mod.type != kind:
+        ob.modifiers.remove(mod)
+        mod = None
+    mod = mod or ob.modifiers.new(name, kind)
+    for path, value in settings.items():
+        setattr(mod, path, value)
+    return mod
+
+
+_GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
+
+def _has_surface(ob):
+    if ob.hide_render or ob.type not in _GEOMETRY_TYPES:
+        return False
+    return ob.type != 'MESH' or len(ob.data.polygons) > 0
+
+
+def _subjects(scene, depsgraph):
+    """What frame() fits by default: every object with a surface, except planes (a mesh whose
+    box is under 1 % as thick as it is long) that are longer than every solid object, such as
+    ground, sky and backdrop. A scene of planes only keeps them all."""
+    sides = {ob: sorted(ob.evaluated_get(depsgraph).dimensions) for ob in scene.objects
+             if _has_surface(ob)}
+    flat = {ob for ob, s in sides.items() if ob.type == 'MESH' and s[0] < 0.01 * s[2]}
+    solid = max((s[2] for ob, s in sides.items() if ob not in flat), default=None)
+    if solid is None:
+        return list(sides)
+    return [ob for ob, s in sides.items() if ob not in flat or s[2] <= solid]
+
+
+def _aim(cam):
+    """The point a TRACK_TO or DAMPED_TRACK constraint keeps the camera looking at, or None."""
+    for con in cam.constraints:
+        if (con.type in {'TRACK_TO', 'DAMPED_TRACK'} and con.target and not con.mute and
+                con.influence > 0):
+            return con.target.matrix_world.translation
+    return None
+
+
+def _frame_points(scene, objects, frames):
+    """World corners of the boxes of the objects: at the current frame, or at the frames given
+    ("all": the first, the last and 10 between), the frame put back after."""
+    if frames is None:
+        frames = [scene.frame_current]
+    elif frames == "all":
+        span = scene.frame_end - scene.frame_start
+        frames = sorted({scene.frame_start + round(i * span / 11) for i in range(12)})
+    now = scene.frame_current
+    points = []
+    try:
+        for number in frames:
+            if number != scene.frame_current:
+                scene.frame_set(number)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            points += [ob.matrix_world @ Vector(corner)
+                       for ob in (o.evaluated_get(depsgraph) for o in objects)
+                       for corner in ob.bound_box]
+    finally:
+        if scene.frame_current != now:
+            scene.frame_set(now)
+    return points
+
+
+def frame(objects=None, cam=None, margin=0.1, frames=None):
+    """Move the camera along its view until the boxes of the objects (at the current frame) just
+    fit into the picture, with `margin` of its width and height free at each side. The camera
+    keeps its direction: a tracking camera moves on the line to its target, and stops before
+    it. An orthographic camera gets a new scale. frames "all" or [numbers]: the boxes at those
+    frames, so something that moves stays in the picture all the way."""
+    if not 0 <= margin < 0.5:
+        raise ValueError("margin is a share of the picture, 0 to 0.5")
     scene = bpy.context.scene
-    engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
-    scene.render.engine = 'BLENDER_EEVEE' if 'BLENDER_EEVEE' in engines else 'BLENDER_EEVEE_NEXT'
-    scene.render.resolution_x = width
-    scene.render.resolution_y = height
+    cam = cam or scene.camera
+    if cam is None or cam.type != 'CAMERA':
+        raise RuntimeError("no camera: make one with camera(...)" if cam is None else
+                           "{:s} is no camera".format(cam.name))
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if objects is None:
+        objects = _subjects(scene, depsgraph)
+    # One object or names do too.
+    if isinstance(objects, (str, bpy.types.Object)):
+        objects = [objects]
+    objects = [bpy.data.objects[o] if isinstance(o, str) else o for o in objects]
+    # The orientation that the constraints give, in view coordinates: the camera looks along -Z.
+    view = cam.evaluated_get(depsgraph).matrix_world.normalized()
+    to_view = view.inverted()
+    points = [to_view @ point for point in _frame_points(scene, objects, frames)]
+    if not points:
+        raise ValueError("frame() has no objects to fit")
+    data = cam.data
+    corners = data.view_frame(scene=scene)
+    xs, ys = [v.x for v in corners], [v.y for v in corners]
+    dx, dy = margin * (max(xs) - min(xs)), margin * (max(ys) - min(ys))
+    left, right, bottom, top = min(xs) + dx, max(xs) - dx, min(ys) + dy, max(ys) - dy
+    near = data.clip_start * 1.1
+    if data.type == 'ORTHO':
+        # The frame grows with the scale, the distance does not matter.
+        data.ortho_scale *= max(1e-6, max(max(p.x / right, p.x / left, p.y / top, p.y / bottom)
+                                          for p in points))
+        forward = min(0.0, min(-p.z - near for p in points))
+    else:
+        depth = -corners[0].z
+        left, right, bottom, top = (s / depth for s in (left, right, bottom, top))
+        # A point is inside at a distance of x / right or more (and so on for each side). Moving
+        # forward takes the same off the distance of every point.
+        forward = min(-p.z - max(p.x / right, p.x / left, p.y / top, p.y / bottom, near)
+                      for p in points)
+    target = _aim(cam)
+    if target is not None:
+        # Past its target, the constraint would turn the camera around.
+        ahead = -(to_view @ target).z
+        forward = min(forward, ahead - max(near, 0.01 * ahead))
+    step = view.to_3x3() @ Vector((0.0, 0.0, -forward))
+    if cam.parent:
+        step = (cam.parent.matrix_world @ cam.matrix_parent_inverse).to_3x3().inverted() @ step
+    cam.location += step
+    data.clip_end = max(data.clip_end, 1.1 * (max(-p.z for p in points) - forward))
+    bpy.context.view_layer.update()
+    return cam
+
+
+def _engine(scene, engine, samples):
+    """Set the render engine: EEVEE, CYCLES or WORKBENCH (BLENDER_EEVEE and the like work too)."""
+    name = engine.upper().replace("BLENDER_", "").replace("_NEXT", "")
+    # The engines are tried by name. The list of the property is no help: Blender fills it by a
+    # function that bl_rna does not call, it names EEVEE alone in Blender 5.
+    names = {"EEVEE": ('BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT'), "CYCLES": ('CYCLES',),
+             "WORKBENCH": ('BLENDER_WORKBENCH',)}
+    if name not in names:
+        raise ValueError("no engine {!r}, use EEVEE, CYCLES or WORKBENCH".format(engine))
+    for identifier in names[name]:
+        # BLENDER_EEVEE_NEXT in Blender 4.2 to 4.5, BLENDER_EEVEE before and after.
+        with contextlib.suppress(TypeError):
+            scene.render.engine = identifier
+            break
+    else:
+        raise RuntimeError("this Blender has no " + name.title())
+    if name == "CYCLES":
+        # A GPU can not be counted on in a headless Blender.
+        scene.cycles.device = 'CPU'
+        scene.cycles.samples = samples
+        import _cycles
+        scene.cycles.use_denoising = bool(getattr(_cycles, "with_openimagedenoise", False))
+
+
+def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE"):
+    scene = bpy.context.scene
+    _engine(scene, engine, samples)
+    # Even: H.264 takes no odd width or height, and the frames are rendered before the video.
+    scene.render.resolution_x = 2 * math.ceil(width / 2)
+    scene.render.resolution_y = 2 * math.ceil(height / 2)
     scene.render.resolution_percentage = 100
-    scene.render.fps = fps
-    scene.render.image_settings.file_format = 'PNG'
+    _set_fps(scene.render, fps)
+    image = scene.render.image_settings
+    if hasattr(image, "media_type"):
+        # Blender 5: a video output knows no PNG, the type comes first.
+        image.media_type = 'IMAGE'
+    image.file_format = 'PNG'
     scene.eevee.taa_render_samples = samples
     if flat_colors:
         # No tone mapping, so the colors on screen are the colors that were chosen.
@@ -254,39 +1053,2985 @@ def render_setup(width, height, fps=24, samples=32, flat_colors=True):
 
 
 # -----------------------------------------------------------------------------
-# Used by the commands of client.py
+# Wave 6a, modelling: operators that never fail on their context, and the mesh work an agent
+# does most (apply, UV, join, separate, bmesh, mesh from data, booleans, copies, placing).
+#
+# "poll() failed, context is incorrect" is the error LLM-written bpy code meets most: an
+# operator needs an active object, a selection, a mode or an editor. ctx() sets the first three
+# for real (the view layer's active object and selection, the object's mode), so every operator
+# called inside sees them the way it would in Blender's window, and puts all back afterwards.
 
-def aif_scene(limit=25):
-    """A summary of the scene that is short enough to read often."""
+# The object mode an operator needs, by the start of its name, when op() is not told one. The
+# first that fits. Adding a primitive works in object mode, though its operator is in mesh.
+_OP_MODES = (
+    (("mesh.primitive_", "curve.primitive_", "surface.primitive_"), 'OBJECT'),
+    (("mesh.", "uv.", "curve.", "surface.", "armature.", "lattice.", "mball."), 'EDIT'),
+    ("pose.", 'POSE'),
+    ("sculpt.", 'SCULPT'),
+    ("paint.weight", 'WEIGHT_PAINT'),
+    ("paint.vertex", 'VERTEX_PAINT'),
+    ("particle.", 'PARTICLE_EDIT'),
+)
+# The kind of object the operators of a module work on, for the line on a failed poll.
+_OP_TYPES = (
+    (("mesh.", "uv.", "sculpt.", "paint."), ('MESH',)),
+    (("curve.", "surface."), ('CURVE', 'SURFACE')),
+    (("armature.", "pose."), ('ARMATURE',)),
+    ("lattice.", ('LATTICE',)),
+    ("mball.", ('META',)),
+)
+# Modules of operators that need an editor of their own, which a Blender without a window lacks.
+_OP_EDITORS = ("node.", "image.", "sequencer.", "graph.", "action.", "clip.", "text.",
+               "console.", "outliner.", "file.", "info.", "nla.", "buttons.", "spreadsheet.")
+# The mode names of bpy.context.mode, for the object modes that mode_set takes.
+_MODE_ALIASES = {"PAINT_WEIGHT": 'WEIGHT_PAINT', "PAINT_VERTEX": 'VERTEX_PAINT',
+                 "PAINT_TEXTURE": 'TEXTURE_PAINT', "PARTICLE": 'PARTICLE_EDIT'}
+# What selects all elements of an object in edit mode, by its type.
+_SELECT_ALL = {'MESH': "mesh", 'CURVE': "curve", 'SURFACE': "curve", 'ARMATURE': "armature",
+               'LATTICE': "lattice", 'META': "mball"}
+# The ways uv() unwraps, the uv operator of each.
+_UV_METHODS = {"smart": "smart_project", "cube": "cube_project", "cylinder": "cylinder_project",
+               "sphere": "sphere_project", "unwrap": "unwrap"}
+# Vertices of an object that place_on() casts rays from, at most: the lowest half of them, the
+# others spread over the object. More cost time and rarely touch first.
+_PLACE_SAMPLES = 300
+
+
+def _alive(item):
+    """False for an object that an operator removed (join): touching it would raise."""
+    try:
+        item.name
+        return True
+    except ReferenceError:
+        return False
+
+
+def _object_of(item, what="object"):
+    """The object of a name, or the object itself."""
+    if isinstance(item, bpy.types.Object):
+        return item
+    if isinstance(item, str):
+        found = bpy.data.objects.get(item)
+        if found is None:
+            import difflib
+            close = difflib.get_close_matches(item, bpy.data.objects.keys(), 3)
+            raise ValueError("no {:s} {:s}{:s}".format(
+                what, item, ", close: " + ", ".join(close) if close else ""))
+        return found
+    raise TypeError("{!r} is no object or name of one".format(item))
+
+
+def _objects_of(objects):
+    """[objects] of an object, a name or a list of them; None stays None (nothing given)."""
+    if objects is None:
+        return None
+    if isinstance(objects, (str, bpy.types.Object)):
+        objects = [objects]
+    return list(dict.fromkeys(_object_of(item) for item in objects))
+
+
+def _mode_name(mode):
+    """The object mode for mode_set: "edit" and "EDIT_MESH" (bpy.context.mode) are EDIT."""
+    name = str(mode or "OBJECT").upper().replace(" ", "_")
+    name = 'EDIT' if name.startswith("EDIT_") and name != "EDIT_GPENCIL" else name
+    name = _MODE_ALIASES.get(name, name)
+    modes = bpy.types.Object.bl_rna.properties["mode"].enum_items.keys()
+    if name not in modes:
+        raise ValueError("no mode {!r}, modes: {:s}".format(mode, " ".join(modes)))
+    return name
+
+
+def _mode_set(mode, ob):
+    """Switch `ob`, the active object, into the object mode. The override keeps a context the
+    agent's code may have set from pointing mode_set to another object."""
+    with bpy.context.temp_override(active_object=ob, object=ob):
+        bpy.ops.object.mode_set(mode=mode)
+
+
+def _leave_modes(layer):
+    """Back to object mode, from any mode of any object of the view layer."""
+    for _round in range(4):
+        moded = [ob for ob in layer if ob.mode != 'OBJECT']
+        if not moded:
+            return
+        ob = layer.active if layer.active in moded else moded[0]
+        layer.active = ob
+        _mode_set('OBJECT', ob)
+
+
+def _select_only(layer, objects):
+    """Exactly these objects selected in the view layer."""
+    chosen = set(ob.name for ob in objects)
+    for ob in layer:
+        if ob.select_get() != (ob.name in chosen):
+            ob.select_set(ob.name in chosen)
+
+
+def _ctx_restore(layer, active, selected, moded, mode, hidden):
+    """Put back what ctx() changed, as far as it still exists: an operator may have removed
+    objects (join) or made new ones. Never an error of its own: the agent's matters more."""
+    with contextlib.suppress(Exception):
+        _leave_modes(layer)
+    with contextlib.suppress(Exception):
+        _select_only(layer, [ob for ob in selected if _alive(ob) and ob.name in layer])
+        if active is None or _alive(active) and active.name in layer:
+            layer.active = active
+    if mode != 'OBJECT' and _alive(active) and active.name in layer:
+        with contextlib.suppress(Exception):
+            # Several objects in edit mode go back into it together, as they were.
+            _select_only(layer, [ob for ob in moded if _alive(ob) and ob.name in layer])
+            _mode_set(mode, active)
+            _select_only(layer, [ob for ob in selected if _alive(ob) and ob.name in layer])
+    for ob, viewport, hide, select in hidden:
+        if _alive(ob):
+            with contextlib.suppress(Exception):
+                ob.hide_viewport = viewport
+                ob.hide_select = select
+                if ob.name in layer:
+                    ob.hide_set(hide)
+
+
+@contextlib.contextmanager
+def ctx(objects, mode="OBJECT", select_all=True):
+    """With these objects selected (the first one active) and in the mode, operators find the
+    context they poll for. Hidden objects are shown meanwhile: hidden ones can be neither
+    selected nor edited. The mode, the selection, the active object and what was hidden come
+    back afterwards, also after an error. objects None: the selection as it is."""
+    layer = bpy.context.view_layer.objects
+    obs = _objects_of(objects)
+    mode = _mode_name(mode)
+    if any(ob.name not in layer for ob in obs or ()):
+        # The view layer learns of objects linked by code (mesh()) only when it is updated.
+        bpy.context.view_layer.update()
+    for ob in obs or ():
+        if ob.name not in layer:
+            raise ValueError("{:s} is in no collection of the view layer: "
+                             "bpy.context.collection.objects.link(ob)".format(ob.name))
+    active = layer.active
+    selected = [ob for ob in layer if ob.select_get()]
+    moded = [ob for ob in layer if ob.mode != 'OBJECT']
+    mode_before = active.mode if active is not None and active in moded else (
+        moded[0].mode if moded else 'OBJECT')
+    hidden = []
+    try:
+        _leave_modes(layer)
+        if obs is not None:
+            for ob in obs:
+                state = (ob, ob.hide_viewport, ob.hide_get(), ob.hide_select)
+                if any(state[1:]):
+                    hidden.append(state)
+                    ob.hide_viewport = False
+                    ob.hide_set(False)
+                    ob.hide_select = False
+            _select_only(layer, obs)
+            layer.active = obs[0] if obs else None
+        target = layer.active
+        if mode != 'OBJECT':
+            if target is None:
+                raise ValueError("{:s} mode needs an object: give it, as op(name, ob)".format(mode))
+            try:
+                _mode_set(mode, target)
+            except (RuntimeError, TypeError) as ex:
+                # mode_set lists only the modes of the active object's type: a light has one.
+                text = str(ex).split("\n")[0]
+                modes = re.search(r"not found in \((.*)\)", text)
+                why = "its modes: " + " ".join(re.findall(r"\w+", modes.group(1))) if modes else \
+                    re.sub(r"^Operator bpy\.ops\.\S+ (failed, )?", "", text)
+                raise RuntimeError("{:s} ({:s}) can not go into {:s} mode; {:s}".format(
+                    target.name, target.type, mode, why)) from None
+            if target.mode != mode:
+                raise RuntimeError("{:s} ({:s}) can not go into {:s} mode".format(
+                    target.name, target.type, mode))
+            module = _SELECT_ALL.get(target.type)
+            if mode == 'EDIT' and select_all and module:
+                getattr(bpy.ops, module).select_all(action='SELECT')
+        yield target
+    finally:
+        _ctx_restore(layer, active, selected, moded, mode_before, hidden)
+
+
+def _op_find(name):
+    """(idname, operator) of "uv.smart_project", "bpy.ops.uv.smart_project" or with "()"."""
+    idname = re.sub(r"^bpy\.ops\.|\(.*\)$", "", str(name).strip())
+    operator = _api_operator(idname)
+    if operator is None:
+        raise ValueError("no op {:s}{:s}".format(idname, _api_close(idname, _api_op_names())))
+    return idname, operator
+
+
+def _op_mode(idname):
+    for starts, mode in _OP_MODES:
+        if idname.startswith(starts):
+            return mode
+    return 'OBJECT'
+
+
+def _op_why(idname, operator):
+    """One line on why the operator does not run: Blender's word for it, the state, and what
+    is most likely missing."""
+    layer = bpy.context.view_layer.objects
+    active = layer.active
+    text = "op {:s} can not run ({:s}): {:s} mode, active {:s}, {:d} selected".format(
+        idname, _api_poll(operator), bpy.context.mode,
+        "{:s} ({:s})".format(active.name, active.type) if active else "none",
+        sum(1 for ob in layer if ob.select_get()))
+    if idname.startswith(_OP_EDITORS):
+        return text + "; it needs a {:s} editor, there is none without a window: use the " \
+            "data API (api find TEXT)".format(idname.split(".")[0])
+    for starts, types in _OP_TYPES:
+        if idname.startswith(starts) and (active is None or active.type not in types):
+            return text + "; it needs a {:s} object: op({!r}, ob)".format(
+                " or ".join(types), idname)
+    if active is None:
+        return text + "; give it the objects: op({!r}, ob)".format(idname)
+    return text
+
+
+def _members():
+    """The objects of the context, from the view layer: an override the agent's code is in
+    must not point the operator to others."""
+    layer = bpy.context.view_layer.objects
+    selected = [ob for ob in layer if ob.select_get()]
+    found = {"selected_objects": selected,
+             "selected_editable_objects": [ob for ob in selected if ob.library is None]}
+    if layer.active is not None:
+        found.update(active_object=layer.active, object=layer.active)
+    return found
+
+
+def op(name, /, objects=None, mode=None, select_all=True, **params):
+    """Run the operator with the objects selected and the first active, in the mode it needs,
+    and everything as it was afterwards (ctx). Returns the active object after it: the one an
+    operator made or joined into. `name` is positional only: an operator may have a
+    parameter of that name (geometry.attribute_add)."""
+    idname, operator = _op_find(name)
+    mode = _op_mode(idname) if mode is None else mode
+    with ctx(objects, mode, select_all):
+        with bpy.context.temp_override(**_members()):
+            if not operator.poll():
+                raise RuntimeError(_op_why(idname, operator))
+            result = operator(**params)
+        made = bpy.context.view_layer.objects.active
+    if 'CANCELLED' in result:
+        raise RuntimeError("op {:s} was cancelled, nothing changed".format(idname))
+    if 'FINISHED' not in result:
+        # Modal: it waits for the mouse or keys, which never come without a window.
+        raise RuntimeError("op {:s} did not finish ({:s}): it waits for input, there is none"
+                           .format(idname, " ".join(sorted(result))))
+    return made if made is not None and _alive(made) else result
+
+
+def _transform_parts(transform):
+    """{"location", "rotation", "scale"} that apply() bakes: True is rotation and scale."""
+    parts = ("location", "rotation", "scale")
+    if transform is True:
+        return {"rotation", "scale"}
+    if not transform:
+        return set()
+    words = re.findall(r"\w+", transform.lower()) if isinstance(transform, str) else [
+        str(word).lower() for word in transform]
+    if words == ["all"]:
+        return set(parts)
+    wrong = [word for word in words if word not in parts]
+    if wrong:
+        raise ValueError("apply: transform is True, False, 'all' or of location rotation "
+                         "scale, not {!r}".format(transform))
+    return set(words)
+
+
+def _apply_modifiers(ob, which):
+    """Bake modifiers into the mesh in stack order: True all that render, or the names given.
+    From the evaluated mesh, so it works on a mesh that copies share too: only this object
+    gets the new one."""
+    if ob.type != 'MESH':
+        raise ValueError("apply: modifiers only on a mesh, {:s} is a {:s}: op('object.convert', "
+                         "ob, target='MESH') makes it one".format(ob.name, ob.type))
+    mods = list(ob.modifiers)
+    if which is True:
+        chosen = [mod for mod in mods if mod.show_render]
+    else:
+        names = [which] if isinstance(which, str) else list(which)
+        for name in names:
+            if name not in ob.modifiers:
+                raise ValueError("apply: {:s} has no modifier {:s}; it has: {:s}".format(
+                    ob.name, name, ", ".join(mod.name for mod in mods) or "none"))
+        chosen = [ob.modifiers[name] for name in names]
+    if not chosen:
+        return
+    shown = [(mod, mod.show_viewport) for mod in mods]
+    try:
+        for mod in mods:
+            mod.show_viewport = mod in chosen
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        data = bpy.data.meshes.new_from_object(ob.evaluated_get(depsgraph),
+                                               preserve_all_data_layers=True, depsgraph=depsgraph)
+    finally:
+        for mod, value in shown:
+            mod.show_viewport = value
+    for mod in chosen:
+        ob.modifiers.remove(mod)
+    old = ob.data
+    ob.data = data
+    if old.users == 0:
+        name = old.name
+        bpy.data.meshes.remove(old)
+        data.name = name
+    else:
+        _name_data(ob)
+
+
+def apply(ob, transform=True, modifiers=False):
+    """Bake the transform and the modifiers into the data, the object looks the same. First the
+    modifiers, which work in the object's own space, then the transform."""
+    ob = _object_of(ob)
+    parts = _transform_parts(transform)
+    if parts and ob.type not in _GEOMETRY_TYPES | {'ARMATURE', 'LATTICE', 'GREASEPENCIL'}:
+        raise ValueError("apply: {:s} is a {:s}, it has no shape to bake its transform into"
+                         .format(ob.name, ob.type))
+    with ctx(ob):
+        if modifiers:
+            _apply_modifiers(ob, modifiers)
+        if parts:
+            # isolate_users: a linked copy (dup, scatter) gets its own mesh, the others stay.
+            bpy.ops.object.transform_apply(location="location" in parts,
+                                           rotation="rotation" in parts,
+                                           scale="scale" in parts, isolate_users=True)
+            _name_data(ob)
+    return ob
+
+
+def uv(ob, method="smart", **params):
+    """UV unwrap the whole mesh. The projections around an axis follow the object, not the view
+    that a Blender without a window does not have."""
+    ob = _object_of(ob)
+    if ob.type != 'MESH':
+        raise ValueError("uv: {:s} is a {:s}, not a mesh".format(ob.name, ob.type))
+    name = _UV_METHODS.get(str(method).lower())
+    if name is None:
+        raise ValueError("uv: no method {!r}, methods: {:s}".format(method, " ".join(_UV_METHODS)))
+    if name in ("cylinder_project", "sphere_project"):
+        params.setdefault("direction", 'ALIGN_TO_OBJECT')
+    if not ob.data.uv_layers:
+        ob.data.uv_layers.new(name="UVMap")
+    op("uv." + name, ob, 'EDIT', **params)
+    return ob
+
+
+def join(objects, name=None):
+    """Join the objects into the first one. A name replaces the object that has it, as add()."""
+    obs = _objects_of(objects)
+    if not obs:
+        raise ValueError("join: no objects")
+    first = obs[0]
+    other = next((ob for ob in obs if ob.type != first.type), None)
+    if other is not None:
+        raise ValueError("join: {:s} is a {:s}, {:s} a {:s}: only objects of one type".format(
+            other.name, other.type, first.name, first.type))
+    if len(obs) > 1:
+        # The mesh of the first one grows: objects outside the join that share it keep theirs.
+        users = [ob for ob in bpy.data.objects if ob.data == first.data and ob not in obs]
+        if users and first.data is not None:
+            first.data = first.data.copy()
+        joined = [ob.data for ob in obs[1:] if ob.data is not None and ob.data != first.data]
+        first = op("object.join", obs, 'OBJECT')
+        # Blender leaves the data of the joined objects behind, unused: it would pile up.
+        bpy.data.batch_remove([data for data in dict.fromkeys(joined) if data.users == 0])
+    if name:
+        _replace(name, first)
+    return first
+
+
+def separate(ob, by="LOOSE"):
+    """Split the mesh into objects. The parts are named "Name 2", "Name 3" ...: Name.001 would
+    look like a step that ran twice."""
+    ob = _object_of(ob)
+    kind = str(by).upper()
+    if kind not in ("LOOSE", "MATERIAL", "SELECTED"):
+        raise ValueError("separate: by is LOOSE, MATERIAL or SELECTED, not {!r}".format(by))
+    if ob.type != 'MESH':
+        raise ValueError("separate: {:s} is a {:s}, not a mesh".format(ob.name, ob.type))
+    if ob.data.users > 1:
+        # Edit mode edits the mesh: its linked copies would lose the parts too.
+        ob.data = ob.data.copy()
+    before = set(bpy.data.objects)
+    # Nothing to split is no error: one part is the answer.
+    with ctx(ob, 'EDIT', select_all=kind != "SELECTED"):
+        bpy.ops.mesh.separate(type=kind)
+    parts = [item for item in bpy.data.objects if item not in before]
+    for number, part in enumerate(parts, 2):
+        part.name = "{:s} {:d}".format(ob.name, number)
+        _name_data(part)
+    return [ob] + parts
+
+
+def _islands_closed(bm):
+    """The faces of each closed part of the bmesh: every edge of it between two faces."""
+    for face in bm.faces:
+        face.tag = False
+    found = []
+    for start in bm.faces:
+        if start.tag:
+            continue
+        start.tag = True
+        island, todo, closed = [], [start], True
+        while todo:
+            face = todo.pop()
+            island.append(face)
+            for edge in face.edges:
+                links = edge.link_faces
+                if len(links) != 2:
+                    closed = False
+                for other in links:
+                    if not other.tag:
+                        other.tag = True
+                        todo.append(other)
+        if closed:
+            found.append(island)
+    for face in bm.faces:
+        face.tag = False
+    return found
+
+
+def _outward(bm):
+    """Normals of closed parts point outward. Open ones (a ground, a leaf) keep their side: no
+    rule says which is out."""
+    import bmesh
+    for island in _islands_closed(bm):
+        bmesh.ops.recalc_face_normals(bm, faces=island)
+    bm.normal_update()
+
+
+@contextlib.contextmanager
+def edit(ob):
+    """bmesh of the mesh, written back after the block, closed parts with outward normals. No
+    operator, no mode switch: in edit mode it is the mesh being edited. In object mode an error
+    inside leaves the mesh as it was."""
+    import bmesh
+    ob = _object_of(ob)
+    if ob.type != 'MESH':
+        raise ValueError("edit: {:s} is a {:s}, not a mesh".format(ob.name, ob.type))
+    data = ob.data
+    editing = ob.mode == 'EDIT'
+    if editing:
+        bm = bmesh.from_edit_mesh(data)
+    else:
+        bm = bmesh.new()
+        bm.from_mesh(data)
+    try:
+        # bm.verts[i] works at once, not only after ensure_lookup_table().
+        for elements in (bm.verts, bm.edges, bm.faces):
+            elements.ensure_lookup_table()
+        yield bm
+        _outward(bm)
+        if editing:
+            bmesh.update_edit_mesh(data)
+        else:
+            bm.to_mesh(data)
+            data.update()
+    finally:
+        if not editing:
+            bm.free()
+
+
+def mesh(name, verts, faces=(), edges=(), mat=None, loc=(0, 0, 0)):
+    """A mesh object from vertices and index lists, checked before Blender sees them: a wrong
+    index is one line here, not a crash or a silent hole."""
+    import bmesh
+    import warnings
+    points = [tuple(float(c) for c in vert) for vert in verts]
+    wrong = next((i for i, point in enumerate(points) if len(point) != 3), None)
+    if wrong is not None:
+        raise ValueError("mesh: vertex {:d} has {:d} coordinates, not 3".format(
+            wrong, len(points[wrong])))
+    faces = [[int(i) for i in face] for face in faces]
+    edges = [[int(i) for i in edge] for edge in edges]
+    for kind, items, least in (("face", faces, 3), ("edge", edges, 2)):
+        for number, item in enumerate(items):
+            if len(item) < least or kind == "edge" and len(item) != 2:
+                raise ValueError("mesh: {:s} {:d} has {:d} vertices, {:s}".format(
+                    kind, number, len(item), "3 or more" if kind == "face" else "2"))
+            bad = next((i for i in item if not 0 <= i < len(points)), None)
+            if bad is not None:
+                raise ValueError("mesh: {:s} {:d} uses vertex {:d}, there are {:d} (0 to {:d})"
+                                 .format(kind, number, bad, len(points), len(points) - 1))
+    data = bpy.data.meshes.new(name)
+    data.from_pydata(points, edges, faces)
+    if data.validate(clean_customdata=False):
+        warnings.warn("mesh {:s}: Blender removed broken parts (a face twice, a vertex twice "
+                      "in a face)".format(name), stacklevel=2)
+    bm = bmesh.new()
+    bm.from_mesh(data)
+    _outward(bm)
+    bm.to_mesh(data)
+    bm.free()
+    data.update()
+    if mat is not None:
+        data.materials.append(mat)
+    ob = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(ob)
+    _replace(name, ob)
+    ob.location = loc
+    return ob
+
+
+def boolean(ob, cutter, op="DIFFERENCE", apply=False):
+    """A Boolean modifier named after the cutter, set again when it runs again. The cutter is
+    hidden in render and viewport: agents forget, and it shows as a solid box. apply: the cut is
+    baked in and the cutter removed, unless another Boolean uses it."""
+    ob = _object_of(ob)
+    cutter = _object_of(cutter, "cutter")
+    if cutter == ob:
+        raise ValueError("boolean: the cutter is the object itself")
+    if cutter.type != 'MESH':
+        # Blender would take it without a word and cut nothing.
+        raise ValueError("boolean: the cutter {:s} is a {:s}, not a mesh: op('object.convert', "
+                         "cutter, target='MESH') makes it one".format(cutter.name, cutter.type))
+    kind = str(op).upper()
+    if kind not in ("DIFFERENCE", "UNION", "INTERSECT"):
+        raise ValueError("boolean: op is DIFFERENCE, UNION or INTERSECT, not {!r}".format(op))
+    mod = modifier(ob, "BOOLEAN", name=cutter.name, operation=kind)
+    mod.operand_type = 'OBJECT'
+    mod.object = cutter
+    cutter.hide_render = True
+    cutter.hide_viewport = True
+    if not apply:
+        return mod
+    _apply_modifiers(ob, [mod.name])
+    used = any(other.type == 'BOOLEAN' and other.object == cutter
+               for item in bpy.data.objects for other in item.modifiers)
+    if not used:
+        _remove([cutter])
+    return ob
+
+
+def dup(ob, loc=None, rot=None, scale=None, linked=True, name=None):
+    """A copy of the object in its collections, placed as given. linked: it shares the mesh, as
+    scatter() copies do, so editing one edits all."""
+    ob = _object_of(ob)
+    if name is not None and name == ob.name:
+        raise ValueError("dup: name {:s} is the original's own".format(name))
+    copy = ob.copy()
+    if not linked and ob.data is not None:
+        copy.data = ob.data.copy()
+    for collection in ob.users_collection or [bpy.context.collection]:
+        collection.objects.link(copy)
+    if name:
+        # Not one of scatter()'s copies of the original: those are removed when it runs again.
+        if "aif_copy_of" in copy:
+            del copy["aif_copy_of"]
+        _replace(name, copy)
+    else:
+        # Name.001 on purpose: the line on what a step changed does not call it a step that
+        # ran twice. Not the original's name, scatter() and ring() would take it for theirs.
+        copy["aif_copy_of"] = "dup of " + ob.name
+    if loc is not None:
+        copy.location = loc
+    if rot is not None:
+        copy.rotation_euler = _radians(rot)
+    if scale is not None:
+        copy.scale = (scale,) * 3 if isinstance(scale, (int, float)) else scale
+    return copy
+
+
+def _descendants(ob):
+    found, todo = [], list(ob.children)
+    while todo:
+        child = todo.pop()
+        found.append(child)
+        todo.extend(child.children)
+    return found
+
+
+def _points_of(ob, depsgraph):
+    """World positions (n x 3) of the vertices of the object as it renders, of the corners of
+    its box for other types."""
+    import numpy as np
+    shown = ob.evaluated_get(depsgraph)
+    if shown.type == 'MESH' and len(shown.data.vertices):
+        local = np.empty(len(shown.data.vertices) * 3, dtype=np.float64)
+        shown.data.vertices.foreach_get("co", local)
+        local = local.reshape(-1, 3)
+    else:
+        local = np.array([tuple(corner) for corner in shown.bound_box], dtype=np.float64)
+    matrix = np.array(shown.matrix_world)
+    return local @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def _height_under(scene, depsgraph, x, y, z, skip, only):
+    """z of the first surface straight under (x, y, z) that is not of the objects `skip`, or
+    of `only` when given; None where there is none."""
+    origin, down = Vector((x, y, z)), Vector((0.0, 0.0, -1.0))
+    for _step in range(64):
+        hit, where, _normal, _index, other, _matrix = scene.ray_cast(depsgraph, origin, down)
+        if not hit:
+            return None
+        name = getattr(other, "original", other).name
+        if name == only if only is not None else name not in skip:
+            return where.z
+        origin = where + down * 1e-4
+    return None
+
+
+def place_on(ob, target=None, gap=0.0):
+    """Move ob up or down until its lowest point rests on what is under it: rays straight down
+    from points of ob find the surface under each, ob goes where none is below its surface and
+    one touches. With a target only the target counts (from above its top: ob may be sunk in
+    it); ob not over it is moved over its middle first. Nothing under it: z = 0."""
+    import numpy as np
+    ob = _object_of(ob)
+    target = None if target is None else _object_of(target, "target")
+    if target == ob:
+        raise ValueError("place_on: the target is the object itself")
+    view_layer = bpy.context.view_layer
+    view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    scene = bpy.context.scene
+    group = [ob] + _descendants(ob)
+    # Its children move with it: a table stands on the legs it has as children.
+    parts = [item for item in group if item == ob or (
+        item.type in _GEOMETRY_TYPES and not item.hide_render)]
+    points = np.concatenate([_points_of(item, depsgraph) for item in parts])
+    if len(points) > _PLACE_SAMPLES:
+        half = _PLACE_SAMPLES // 2
+        lowest = np.argpartition(points[:, 2], half)[:half]
+        spread = np.linspace(0, len(points) - 1, half).astype(int)
+        points = points[np.unique(np.concatenate([lowest, spread]))]
+    skip = {item.name for item in group}
+    if target is not None:
+        top = _points_of(target, depsgraph)[:, 2].max()
+        start = max(top, points[:, 2].max()) + 1e-3
+    else:
+        start = points[:, 2].max() + 1e-3
+
+    def heights(points):
+        """How far ob has to go up (down when negative) for no point to be under its surface,
+        None when no point has a surface under it."""
+        values = []
+        for x, y, z in points:
+            surface = _height_under(scene, depsgraph, x, y, start, skip,
+                                    target.name if target is not None else None)
+            if surface is not None:
+                values.append(surface - z)
+        return max(values) if values else None
+
+    move = Vector((0.0, 0.0, 0.0))
+    rise = heights(points)
+    if rise is None and target is not None:
+        box = _points_of(target, depsgraph)
+        middle = (box.min(axis=0) + box.max(axis=0)) / 2 - (
+            points.min(axis=0) + points.max(axis=0)) / 2
+        move.x, move.y = middle[0], middle[1]
+        points = points + np.array([middle[0], middle[1], 0.0])
+        rise = heights(points)
+        if rise is None:
+            rise = top - points[:, 2].min()
+    elif rise is None:
+        rise = -points[:, 2].min()
+    move.z = rise + gap
+    ob.matrix_world = Matrix.Translation(move) @ ob.matrix_world
+    view_layer.update()
+    return ob
+
+
+def origin(ob, where="BOTTOM"):
+    """Move the origin of the object, not its shape: the middle of the bottom of its box, the
+    middle of the box, the mean of its vertices, or a point in the world. Objects that share the
+    mesh keep their shape where it is too, children stay where they are."""
+    import numpy as np
+    ob = _object_of(ob)
+    if ob.type not in ('MESH', 'CURVE'):
+        raise ValueError("origin: {:s} is a {:s}, only a mesh or a curve".format(ob.name, ob.type))
+    view_layer = bpy.context.view_layer
+    view_layer.update()
+    data = ob.data
+    if isinstance(where, str):
+        if ob.type == 'MESH' and len(data.vertices):
+            points = np.empty(len(data.vertices) * 3, dtype=np.float64)
+            data.vertices.foreach_get("co", points)
+            points = points.reshape(-1, 3)
+        else:
+            points = np.array([tuple(corner) for corner in ob.bound_box], dtype=np.float64)
+        low, high = points.min(axis=0), points.max(axis=0)
+        middle = (low + high) / 2
+        point = {"BOTTOM": (middle[0], middle[1], low[2]), "CENTER": middle,
+                 "GEOMETRY": points.mean(axis=0)}.get(where.upper())
+        if point is None:
+            raise ValueError("origin: where is BOTTOM, CENTER, GEOMETRY or a point (x, y, z), "
+                             "not {!r}".format(where))
+        point = Vector(tuple(point))
+    else:
+        point = ob.matrix_world.inverted() @ Vector(where)
+    if point.length < 1e-9:
+        return ob
+    users = [item for item in bpy.data.objects if item.data == data]
+    children = {child: child.matrix_world.copy() for user in users for child in user.children}
+    data.transform(Matrix.Translation(-point), shape_keys=True)
+    for user in users:
+        user.matrix_world = user.matrix_world @ Matrix.Translation(point)
+    view_layer.update()
+    for child, matrix in children.items():
+        child.matrix_world = matrix
+    view_layer.update()
+    return ob
+
+
+# -----------------------------------------------------------------------------
+# Wave 6b, shapes: bodies of revolution, prisms, tubes and curves from a few numbers, the node
+# groups Blender ships, Array and Mirror in one call. Each saves the agent a page of bmesh or
+# modifier code that it would otherwise get wrong first (normals inside, open caps, 5.x names).
+
+def _shape_object(name, data, mat, loc=(0, 0, 0), rot=(0, 0, 0)):
+    """A new object of the data in the active collection, with the material. An object of that
+    name is replaced, so a step that runs again makes no Name.001."""
+    _object_mode()
+    if mat is not None:
+        data.materials.append(mat)
+    ob = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(ob)
+    _replace(name, ob)
+    ob.location = loc
+    ob.rotation_euler = _radians(rot)
+    return ob
+
+
+def _shape_mesh(name, rings, along, cyclic=False, caps=False, sharp=(), seam=True):
+    """A mesh of rings of points, each ring joined to the next by a band of faces.
+
+    rings: lists of points, of one length, or of one point (a pole, where a profile touches
+    the axis). The faces turn from point k to k + 1 of a ring and from ring i to i + 1 so that
+    their normals point out when k runs counterclockwise around the direction of i. along: v of
+    the UVs per ring, one more when `cyclic` (the last ring joins the first). caps: n-gons on the
+    first and the last ring. sharp: rings whose edges stay sharp. seam: each ring is a full turn
+    (its last point joins its first)."""
+    import bmesh
+    around = max(len(ring) for ring in rings)
+    steps = around if seam else around - 1
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new("UVMap")
+    verts = [[bm.verts.new(point) for point in ring] for ring in rings]
+    pairs = [(i, i + 1) for i in range(len(rings) - 1)] + ([(len(rings) - 1, 0)] if cyclic else [])
+
+    def face(corners, smooth=True):
+        """corners: (vert, u, v). Two faces on the same points are one: a profile that runs
+        along the axis has nothing to show there."""
+        try:
+            made = bm.faces.new([vert for vert, _u, _v in corners])
+        except ValueError:
+            return
+        made.smooth = smooth
+        for loop, (_vert, u, v) in zip(made.loops, corners):
+            loop[uv].uv = (u, v)
+
+    for i, j in pairs:
+        low, high = verts[i], verts[j]
+        if len(low) == 1 and len(high) == 1:
+            continue
+        for k in range(steps):
+            k2 = (k + 1) % around
+            u, u2 = k / steps, (k + 1) / steps
+            if len(low) == 1:
+                corners = [(low[0], (k + 0.5) / steps, along[i]), (high[k2], u2, along[i + 1]),
+                           (high[k], u, along[i + 1])]
+            elif len(high) == 1:
+                corners = [(low[k], u, along[i]), (low[k2], u2, along[i]),
+                           (high[0], (k + 0.5) / steps, along[i + 1])]
+            else:
+                corners = [(low[k], u, along[i]), (low[k2], u2, along[i]),
+                           (high[k2], u2, along[i + 1]), (high[k], u, along[i + 1])]
+            face(corners)
+    if caps:
+        for ring, start in ((verts[0], True), (verts[-1], False)):
+            disc = [(vert, 0.5 + 0.5 * math.cos(2 * math.pi * k / around),
+                     0.5 + 0.5 * math.sin(2 * math.pi * k / around)) for k, vert in enumerate(ring)]
+            # The start cap looks back along the tube, the end cap forward.
+            face(disc[::-1] if start else disc, smooth=False)
+    for i in set(sharp) | ({0, len(rings) - 1} if caps else set()):
+        ring = verts[i]
+        for k in range(steps if len(ring) > 1 else 0):
+            edge = bm.edges.get((ring[k], ring[(k + 1) % around]))
+            if edge is not None:
+                edge.smooth = False
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def _shape_turn(a, b, c):
+    """The angle in degrees by which a path through a, b, c turns at b, 0 when straight."""
+    first, second = Vector(b) - Vector(a), Vector(c) - Vector(b)
+    if first.length < 1e-9 or second.length < 1e-9:
+        return 0.0
+    return math.degrees(first.angle(second))
+
+
+def lathe(name, profile, mat=None, segments=32, loc=(0, 0, 0), angle=360, rot=(0, 0, 0)):
+    """A body of revolution: the profile [(r, z), ...] turned around the Z axis of the object.
+
+    Where the profile touches the axis (r 0) the body is closed by a pole; a profile that ends
+    where it starts is a ring (a tire, a washer). The normals point out whichever way the
+    profile runs. Smooth, but the edges where the profile turns by more than 30 degrees stay
+    sharp, like the rim of a glass."""
+    points = [(float(r), float(z)) for r, z in profile]
+    ring = len(points) > 2 and math.dist(points[0], points[-1]) < 1e-9
+    if ring:
+        points.pop()
+    if len(points) < 2:
+        raise ValueError("a profile needs 2 points or more: [(r, z), ...]")
+    if any(r < 0 for r, _z in points):
+        raise ValueError("r is the distance from the axis, 0 or more")
+    if not 0 < angle <= 360 or segments < 3:
+        raise ValueError("angle is more than 0 and at most 360 degrees, segments 3 or more")
+    # Outward normals need the profile counterclockwise in the (r, z) plane, closed along the
+    # axis when it is open: its signed area (shoelace) says which way it runs.
+    loop = points if ring else points + [(0.0, points[-1][1]), (0.0, points[0][1])]
+    area = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(loop, loop[1:] + loop[:1]))
+    if area < 0:
+        points.reverse()
+    seam = angle >= 360
+    count = segments if seam else segments + 1
+    turns = [math.radians(angle) * k / segments for k in range(count)]
+    rings = [[(0.0, 0.0, z)] if r < 1e-9 else [(r * math.cos(a), r * math.sin(a), z)
+                                               for a in turns] for r, z in points]
+    path = points + points[:1] if ring else points
+    lengths = [0.0]
+    for p, q in zip(path, path[1:]):
+        lengths.append(lengths[-1] + math.dist(p, q))
+    along = [length / max(lengths[-1], 1e-9) for length in lengths]
+    count = len(points)
+    sharp = [i for i in range(count) if (ring or 0 < i < count - 1) and _shape_turn(
+        points[i - 1], points[i], points[(i + 1) % count]) > 30]
+    mesh = _shape_mesh(name, rings, along, cyclic=ring, sharp=sharp, seam=seam)
+    return _shape_object(name, mesh, mat, loc, rot)
+
+
+def _shape_loops(outline):
+    """The loops of an outline: [(x, y), ...] or [[(x, y), ...], ...], without a last point
+    that repeats the first, nor a point that repeats the one before."""
+    first = outline[0] if len(outline) else ()
+    loops = [outline] if len(first) and isinstance(first[0], (int, float)) else outline
+    found = []
+    for loop in loops:
+        points = []
+        for x, y in loop:
+            if not points or math.dist(points[-1], (x, y)) > 1e-9:
+                points.append((float(x), float(y)))
+        if len(points) > 1 and math.dist(points[0], points[-1]) < 1e-9:
+            points.pop()
+        if len(points) < 3:
+            raise ValueError("an outline needs 3 points or more: [(x, y), ...]")
+        found.append(points)
+    if not found:
+        raise ValueError("no outline: [(x, y), ...], or [outer, hole, ...]")
+    return found
+
+
+def extrude(name, outline, depth, mat=None, loc=(0, 0, 0), bevel=0, rot=(0, 0, 0)):
+    """A closed prism: the outline [(x, y), ...] filled and pushed up from z 0 to depth. Several
+    loops [outer, hole, ...]: a loop inside another is a hole. bevel: rounded edges of that width
+    (a Bevel modifier, to change later)."""
+    import bmesh
+    loops = _shape_loops(outline)
+    if not depth:
+        raise ValueError("depth 0 makes no prism")
+    bm = bmesh.new()
+    for points in loops:
+        verts = [bm.verts.new((x, y, 0.0)) for x, y in points]
+        for a, b in zip(verts, verts[1:] + verts[:1]):
+            bm.edges.new((a, b))
+    # Concave outlines and holes as Blender fills a 2D curve, as few faces as it can.
+    bmesh.ops.triangle_fill(bm, use_beauty=True, use_dissolve=True, edges=bm.edges[:],
+                            normal=(0.0, 0.0, 1.0))
+    if not bm.faces:
+        bm.free()
+        raise ValueError("the outline encloses nothing")
+    for edge in [edge for edge in bm.edges if not edge.link_faces]:
+        bm.edges.remove(edge)
+    top = bmesh.ops.extrude_face_region(bm, geom=bm.faces[:])["geom"]
+    bmesh.ops.translate(bm, vec=(0.0, 0.0, depth),
+                        verts=[item for item in top if isinstance(item, bmesh.types.BMVert)])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    ob = _shape_object(name, mesh, mat, loc, rot)
+    if bevel:
+        # Smooth with hardened normals: the bevels look round and the flat sides stay flat.
+        mesh.shade_smooth()
+        modifier(ob, "BEVEL", width=bevel, segments=3, limit_method='ANGLE', harden_normals=True)
+    else:
+        _smooth(mesh, 30)
+    return ob
+
+
+def _shape_spline(data, points, closed, smooth):
+    """A spline through the points (x, y) or (x, y, z) in the curve data: Bezier with handles
+    that Blender places itself, or straight lines."""
+    points = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in points]
+    if len(points) < 2:
+        raise ValueError("a path needs 2 points or more: [(x, y, z), ...]")
+    spline = data.splines.new('BEZIER' if smooth else 'POLY')
+    # Before the points: the handles of the ends depend on it.
+    spline.use_cyclic_u = closed
+    if smooth:
+        spline.bezier_points.add(len(points) - 1)
+        for point, co in zip(spline.bezier_points, points):
+            point.handle_left_type = point.handle_right_type = 'AUTO'
+            point.co = co
+    else:
+        spline.points.add(len(points) - 1)
+        for point, co in zip(spline.points, points):
+            point.co = (*co, 1.0)
+    return spline
+
+
+def curve(name, points, mat=None, closed=False, smooth=True):
+    """A curve object through the points: a path that follow-path constraints can use, or the
+    middle line of a tube. smooth: a Bezier curve with automatic handles, else straight lines."""
+    data = bpy.data.curves.new(name, 'CURVE')
+    # New curve data is flat (2D) and no path.
+    data.dimensions = '3D'
+    data.use_path = True
+    _shape_spline(data, points, closed, smooth)
+    return _shape_object(name, data, mat)
+
+
+def _shape_samples(spline):
+    """(points, cyclic) along a spline as it renders: Bezier segments in steps of 8 degrees of
+    turn at most, a straight one in one step."""
+    from mathutils.geometry import interpolate_bezier
+    cyclic = spline.use_cyclic_u
+    if spline.type != 'BEZIER':
+        return [point.co.xyz for point in spline.points], cyclic
+    knots = list(spline.bezier_points)
+    pairs = list(zip(knots, knots[1:] + (knots[:1] if cyclic else [])))
+    samples = []
+    for a, b in pairs:
+        # How far the segment turns: from its start to the straight line and from there to its
+        # end, so that an S with the same direction at both ends counts too.
+        chord = b.co - a.co
+        turn = sum(direction.angle(chord, 0.0) for direction in (
+            a.handle_right - a.co, b.co - b.handle_left) if direction.length > 1e-9)
+        steps = max(1, min(32, math.ceil(math.degrees(turn) / 8)))
+        samples += interpolate_bezier(a.co, a.handle_right, b.handle_left, b.co, steps + 1)[:-1]
+    if not cyclic:
+        samples.append(knots[-1].co.copy())
+    return samples, cyclic
+
+
+def tube(name, points, radius, mat=None, closed=False, segments=12, smooth=True):
+    """A closed mesh tube of the radius along the points [(x, y, z), ...] or along a curve object
+    (its first spline, the tube where the curve is). smooth: round bends through the points (the
+    path of curve() with them), else straight pieces with mitered corners.
+
+    A mesh, not a curve with a bevel: its ends are closed n-gons, so the tube is one closed
+    surface with outward normals that booleans, outlines (ink), solidify and the checks of
+    qc take like any other mesh."""
+    place = None
+    if isinstance(points, bpy.types.Object):
+        if points.type != 'CURVE' or not points.data.splines:
+            raise ValueError("{:s} is no curve with a spline".format(points.name))
+        # Where the curve is now, also when the step just moved it.
+        bpy.context.view_layer.update()
+        place = points.matrix_world.copy()
+        samples, cyclic = _shape_samples(points.data.splines[0])
+    else:
+        data = bpy.data.curves.new(".aif-path", 'CURVE')
+        try:
+            samples, cyclic = _shape_samples(_shape_spline(data, points, closed, smooth))
+        finally:
+            bpy.data.curves.remove(data)
+    if segments < 3 or radius <= 0:
+        raise ValueError("segments 3 or more, radius more than 0")
+    path = []
+    for point in samples:
+        if not path or (point - path[-1]).length > 1e-9:
+            path.append(Vector(point))
+    if cyclic and len(path) > 2 and (path[0] - path[-1]).length < 1e-9:
+        path.pop()
+    count = len(path)
+    if count < 2:
+        raise ValueError("the path has no length")
+    ahead = [(path[(i + 1) % count] - path[i]).normalized() for i in range(count)]
+    # The directions of the pieces before and after each point; the ends have one piece.
+    pieces = [(ahead[i - 1], ahead[i]) if cyclic else
+              (ahead[max(0, i - 1)], ahead[min(i, count - 2)]) for i in range(count)]
+    tangents, normals, sharp, lengths = [], [], [], [0.0]
+    normal = None
+    for i, (before, after) in enumerate(pieces):
+        tangent = before + after
+        tangent = (after if tangent.length < 1e-6 else tangent).normalized()
+        if normal is None:
+            up = Vector((0, 0, 1)) if abs(tangent.z) < 0.9 else Vector((1, 0, 0))
+            normal = tangent.cross(up).normalized()
+        else:
+            # Turned as little as the path turns (parallel transport), so the tube does not
+            # twist along the way.
+            normal = tangents[-1].rotation_difference(tangent) @ normal
+            normal = (normal - normal.dot(tangent) * tangent).normalized()
+        tangents.append(tangent)
+        normals.append(normal)
+        if i:
+            lengths.append(lengths[-1] + (path[i] - path[i - 1]).length)
+        if before.angle(after, 0.0) > math.radians(30):
+            sharp.append(i)
+    twist = 0.0
+    if cyclic:
+        lengths.append(lengths[-1] + (path[0] - path[-1]).length)
+        # Around a loop the turned frame need not come back as it started: the difference goes
+        # out evenly along the loop instead of into one twisted band at the start.
+        back = tangents[-1].rotation_difference(tangents[0]) @ normals[-1]
+        twist = math.atan2(tangents[0].dot(back.cross(normals[0])), back.dot(normals[0]))
+    total = lengths[-1]
+    circle = [(math.cos(2 * math.pi * k / segments), math.sin(2 * math.pi * k / segments))
+              for k in range(segments)]
+    rings = []
+    for i, (before, after) in enumerate(pieces):
+        tangent = tangents[i]
+        normal = Matrix.Rotation(twist * lengths[i] / total, 3, tangent) @ normals[i]
+        side = tangent.cross(normal)
+        # A corner: the ring lies in the plane between both pieces, stretched across the bend
+        # so that the tube keeps its width (a miter).
+        bend = after - before
+        bend -= bend.dot(tangent) * tangent
+        axis = bend.normalized() if bend.length > 1e-9 else None
+        stretch = 1.0 / max(tangent.dot(after), 0.25) - 1.0
+        ring = []
+        for c, s in circle:
+            offset = c * normal + s * side
+            if axis is not None:
+                offset += stretch * offset.dot(axis) * axis
+            ring.append(path[i] + radius * offset)
+        rings.append(ring)
+    along = [length / (2 * math.pi * radius) for length in lengths]
+    mesh = _shape_mesh(name, rings, along, cyclic=cyclic, caps=not cyclic, sharp=sharp)
+    ob = _shape_object(name, mesh, mat)
+    if place is not None:
+        ob.matrix_world = place
+    return ob
+
+
+def array(ob, count, offset=(1, 0, 0), relative=True, merge=False):
+    """The Array modifier: count copies in a row, each `offset` further, in sizes of the object
+    (relative) or in meters. merge: copies that touch are welded into one mesh."""
+    if isinstance(offset, (int, float)):
+        offset = (offset, 0, 0)
+    mod = modifier(ob, "ARRAY", count=count, use_relative_offset=relative,
+                   use_constant_offset=not relative, use_merge_vertices=merge)
+    if relative:
+        mod.relative_offset_displace = offset
+    else:
+        mod.constant_offset_displace = offset
+    return mod
+
+
+def mirror(ob, axis="X", bisect=False):
+    """The Mirror modifier across the planes of the object's origin on the axes ("X", "XY",
+    "XYZ"). bisect: the mesh is cut at the plane first, so a half that reaches across does not
+    show twice."""
+    axes = axis.upper()
+    if not axes or any(letter not in "XYZ" for letter in axes):
+        raise ValueError("axis is one or more of X Y Z, as 'X' or 'XY'")
+    flags = tuple(letter in axes for letter in "XYZ")
+    return modifier(ob, "MIRROR", use_axis=flags,
+                    use_bisect_axis=flags if bisect else (False, False, False))
+
+
+# The node groups Blender ships with its data files (datafiles/assets), by file: {path: names}.
+# Read once, when they are asked for.
+_SHAPE_ASSETS = {}
+# By the type of a group: the node that holds it in a tree, and the targets it goes on.
+_SHAPE_GROUP_NODES = {
+    "GeometryNodeTree": ("GeometryNodeGroup", "an object or a geometry node tree"),
+    "ShaderNodeTree": ("ShaderNodeGroup", "a material, world or shader node tree"),
+    "CompositorNodeTree": ("CompositorNodeGroup", "a scene or a compositor node tree")}
+
+
+def _shape_assets():
+    """{path: names of the node groups marked as assets} of the .blend files Blender ships."""
+    if not _SHAPE_ASSETS:
+        import glob
+        root = bpy.utils.system_resource('DATAFILES', path="assets")
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.blend"), recursive=True)):
+            with bpy.data.libraries.load(path, assets_only=True) as (source, _target):
+                names = list(source.node_groups)
+            if names:
+                _SHAPE_ASSETS[path] = sorted(names)
+    return _SHAPE_ASSETS
+
+
+def _shape_kind(path):
+    """The tree type of the groups of an asset file, by its name: geometry_nodes_essentials ...
+    The groups say it themselves once loaded; this picks the file before."""
+    stem = os.path.basename(path).lower()
+    if "composit" in stem:
+        return 'CompositorNodeTree'
+    return 'ShaderNodeTree' if "shad" in stem else 'GeometryNodeTree'
+
+
+def _shape_label(path):
+    """The name of an asset file in the list: geometry_nodes_essentials.blend -> geometry."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return re.sub(r"_(nodes?|node_assets|assets|essentials)(?=_|$)", "", stem) or stem
+
+
+def _shape_load(path, name):
+    """Append the node group from the file. What comes with it (its inner groups) loses the
+    asset mark and the fake user, so that it goes with the objects that use it (clear())."""
+    before, libraries = set(bpy.data.node_groups), set(bpy.data.libraries)
+    # recursive: an asset file can link groups of another one (the dynamics use Edge Length of
+    # the essentials), those are appended too instead of staying linked to Blender's install.
+    # reuse_local_id: the inner groups that two assets share are appended once.
+    with bpy.data.libraries.load(path, assets_only=True, recursive=True,
+                                 reuse_local_id=True) as (_source, target):
+        target.node_groups = [name]
+    group = target.node_groups[0]
+    for new in set(bpy.data.node_groups) - before:
+        if new.asset_data is not None:
+            new.asset_clear()
+        new.use_fake_user = False
+    group["aif_essential"] = name
+    # Appending leaves the files it read as libraries that nothing is linked from: entries in
+    # the file that point into Blender's install.
+    linked = {block.library for prop in bpy.data.bl_rna.properties if prop.type == 'COLLECTION'
+              for block in getattr(bpy.data, prop.identifier) if getattr(block, "library", None)}
+    for library in set(bpy.data.libraries) - libraries - linked:
+        bpy.data.libraries.remove(library)
+    return group
+
+
+def _shape_inputs(group):
+    """[(key, socket)] of the inputs of a group that take a value: key is its name in lower case
+    with _ for spaces, as a keyword argument writes it. The geometry is what the group works on."""
+    return [(item.name.lower().replace(" ", "_"), item) for item in group.interface.items_tree
+            if item.item_type == 'SOCKET' and item.in_out == 'INPUT' and
+            item.socket_type != 'NodeSocketGeometry']
+
+
+def _shape_fits(socket, value):
+    """Whether the value is of the kind of the socket: two inputs of a group can have one name
+    (Scale as a number and as a vector)."""
+    kind = socket.socket_type.replace("NodeSocket", "")
+    if isinstance(value, bpy.types.ID):
+        # Object, Collection, Material, Image: the socket has the name of the type.
+        return isinstance(value, getattr(bpy.types, kind, ()))
+    if isinstance(value, str):
+        return kind in ("String", "Menu", "Color")
+    if isinstance(value, (int, float)):
+        return kind in ("Float", "Int", "Bool")
+    return kind in ("Vector", "Color", "Rotation")
+
+
+def _shape_set(holder, group, inputs):
+    """Set the inputs of a group by socket name on its modifier or group node."""
+    import difflib
+    sockets = _shape_inputs(group)
+    for key, value in inputs.items():
+        wanted = key.lower().replace(" ", "_")
+        found = [socket for name, socket in sockets if name == wanted]
+        if not found:
+            close = difflib.get_close_matches(wanted, [name for name, _socket in sockets], 3)
+            raise ValueError("{:s} has no input {:s}{:s}; inputs: {:s}".format(
+                group.name, key, ", close: " + " ".join(close) if close else "",
+                " ".join(dict.fromkeys(name for name, _socket in sockets))))
+        socket = next((s for s in found if _shape_fits(s, value)), found[0])
+        if socket.socket_type == 'NodeSocketColor' and (
+                isinstance(value, str) or isinstance(value, (tuple, list)) and len(value) == 3):
+            # Colors as everywhere in the kit: "#rrggbb" or sRGB (r, g, b).
+            value = (*col(value), 1.0)
+        if isinstance(holder, bpy.types.Node):
+            found = next(s for s in holder.inputs if s.identifier == socket.identifier)
+            found.default_value = value
+        elif hasattr(holder, "properties"):
+            # Blender 5.x: an input of a modifier is a property of its own.
+            getattr(holder.properties.inputs, socket.identifier).value = value
+        else:
+            holder[socket.identifier] = value
+            holder.id_data.update_tag()
+
+
+def _shape_tree(target):
+    """The node tree of a target that takes a group node: a node tree, material, world, or the
+    compositor of a scene."""
+    if isinstance(target, bpy.types.NodeTree):
+        return target
+    if isinstance(target, (bpy.types.Material, bpy.types.World)):
+        return _nodes(target)
+    if isinstance(target, bpy.types.Scene):
+        tree = getattr(target, "compositing_node_group", None) or getattr(target, "node_tree", None)
+        if tree is None:
+            raise ValueError("the scene has no compositor nodes yet")
+        return tree
+    raise TypeError("target is an object (a modifier) or a node tree, material, world or scene "
+                    "(a node), not {:s}".format(type(target).__name__))
+
+
+def essentials(name=None, target=None, **inputs):
+    """A node group of the ones Blender ships (Curve to Tube, Scatter on Surface, Bloom ...),
+    appended once and then reused. On an object (or its name) a geometry nodes group is a
+    modifier of that name; on a node tree, material, world or scene it is a group node there.
+    inputs are set by socket name, as keywords: profile_resolution=12. Returns the modifier, the
+    node, or without a target the group. No name: prints the groups there are."""
+    import difflib
+    files = _shape_assets()
+    if not files:
+        raise RuntimeError("this Blender ships no node groups (datafiles/assets)")
+    if name is None:
+        for path, names in files.items():
+            line = _shape_label(path) + ":"
+            for item in names:
+                if len(line) + len(item) + 2 > 96:
+                    print(line.rstrip(","))
+                    line = " "
+                line += " " + item + ","
+            print(line.rstrip(","))
+        return None
+    if isinstance(target, str):
+        target = bpy.data.objects[target]
+    known = {item.lower(): item for names in files.values() for item in names}
+    if name.lower() not in known:
+        close = difflib.get_close_matches(name, list(dict.fromkeys(known.values())), 3)
+        raise ValueError("no node group {:s} in Blender's essentials{:s}; essentials() lists "
+                         "them".format(name, ", close: " + ", ".join(close) if close else ""))
+    name = known[name.lower()]
+    if isinstance(target, bpy.types.Object):
+        wanted = 'GeometryNodeTree'
+    elif target is not None:
+        wanted = _shape_tree(target).bl_idname
+    else:
+        wanted = None
+    paths = sorted((path for path, names in files.items() if name in names),
+                   key=lambda path: _shape_kind(path) != (wanted or 'GeometryNodeTree'))
+    if wanted is not None and _shape_kind(paths[0]) != wanted:
+        raise ValueError("{:s} goes on {:s}".format(
+            name, _SHAPE_GROUP_NODES[_shape_kind(paths[0])][1]))
+    group = next((g for g in bpy.data.node_groups if g.get("aif_essential") == name and
+                  g.bl_idname == _shape_kind(paths[0])), None) or _shape_load(paths[0], name)
+    if target is None:
+        if inputs:
+            raise ValueError("inputs need a target: an object or a node tree")
+        return group
+    if isinstance(target, bpy.types.Object):
+        if not getattr(group, "is_modifier", True):
+            raise ValueError("{:s} is a node for node trees, no modifier: essentials({!r}) "
+                             "gives the group".format(name, name))
+        holder = target.modifiers.get(name)
+        if holder is not None and holder.type != 'NODES':
+            target.modifiers.remove(holder)
+            holder = None
+        holder = holder or target.modifiers.new(name, 'NODES')
+        holder.node_group = group
+    else:
+        tree = _shape_tree(target)
+        holder = next((node for node in tree.nodes if getattr(node, "node_tree", None) == group),
+                      None)
+        if holder is None:
+            holder = tree.nodes.new(_SHAPE_GROUP_NODES[tree.bl_idname][0])
+            holder.node_tree = group
+    _shape_set(holder, group, inputs)
+    return holder
+
+
+# -----------------------------------------------------------------------------
+# Wave 7b, textures and world light: an image file or a pattern into an input of a material,
+# and a world that lights the scene, from an HDRI Blender ships or from a physical sky. Each
+# saves the agent a page of node code that it gets wrong first: data maps read as sRGB, a normal
+# map without its Normal Map node, patterns that stretch, the Sky Texture renamed in 5.x.
+
+# The inputs of a shader that a texture goes to, by `into`, as the shaders name them.
+_TEX_INPUTS = {"color": ("Base Color", "Color"), "roughness": ("Roughness",),
+               "metal": ("Metallic",), "normal": ("Normal",), "bump": ("Normal",),
+               "alpha": ("Alpha",)}
+# Other names an agent gives an input.
+_TEX_ALIASES = {"base color": "color", "base_color": "color", "metallic": "metal",
+                "height": "bump", "opacity": "alpha"}
+# Maps of numbers, not colors: read as stored (Non-Color). Through sRGB a roughness of 0.5
+# would come out as 0.21, and a normal map would bend every normal. Alpha too: the alpha of an
+# image is the same in every color space, and a mask without alpha is a gray to read as is.
+_TEX_DATA = ("roughness", "metal", "normal", "bump", "alpha")
+# Bump node: (distance, strength). A height of 0 to 1 is a relief this deep, in units of the
+# mesh. Blender's default of 1 mm hardly shows on a pattern of 5 per unit.
+_TEX_BUMP = (0.02, 1.0)
+# The ramp of noise() spans this part of its value: the noise is rarely below 0.3 or above 0.7,
+# a ramp from 0 to 1 would show the two colors mixed to a gray.
+_TEX_NOISE_SPAN = (0.3, 0.7)
+# The mean color of an image for look --fast is read only from images up to this many pixels:
+# a bigger one costs more time than the hint is worth.
+_TEX_MEAN_PIXELS = 1 << 20
+# The physical sky, by its name in Blender 5 and in 4.x (Nishita).
+_SKY_TYPES = ('MULTIPLE_SCATTERING', 'NISHITA')
+# The physical sky is as bright as real daylight: at strength 1 the Standard view that
+# render_setup() sets shows it white, and every lit thing too. It is multiplied by this first,
+# so that strength 1 is a blue sky over a lit ground, in Standard as in AgX.
+_SKY_EXPOSURE = 0.03
+
+
+def _tex_into(into):
+    """The input a texture goes to: color roughness metal normal bump alpha."""
+    name = str(into).lower().strip()
+    name = _TEX_ALIASES.get(name, name)
+    if name not in _TEX_INPUTS:
+        raise ValueError("no input {!r} for a texture, use: {:s}".format(
+            into, " ".join(_TEX_INPUTS)))
+    return name
+
+
+def _tex_slot(into):
+    """The input a texture takes: a normal map and a bump both feed Normal, one replaces the
+    other."""
+    return "normal" if into in ("normal", "bump") else into
+
+
+def _tex_material(target):
+    """The material itself, the active one of an object, or the one of a name: a new white
+    pbr() if there is none, so that add("plane", texture("Wood", "wood.jpg")) works."""
+    if isinstance(target, bpy.types.Material):
+        return target
+    if isinstance(target, bpy.types.Object):
+        if target.active_material is None:
+            raise ValueError("{:s} has no material to put a texture into".format(target.name))
+        return target.active_material
+    if isinstance(target, str):
+        return bpy.data.materials.get(target) or pbr(target, "#ffffff")
+    raise TypeError("{!r} is no material, object or name of a material".format(target))
+
+
+def _tex_socket(sockets, identifier):
+    """A socket by its identifier: the inputs of a Mix node share their names (three A)."""
+    return next(socket for socket in sockets if socket.identifier == identifier)
+
+
+def _tex_node(tree, kind, slot, **settings):
+    """A new node of the texture of an input, marked with it: the next texture of that input
+    removes it first, so a step that runs again stacks no nodes."""
+    node = tree.nodes.new(kind)
+    node["aif_into"] = slot
+    for name, value in settings.items():
+        setattr(node, name, value)
+    return node
+
+
+def _tex_toon(emission):
+    """(ramp, diffuse BSDF) when the Emission node ends a toon() material, else None. toon():
+    diffuse light -> Shader to RGB -> a ramp of the shadow and the lit color -> Emission, with
+    the Multiply node of a texture before the Emission once it has one."""
+    socket = emission.inputs["Color"]
+    node = socket.links[0].from_node if socket.is_linked else None
+    if node is not None and node.type == 'MIX' and node.get("aif_into") == "color":
+        socket = _tex_socket(node.inputs, "A_Color")
+        node = socket.links[0].from_node if socket.is_linked else None
+    if node is None or node.type != 'VALTORGB' or not node.inputs[0].is_linked:
+        return None
+    to_rgb = node.inputs[0].links[0].from_node
+    if to_rgb.type != 'SHADERTORGB' or not to_rgb.inputs[0].is_linked:
+        return None
+    return node, to_rgb.inputs[0].links[0].from_node
+
+
+def _tex_toon_color(tree, ramp, emission):
+    """The input for the color of a toon() material. The texture is its lit color, the shadow
+    keeps the share of the lit color it had: the ramp gives white and that share, a Multiply
+    node mixes in the texture. Run again, the ramp gives the same."""
+    elements = ramp.color_ramp.elements
+    shadow, lit = elements[0], elements[-1]
+    share = [min(1.0, dark / light) if light > 1e-6 else 1.0
+             for dark, light in zip(shadow.color[:3], lit.color[:3])]
+    shadow.color = (*share, 1.0)
+    lit.color = (1.0, 1.0, 1.0, 1.0)
+    mix = _tex_node(tree, "ShaderNodeMix", "color", data_type='RGBA', blend_type='MULTIPLY')
+    _tex_socket(mix.inputs, "Factor_Float").default_value = 1.0
+    tree.links.new(ramp.outputs[0], _tex_socket(mix.inputs, "A_Color"))
+    tree.links.new(_tex_socket(mix.outputs, "Result_Color"), emission.inputs["Color"])
+    return _tex_socket(mix.inputs, "B_Color")
+
+
+def _tex_target(mat, into):
+    """(node tree, input socket) that a texture of `into` goes to, once the nodes of the texture
+    that went there before are removed. The input is on the first shader behind the Material
+    Output that has it: a Principled BSDF, the Emission of flat(), a BSDF in a Mix Shader."""
+    tree = _nodes(mat)
+    outputs = [node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL']
+    out = next((node for node in outputs if node.is_active_output),
+               outputs[0] if outputs else None)
+    if out is None or not out.inputs["Surface"].is_linked:
+        raise ValueError("material {:s} has no shader at its Material Output: make it with "
+                         "pbr(), toon() or flat()".format(mat.name))
+    first = out.inputs["Surface"].links[0].from_node
+    toon = _tex_toon(first) if first.type == 'EMISSION' else None
+    slot = _tex_slot(into)
+    if toon is not None and into == "color":
+        _tex_drop(tree, slot)
+        return tree, _tex_toon_color(tree, toon[0], first)
+    # The shaders behind the output, the nearest first; of toon() its diffuse BSDF (a bump
+    # there shades the steps of light).
+    shaders, todo = [], [toon[1]] if toon else []
+    todo.append(first)
+    while todo:
+        node = todo.pop(0)
+        if node not in shaders:
+            shaders.append(node)
+            todo += [link.from_node for socket in node.inputs if socket.type == 'SHADER'
+                     for link in socket.links]
+    for node in shaders:
+        socket = next((s for s in node.inputs if s.name in _TEX_INPUTS[into] and s.enabled),
+                      None)
+        if socket is not None:
+            _tex_drop(tree, slot)
+            return tree, socket
+    raise ValueError("material {:s}: {:s} has no input for {:s}".format(
+        mat.name, first.name, into) + (", flat() is unlit: color only"
+                                       if first.type == 'EMISSION' and not toon else ""))
+
+
+def _tex_drop(tree, slot):
+    """Remove the nodes of the texture that fed the input before."""
+    for node in [node for node in tree.nodes if node.get("aif_into") == slot]:
+        tree.nodes.remove(node)
+
+
+def _tex_scale(scale):
+    """(x, y, z) of a scale given as a number or as (x, y) or (x, y, z)."""
+    if isinstance(scale, (int, float)):
+        return (float(scale),) * 3
+    values = [float(value) for value in scale]
+    if len(values) not in (2, 3):
+        raise ValueError("scale is a number, (x, y) or (x, y, z), not {!r}".format(scale))
+    return tuple(values + [1.0] * (3 - len(values)))
+
+
+def _tex_coords(tree, slot, source, scale=1.0):
+    """The output of a Texture Coordinate node (UV, Object ...), scaled by a Mapping node."""
+    coords = _tex_node(tree, "ShaderNodeTexCoord", slot)
+    vector = coords.outputs[source]
+    if _tex_scale(scale) != (1.0, 1.0, 1.0):
+        mapping = _tex_node(tree, "ShaderNodeMapping", slot)
+        mapping.inputs["Scale"].default_value = _tex_scale(scale)
+        tree.links.new(vector, mapping.inputs["Vector"])
+        vector = mapping.outputs["Vector"]
+    return vector
+
+
+def _tex_feed(tree, value, socket, into, invert=False):
+    """Link the texture to the input: a normal map through a Normal Map node, a height through
+    a Bump node, the rest as it is."""
+    slot = _tex_slot(into)
+    if into == "normal":
+        node = _tex_node(tree, "ShaderNodeNormalMap", slot)
+        tree.links.new(value, node.inputs["Color"])
+        value = node.outputs["Normal"]
+    elif into == "bump":
+        node = _tex_node(tree, "ShaderNodeBump", slot, invert=invert)
+        node.inputs["Distance"].default_value, node.inputs["Strength"].default_value = _TEX_BUMP
+        tree.links.new(value, node.inputs["Height"])
+        value = node.outputs["Normal"]
+    tree.links.new(value, socket)
+
+
+def _tex_image(path, data=False):
+    """The image of a file, loaded once per file and color space: the next texture of it reuses
+    the image (read again from the file, which may have changed). A file used as color and as
+    data is two images. A relative path is one in the agent's directory, where steps run."""
+    import difflib
+    full = os.path.abspath(bpy.path.abspath(str(path)))
+    if not os.path.isfile(full):
+        folder = os.path.dirname(full)
+        names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+        close = difflib.get_close_matches(os.path.basename(full), names, 3)
+        raise FileNotFoundError("no image file {:s}{:s}".format(
+            str(path), ", close: " + ", ".join(close) if close else ""))
+    for image in bpy.data.images:
+        if image.source == 'FILE' and image.library is None and \
+                (image.colorspace_settings.name == 'Non-Color') == data and \
+                os.path.normcase(os.path.abspath(bpy.path.abspath(image.filepath))) == \
+                os.path.normcase(full):
+            image.reload()
+            return image
+    image = bpy.data.images.load(full, check_existing=False)
+    if data:
+        image.colorspace_settings.name = 'Non-Color'
+    return image
+
+
+def _tex_mean(image):
+    """The median color of the image, linear, for Workbench (look --fast) that shows a material
+    or world in one color. None for a big image. The median: the sun of an HDRI is a few pixels
+    a thousand times brighter than the rest."""
+    import numpy as np
+    width, height = image.size
+    if not width or not height or width * height > _TEX_MEAN_PIXELS:
+        return None
+    pixels = np.empty(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    middle = np.clip(np.median(pixels.reshape(-1, 4)[:, :3], axis=0), 0.0, 1.0)
+    # The pixels of a byte image are its stored values, sRGB; of a float image linear.
+    return tuple(float(c) for c in middle) if image.is_float else col(tuple(
+        float(c) for c in middle))
+
+
+def texture(mat_or_name, path, kind="color", projection="UV", scale=1.0):
+    """An image file into an input of a material: its color; as data (Non-Color) its roughness,
+    metal, normal (through a Normal Map node), bump (a height, through a Bump node) or alpha
+    (the alpha of the image, or its gray when it has none). projection UV reads the UV map of
+    the mesh, BOX projects from the sides of the object and needs none. Returns the material."""
+    into = _tex_into(kind)
+    projection = str(projection).upper()
+    if projection not in ("UV", "BOX"):
+        raise ValueError("projection is UV (the UV map of the mesh) or BOX (needs none), not "
+                         "{!r}".format(projection))
+    image = _tex_image(path, into in _TEX_DATA)
+    # depth: bits of a pixel, 32 for 8-bit RGBA. An image without alpha: its gray is the mask.
+    output = "Alpha" if into == "alpha" and image.depth in (32, 64, 128) else "Color"
+    mat = _tex_material(mat_or_name)
+    tree, socket = _tex_target(mat, into)
+    slot = _tex_slot(into)
+    node = _tex_node(tree, "ShaderNodeTexImage", slot, image=image)
+    if projection == "BOX":
+        node.projection = 'BOX'
+        node.projection_blend = 0.2
+        tree.links.new(_tex_coords(tree, slot, "Object", scale), node.inputs["Vector"])
+    elif _tex_scale(scale) != (1.0, 1.0, 1.0):
+        tree.links.new(_tex_coords(tree, slot, "UV", scale), node.inputs["Vector"])
+    _tex_feed(tree, node.outputs[output], socket, into)
+    if into == "color":
+        mean = _tex_mean(image)
+        if mean is not None:
+            mat.diffuse_color = (*mean, 1.0)
+    return mat
+
+
+def _tex_colors(colors):
+    """RGBA of the colors of a pattern: "#rrggbb", sRGB (r, g, b), or numbers, which are gray
+    as they are (linear): a roughness of 0.4 is 0.4."""
+    if isinstance(colors, str) or len(colors) < 2:
+        raise ValueError("colors: two or more, as ('#ffffff', '#000000'), or numbers (0.2, 0.8)")
+    return [(float(c),) * 3 + (1.0,) if isinstance(c, (int, float)) else (*col(c), 1.0)
+            for c in colors]
+
+
+def _tex_start(mat, into):
+    """(material, node tree, input socket, into, slot) for a pattern."""
+    into = _tex_into(into)
+    mat = _tex_material(mat)
+    tree, socket = _tex_target(mat, into)
+    return mat, tree, socket, into, _tex_slot(into)
+
+
+def _tex_ramp(tree, slot, value, colors, low=0.0, high=1.0, steps=False):
+    """A Color Ramp from the value to the colors, spread from low to high; steps: each color a
+    band of its own, without blending."""
+    ramp = _tex_node(tree, "ShaderNodeValToRGB", slot)
+    elements = ramp.color_ramp.elements
+    if steps:
+        ramp.color_ramp.interpolation = 'CONSTANT'
+    while len(elements) < len(colors):
+        elements.new(1.0)
+    # In this order: positions that grow, so no element moves past another.
+    for i, (element, color) in enumerate(zip(elements, colors)):
+        element.position = i / len(colors) if steps else \
+            low + (high - low) * i / (len(colors) - 1)
+        element.color = color
+    tree.links.new(value, ramp.inputs[0])
+    return ramp.outputs[0]
+
+
+def _tex_pattern(mat, kind, into, scale, coords="Object"):
+    """Start a pattern: (material, tree, input, into, slot, the node of the pattern), the node
+    at the coordinates of the object, `scale` per unit of its mesh."""
+    mat, tree, socket, into, slot = _tex_start(mat, into)
+    node = _tex_node(tree, kind, slot)
+    node.inputs["Scale"].default_value = scale
+    if coords == "Object":
+        tree.links.new(_tex_coords(tree, slot, "Object"), node.inputs["Vector"])
+    else:
+        tree.links.new(coords(tree, slot), node.inputs["Vector"])
+    return mat, tree, socket, into, slot, node
+
+
+def noise(mat, scale=5, detail=2, colors=("#ffffff", "#000000"), into="color"):
+    """Cloudy noise: dirt, rock, clouds, uneven roughness. Returns the material."""
+    colors = _tex_colors(colors)
+    mat, tree, socket, into, slot, node = _tex_pattern(mat, "ShaderNodeTexNoise", into, scale)
+    node.inputs["Detail"].default_value = detail
+    _tex_feed(tree, _tex_ramp(tree, slot, node.outputs[0], colors, *_TEX_NOISE_SPAN), socket,
+              into)
+    return mat
+
+
+def voronoi(mat, scale=5, colors=("#ffffff", "#000000"), into="color"):
+    """Cells: the first color in the middle of each, the last at its edge. Returns the material."""
+    colors = _tex_colors(colors)
+    mat, tree, socket, into, slot, node = _tex_pattern(mat, "ShaderNodeTexVoronoi", into, scale)
+    # Distance: 0 in the middle of a cell, about 0.7 at its corners.
+    _tex_feed(tree, _tex_ramp(tree, slot, node.outputs["Distance"], colors, 0.0, 0.7), socket,
+              into)
+    return mat
+
+
+def checker(mat, scale=5, colors=("#ffffff", "#000000"), into="color"):
+    """A checkerboard in 3D, `scale` squares per unit of the mesh. Returns the material."""
+    colors = _tex_colors(colors)
+    if len(colors) != 2:
+        raise ValueError("checker: two colors")
+    mat, tree, socket, into, slot, node = _tex_pattern(mat, "ShaderNodeTexChecker", into, scale)
+    node.inputs["Color1"].default_value, node.inputs["Color2"].default_value = colors
+    _tex_feed(tree, node.outputs["Color"], socket, into)
+    return mat
+
+
+def _tex_brick_coords(tree, slot):
+    """Coordinates for bricks, a flat pattern: on a wall (x + y, z), so that the rows lie level
+    whichever way the wall faces; where the mesh faces up or down, a floor, (x, y)."""
+    coords = _tex_node(tree, "ShaderNodeTexCoord", slot)
+    split = _tex_node(tree, "ShaderNodeSeparateXYZ", slot)
+    tree.links.new(coords.outputs["Object"], split.inputs[0])
+    along = _tex_node(tree, "ShaderNodeMath", slot, operation='ADD')
+    tree.links.new(split.outputs["X"], along.inputs[0])
+    tree.links.new(split.outputs["Y"], along.inputs[1])
+    wall = _tex_node(tree, "ShaderNodeCombineXYZ", slot)
+    tree.links.new(along.outputs[0], wall.inputs["X"])
+    tree.links.new(split.outputs["Z"], wall.inputs["Y"])
+    normal = _tex_node(tree, "ShaderNodeSeparateXYZ", slot)
+    tree.links.new(coords.outputs["Normal"], normal.inputs[0])
+    level = _tex_node(tree, "ShaderNodeMath", slot, operation='ABSOLUTE')
+    tree.links.new(normal.outputs["Z"], level.inputs[0])
+    floor = _tex_node(tree, "ShaderNodeMath", slot, operation='GREATER_THAN')
+    tree.links.new(level.outputs[0], floor.inputs[0])
+    floor.inputs[1].default_value = 0.7
+    pick = _tex_node(tree, "ShaderNodeMix", slot, data_type='VECTOR')
+    tree.links.new(floor.outputs[0], _tex_socket(pick.inputs, "Factor_Float"))
+    tree.links.new(wall.outputs[0], _tex_socket(pick.inputs, "A_Vector"))
+    tree.links.new(coords.outputs["Object"], _tex_socket(pick.inputs, "B_Vector"))
+    return _tex_socket(pick.outputs, "Result_Vector")
+
+
+def bricks(mat, scale=2.5, colors=("#a04a32", "#7c3a2a"), mortar="#c8c0b0", into="color"):
+    """Bricks in rows, on walls that face any way and on floors; the bricks vary between the
+    colors. As a bump the mortar is sunk. Returns the material."""
+    colors = _tex_colors(colors)
+    if len(colors) != 2:
+        raise ValueError("bricks: two colors, the bricks vary between them")
+    mortar = _tex_colors([mortar, mortar])[0]
+    mat, tree, socket, into, slot, node = _tex_pattern(
+        mat, "ShaderNodeTexBrick", into, scale, _tex_brick_coords)
+    node.inputs["Color1"].default_value, node.inputs["Color2"].default_value = colors
+    node.inputs["Mortar"].default_value = mortar
+    if into == "bump":
+        # Its factor is 1 in the mortar: inverted, the mortar is low.
+        _tex_feed(tree, node.outputs[1], socket, into, invert=True)
+    else:
+        _tex_feed(tree, node.outputs["Color"], socket, into)
+    return mat
+
+
+def stripes(mat, scale=5, colors=("#ffffff", "#000000"), into="color", axis="Z"):
+    """Bands of the colors in turn along the axis: "Z" level stripes on every side, "X", "XY"
+    (diagonal) or a direction (x, y, z). `scale` rounds of all colors per unit of the mesh.
+    Returns the material."""
+    colors = _tex_colors(colors)
+    if isinstance(axis, str):
+        letters = axis.upper()
+        if not letters or any(letter not in "XYZ" for letter in letters):
+            raise ValueError("axis is X, Y, Z, a few of them (XZ) or (x, y, z)")
+        direction = Vector([float(letter in letters) for letter in "XYZ"])
+    else:
+        direction = Vector(axis)
+    if direction.length < 1e-9:
+        raise ValueError("axis has no direction")
+    mat, tree, socket, into, slot = _tex_start(mat, into)
+    along = _tex_node(tree, "ShaderNodeVectorMath", slot, operation='DOT_PRODUCT')
+    tree.links.new(_tex_coords(tree, slot, "Object"), along.inputs[0])
+    along.inputs[1].default_value = direction.normalized() * scale
+    rounds = _tex_node(tree, "ShaderNodeMath", slot, operation='FRACT')
+    tree.links.new(along.outputs["Value"], rounds.inputs[0])
+    _tex_feed(tree, _tex_ramp(tree, slot, rounds.outputs[0], colors, steps=True), socket, into)
+    return mat
+
+
+def _sky_world():
+    """(world, its node tree, a Background node at its output): the world of the scene with
+    its nodes replaced, made if the scene has none."""
+    scene = bpy.context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    tree = _nodes(scene.world)
+    tree.nodes.clear()
+    background = tree.nodes.new("ShaderNodeBackground")
+    out = tree.nodes.new("ShaderNodeOutputWorld")
+    tree.links.new(background.outputs[0], out.inputs["Surface"])
+    return scene.world, tree, background
+
+
+def _sky_hdri_file(name):
+    """The file of an HDRI: one of those Blender ships (datafiles/studiolights/world) by its
+    name, or a file of the agent."""
+    folder = bpy.utils.system_resource('DATAFILES', path=os.path.join(
+        "studiolights", "world")) or ""
+    files = {os.path.splitext(item)[0].lower(): os.path.join(folder, item)
+             for item in (sorted(os.listdir(folder)) if os.path.isdir(folder) else [])
+             if item.lower().endswith((".exr", ".hdr"))}
+    text = str(name)
+    if text.lower() in files:
+        return files[text.lower()]
+    if os.path.splitext(text)[1] or "/" in text or os.sep in text:
+        return text
+    raise ValueError("no HDRI {!r}: {:s}, or an image file".format(name, " ".join(files)))
+
+
+def hdri(name="studio", strength=1.0, rot=0):
+    """The world lit by an HDRI: one that ships with Blender, by name, or an image file. rot
+    turns it around Z, in degrees. Returns the world."""
+    image = _tex_image(_sky_hdri_file(name))
+    world, tree, background = _sky_world()
+    coords = tree.nodes.new("ShaderNodeTexCoord")
+    mapping = tree.nodes.new("ShaderNodeMapping")
+    mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot))
+    environment = tree.nodes.new("ShaderNodeTexEnvironment")
+    environment.image = image
+    tree.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
+    tree.links.new(mapping.outputs["Vector"], environment.inputs["Vector"])
+    tree.links.new(environment.outputs["Color"], background.inputs["Color"])
+    background.inputs["Strength"].default_value = strength
+    # The background of Workbench (look --fast).
+    mean = _tex_mean(image)
+    if mean is not None:
+        world.color = mean
+    return world
+
+
+def sky(elevation=35, rotation=0, strength=1.0):
+    """A physical daylight sky with its sun as the world. The sun casts the shadows, in Cycles
+    and in EEVEE (which takes it out of the world as a light): no sun light is needed. Its
+    place: `elevation` degrees over the horizon, `rotation` degrees clockwise from +Y seen from
+    above (90: from +X). Returns the world."""
+    world, tree, background = _sky_world()
+    node = tree.nodes.new("ShaderNodeTexSky")
+    kinds = node.bl_rna.properties["sky_type"].enum_items.keys()
+    kind = next((kind for kind in _SKY_TYPES if kind in kinds), None)
+    if kind is None:
+        raise RuntimeError("this Blender has no physical sky, only " + " ".join(kinds))
+    node.sky_type = kind
+    node.sun_elevation = math.radians(max(-90.0, min(90.0, elevation)))
+    node.sun_rotation = math.radians(rotation % 360.0)
+    exposure = tree.nodes.new("ShaderNodeMix")
+    exposure.label = "Exposure"
+    exposure.data_type = 'RGBA'
+    exposure.blend_type = 'MULTIPLY'
+    _tex_socket(exposure.inputs, "Factor_Float").default_value = 1.0
+    _tex_socket(exposure.inputs, "B_Color").default_value = (_SKY_EXPOSURE,) * 3 + (1.0,)
+    tree.links.new(node.outputs["Color"], _tex_socket(exposure.inputs, "A_Color"))
+    tree.links.new(_tex_socket(exposure.outputs, "Result_Color"), background.inputs["Color"])
+    background.inputs["Strength"].default_value = strength
+    # The background of Workbench (look --fast): a clear sky.
+    world.color = col("#8fb0dc")
+    return world
+
+
+# -----------------------------------------------------------------------------
+# Wave 8, light and camera: a light rig sized to its subject, aiming, depth of field, a
+# turntable, following a path, and exposure from a test render. The agent guesses energies and
+# Euler angles otherwise: a 500 W light is too dark for a house and burns a coin out.
+
+# Lights of a style: (name, kind, azimuth, elevation, share of the key's irradiance, color).
+# Azimuth in degrees around the subject, 0 the side the camera looks from, positive to its left.
+_RIG = {
+    "studio": (("Key", 'AREA', 45, 40, 1.0, "#fff4e8"), ("Fill", 'AREA', -60, 20, 0.35, "#e8f0ff"),
+               ("Rim", 'AREA', 160, 45, 0.6, "#ffffff")),
+    "product": (("Key", 'AREA', 30, 50, 1.0, "#ffffff"), ("Fill", 'AREA', -45, 25, 0.5, "#ffffff"),
+                ("Top", 'AREA', 0, 89, 0.6, "#ffffff")),
+    "outdoor": (("Sun", 'SUN', 35, 50, 1.0, "#fff1dc"), ("Sky Fill", 'AREA', -120, 60, 0.25,
+                                                         "#bcd4ff")),
+    "night": (("Moon", 'AREA', 60, 35, 0.35, "#9fb6ff"), ("Lamp", 'POINT', -40, 15, 0.6,
+                                                          "#ffb46b")),
+}
+# Irradiance of the key on the subject, in W/m2: as bright as sun(3) in the Standard view.
+_RIG_KEY = 3.0
+# Lights stand this many radii of the subject away: far enough for even light, near for shadow.
+_RIG_DISTANCE = 3.0
+
+
+def _cam_bounds(objects):
+    """(center, radius) of the world boxes of the objects (names too); None: the subjects that
+    frame() takes."""
+    scene = bpy.context.scene
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if objects is None:
+        objects = _subjects(scene, depsgraph)
+    if isinstance(objects, (str, bpy.types.Object)):
+        objects = [objects]
+    objects = [bpy.data.objects[o] if isinstance(o, str) else o for o in objects]
+    points = [ob.matrix_world @ Vector(corner)
+              for ob in (o.evaluated_get(depsgraph) for o in objects) for corner in ob.bound_box]
+    if not points:
+        raise ValueError("no objects to light or frame: add some first")
+    low = Vector([min(p[i] for p in points) for i in range(3)])
+    high = Vector([max(p[i] for p in points) for i in range(3)])
+    return (low + high) / 2, max(1e-3, (high - low).length / 2)
+
+
+def aim(ob, target):
+    """Turn ob (camera, light, anything) so it looks at target, a point or an object: its -Z
+    axis, as cameras and lights look. A tracking constraint moves its target instead."""
+    point = _aim_point(target)
+    for con in ob.constraints:
+        if con.type in {'TRACK_TO', 'DAMPED_TRACK'} and con.target and not con.mute:
+            if con.target.type == 'EMPTY':
+                con.target.location = point
+                bpy.context.view_layer.update()
+                return ob
+    bpy.context.view_layer.update()
+    direction = point - ob.matrix_world.translation
+    if direction.length < 1e-9:
+        raise ValueError("{:s} is at the point it should look at".format(ob.name))
+    ob.rotation_mode = 'XYZ'
+    ob.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+    # So that code right after reads the new direction in matrix_world.
+    bpy.context.view_layer.update()
+    return ob
+
+
+def lights(style="studio", target=None, strength=1.0):
+    """Lights for the subject: placed around it by its size, aimed at it, as bright on it
+    whatever its size. style studio (key, fill, rim), product (soft, from above), outdoor (a
+    sun and the blue of the sky) or night. Lights of the names of the style are replaced.
+    Returns them."""
+    if style not in _RIG:
+        raise ValueError("no style {!r}, use: {:s}".format(style, " ".join(_RIG)))
+    center, radius = _cam_bounds(target)
+    scene = bpy.context.scene
+    # The side the camera looks from, so the key comes from the front, not from behind.
+    view = (scene.camera.matrix_world.translation - center) if scene.camera else Vector((0, -1, 0))
+    front = math.atan2(view.y, view.x)
+    distance = _RIG_DISTANCE * radius
+    made = []
+    for name, kind, azimuth, elevation, share, color in _RIG[style]:
+        turn, rise = front + math.radians(azimuth), math.radians(elevation)
+        loc = center + distance * Vector((math.cos(turn) * math.cos(rise),
+                                          math.sin(turn) * math.cos(rise), math.sin(rise)))
+        irradiance = _RIG_KEY * share * strength
+        if kind == 'SUN':
+            # A sun is given as irradiance already.
+            ob = light(kind, name, irradiance, loc=loc, color=color, target=center)
+        elif kind == 'POINT':
+            # A point light of P watts gives P / (4 pi d^2) at distance d.
+            ob = light(kind, name, irradiance * 4 * math.pi * distance ** 2, loc=loc,
+                       color=color, target=center, shadow_soft_size=0.2 * radius)
+        else:
+            # An area light of P watts gives about P / (pi d^2) in front of it.
+            ob = light(kind, name, irradiance * math.pi * distance ** 2, loc=loc, color=color,
+                       target=center, size=radius)
+        made.append(ob)
+    return made
+
+
+def focus(cam=None, target=None, fstop=2.8):
+    """Depth of field: cam (the scene camera by default) is sharp at target, an object or a
+    distance in meters, and blurs what is nearer or farther; smaller fstop, more blur.
+    fstop=None turns it off. Returns the camera."""
+    cam = cam or bpy.context.scene.camera
+    if cam is None or cam.type != 'CAMERA':
+        raise RuntimeError("no camera: make one with camera(...)")
+    dof = cam.data.dof
+    if fstop is None:
+        dof.use_dof = False
+        return cam
+    dof.use_dof = True
+    dof.aperture_fstop = fstop
+    if isinstance(target, (bpy.types.Object, str)):
+        dof.focus_object = bpy.data.objects[target] if isinstance(target, str) else target
+    else:
+        dof.focus_object = None
+        if target is None:
+            center, _radius = _cam_bounds(None)
+            target = (center - cam.matrix_world.translation).length
+        dof.focus_distance = float(target)
+    return cam
+
+
+def turntable(objects=None, turns=1, cam=None, height=0.3, lens=50):
+    """The camera goes around the objects (None: the subjects of frame()) once per `turns`
+    over the frame range, at the same speed, with no frame twice where it loops. The camera
+    rides on an empty "Turntable" at their middle; without one a camera is made that frames
+    them. Returns the camera."""
+    scene = bpy.context.scene
+    center, radius = _cam_bounds(objects)
+    if cam is None:
+        cam = scene.camera
+    if cam is None:
+        distance = 2.5 * radius / math.tan(math.radians(25))
+        cam = camera(center + Vector((0, -distance, distance * height)), center, lens=lens)
+        frame(objects, cam)
+    pivot = bpy.data.objects.new("Turntable", None)
+    bpy.context.collection.objects.link(pivot)
+    pivot = _replace("Turntable", pivot)
+    pivot.location = center
+    bpy.context.view_layer.update()
+    world = cam.matrix_world.copy()
+    cam.parent = pivot
+    cam.matrix_parent_inverse = pivot.matrix_world.inverted()
+    cam.matrix_world = world
+    frames = scene.frame_end - scene.frame_start + 1
+    # The last frame stops one step before the first again: a loop shows no frame twice.
+    end = 2 * math.pi * turns * (frames - 1) / max(1, frames)
+    key(pivot, scene.frame_start, rotation_euler=(0, 0, 0))
+    key(pivot, scene.frame_end, rotation_euler=(0, 0, end))
+    return cam
+
+
+def follow(ob, path, frames=None, turn=True):
+    """ob goes along the curve path (an object or name) from its start to its end over the
+    frames (start, end), the scene's range by default, at even speed; turn: its Y axis points
+    where it goes, Z up. Returns ob."""
+    scene = bpy.context.scene
+    path = bpy.data.objects[path] if isinstance(path, str) else path
+    if path.type != 'CURVE':
+        raise ValueError("{:s} is no curve: make one with curve(...)".format(path.name))
+    start, end = frames or (scene.frame_start, scene.frame_end)
+    con = next((c for c in ob.constraints if c.type == 'FOLLOW_PATH'), None) or \
+        ob.constraints.new('FOLLOW_PATH')
+    con.target = path
+    con.use_fixed_location = True
+    con.use_curve_follow = turn
+    con.forward_axis = 'FORWARD_Y'
+    con.up_axis = 'UP_Z'
+    path.data.use_path = True
+    # The constraint adds the path's place to ob's own: ob starts at the origin.
+    ob.location = (0, 0, 0)
+    con.offset_factor = 0.0
+    con.keyframe_insert("offset_factor", frame=start)
+    con.offset_factor = 1.0
+    con.keyframe_insert("offset_factor", frame=end)
+    for fcurve in _fcurves(ob):
+        if fcurve.data_path.endswith("offset_factor"):
+            for point in fcurve.keyframe_points:
+                point.interpolation = 'LINEAR'
+    return ob
+
+
+def exposure(target=0.45, width=48):
+    """Set the exposure of the view so the picture's mean brightness is about target (0 to 1):
+    renders it small with the scene's engine a few times. Returns the exposure in stops."""
+    import tempfile
+    import numpy as np
     scene = bpy.context.scene
     render = scene.render
-    kinds = {}
+    keep = (render.filepath, render.resolution_percentage)
+    stops = before = scene.view_settings.exposure
+    with tempfile.TemporaryDirectory() as directory:
+        png = os.path.join(directory, "exposure.png")
+        try:
+            render.resolution_percentage = max(1, min(100, math.ceil(
+                100 * width / render.resolution_x)))
+            for _round in range(4):
+                with _png(render.image_settings):
+                    render.filepath = png
+                    bpy.ops.render.render(write_still=True)
+                pixels = aif_pixels(png)[:, :, :3]
+                mean = float((pixels @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
+                if abs(mean - target) < 0.02:
+                    break
+                # The view's curve is about a power of 1 / 2.2: twice the light is about 1.37
+                # times the brightness. Steps are capped, a nearly black start overshoots else.
+                step = 2.2 * math.log2(target / mean)
+                stops = max(-10.0, min(10.0, stops + max(-3.0, min(3.0, step))))
+                scene.view_settings.exposure = stops
+            if mean < 0.5 * target:
+                # Black, or nearly: more stops only make noise bright. Put the exposure back.
+                scene.view_settings.exposure = before
+                raise RuntimeError("too little light to expose: the picture stays at {:.3f} "
+                                   "even at {:+g} stops, add lights".format(mean, stops))
+        finally:
+            render.filepath, render.resolution_percentage = keep
+    return stops
+
+
+# -----------------------------------------------------------------------------
+# Wave 9, animation: the F-curves of Blender 5 (they live in channelbags of slotted actions, so
+# ob.animation_data.action.fcurves, which LLMs write from memory, fails), repeating motion and
+# shaking without key after key.
+
+def _anim_owner(ob, path):
+    """(ID that holds the property, its path there): "data.energy" is on ob.data."""
+    if path and path.startswith("data."):
+        return ob.data, path[5:]
+    return ob, path
+
+
+def fcurves(ob, path=None):
+    """The F-curves of ob (and of ob.data for paths "data.x"), Blender 5 slotted actions
+    included; path filters them: "location", "rotation_euler", "data.energy". Returns a list."""
+    import re
+    # "location[2]" is one curve: its path and its index.
+    match = re.fullmatch(r"(.+)\[(\d+)\]", path or "")
+    name, index = (match.group(1), int(match.group(2))) if match else (path, None)
+    found = []
+    for owner, prefix in ((ob, ""), (getattr(ob, "data", None), "data.")):
+        if owner is None:
+            continue
+        for curve in _fcurves(owner):
+            full = prefix + curve.data_path
+            if name is None or (full == name and index in (None, curve.array_index)):
+                found.append(curve)
+    return found
+
+
+def _anim_curves(ob, path, need_keys=True):
+    curves = fcurves(ob, path)
+    if not curves and need_keys:
+        raise ValueError("{:s} has no keys{:s}: key it first, key(ob, frame, ...)".format(
+            ob.name, "" if path is None else " on " + path))
+    return curves
+
+
+def loop(ob, path=None, mode="REPEAT", offset=False):
+    """The keys of ob repeat before and after them for ever: mode REPEAT, or MIRROR (there and
+    back); offset: each round goes on from where the last ended (a walk). Returns the curves."""
+    mode = mode.upper()
+    if mode not in ("REPEAT", "MIRROR"):
+        raise ValueError("mode is REPEAT or MIRROR, not {!r}".format(mode))
+    curves = _anim_curves(ob, path)
+    for curve in curves:
+        cycles = next((m for m in curve.modifiers if m.type == 'CYCLES'), None) or \
+            curve.modifiers.new('CYCLES')
+        kind = ('REPEAT_OFFSET' if offset else 'REPEAT') if mode == "REPEAT" else 'MIRROR'
+        cycles.mode_before = cycles.mode_after = kind
+    return curves
+
+
+def shake(ob, strength=0.1, scale=8.0, path="location", seed=0):
+    """Random shaking on top of ob's motion: a camera in the hand, a rumble. strength in the
+    units of path (meters, or degrees for rotation_euler), scale: frames between turns. Keys
+    the current value first if path has none. Again: the shake is set anew. Returns the curves."""
+    curves = fcurves(ob, path)
+    if not curves:
+        owner, name = _anim_owner(ob, path)
+        owner.keyframe_insert(name, frame=bpy.context.scene.frame_start)
+        curves = fcurves(ob, path)
+    amount = math.radians(strength) if path.startswith("rotation_euler") else strength
+    for index, curve in enumerate(curves):
+        noise = next((m for m in curve.modifiers if m.type == 'NOISE'), None) or \
+            curve.modifiers.new('NOISE')
+        # REPLACE adds (noise - 0.5) * strength: around the value. ADD would add noise * strength,
+        # which is never below the value, and the object would drift off to one side.
+        noise.blend_type = 'REPLACE'
+        noise.strength = 2 * amount
+        noise.scale = scale
+        noise.phase = 1 + 7.3 * (seed + index)
+    return curves
+
+
+def keys(ob, path=None):
+    """The frames ob (or ob.data) has keys at, sorted: [1, 24, 48]."""
+    frames = {round(point.co.x, 3) for curve in fcurves(ob, path)
+              for point in curve.keyframe_points}
+    return sorted(int(f) if f == int(f) else f for f in frames)
+
+
+# -----------------------------------------------------------------------------
+# Wave 10, rigging: an armature from a list of bones, the mesh bound to it with automatic
+# weights, and poses keyed in degrees. Done by hand it takes edit mode, edit bones, a parent
+# operator that needs a selection and an active object, and pose-bone rotation modes.
+
+def rig(ob, bones, name=None, weights="AUTO"):
+    """An armature for the mesh ob: bones [(name, head, tail), (name, head, tail, parent), ...]
+    in world coordinates, a parent by its name; ob is bound to it, weights AUTO (bone heat;
+    ENVELOPE where that fails), ENVELOPE, or NONE (vertex groups only, empty). The armature
+    is named name or "<ob> Rig" and replaced when run again. Returns the armature."""
+    weights = weights.upper()
+    if weights not in ("AUTO", "ENVELOPE", "NONE"):
+        raise ValueError("weights is AUTO, ENVELOPE or NONE, not {!r}".format(weights))
+    if ob.type != 'MESH':
+        raise ValueError("{:s} is no mesh: rig() binds a mesh".format(ob.name))
+    rows = [tuple(row) for row in bones]
+    names = [row[0] for row in rows]
+    for row in rows:
+        if len(row) not in (3, 4):
+            raise ValueError("a bone is (name, head, tail) or (name, head, tail, parent), "
+                             "not {!r}".format(row))
+        if len(row) == 4 and row[3] is not None and row[3] not in names:
+            raise ValueError("bone {:s}: no bone {!r} to be its parent, there are: {:s}".format(
+                row[0], row[3], " ".join(names)))
+    name = name or ob.name + " Rig"
+    # Bound again: the old armature, its modifier and groups go first.
+    for mod in [m for m in ob.modifiers if m.type == 'ARMATURE']:
+        ob.modifiers.remove(mod)
+    ob.vertex_groups.clear()
+    world = ob.matrix_world.copy()
+    ob.parent = None
+    ob.matrix_world = world
+    data = bpy.data.armatures.new(name)
+    arm = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(arm)
+    arm = _replace(name, arm)
+    bpy.context.view_layer.update()
+    with ctx(arm, "EDIT"):
+        edit_bones = arm.data.edit_bones
+        made = {}
+        for row in rows:
+            bone = edit_bones.new(row[0])
+            bone.head, bone.tail = Vector(row[1]), Vector(row[2])
+            if (bone.tail - bone.head).length < 1e-6:
+                raise ValueError("bone {:s} has no length: head and tail are one point".format(
+                    row[0]))
+            made[row[0]] = bone
+        for row in rows:
+            if len(row) == 4 and row[3] is not None:
+                made[row[0]].parent = made[row[3]]
+                # A child that starts where its parent ends moves with it like a joint.
+                made[row[0]].use_connect = (made[row[3]].tail - made[row[0]].head).length < 1e-4
+    kind = {"AUTO": 'ARMATURE_AUTO', "ENVELOPE": 'ARMATURE_ENVELOPE',
+            "NONE": 'ARMATURE_NAME'}[weights]
+    with ctx([arm, ob]):
+        bpy.ops.object.parent_set(type=kind, keep_transform=True)
+    if weights == "AUTO" and not _rig_weighted(ob):
+        # Bone heat finds no solution on meshes with holes or loose parts: envelopes then.
+        ob.vertex_groups.clear()
+        with ctx([arm, ob]):
+            bpy.ops.object.parent_set(type='ARMATURE_ENVELOPE', keep_transform=True)
+    return arm
+
+
+def _rig_weighted(ob):
+    """True when some vertex has a weight in a group."""
+    return any(group.weight > 0 for vertex in ob.data.vertices for group in vertex.groups)
+
+
+def pose(arm, bone, frame=None, rot=None, loc=None, scale=None):
+    """Pose a bone of the armature: rot in degrees (x, y, z) around the bone's own axes, loc and
+    scale as in bpy; with frame, keyed there. Returns the pose bone."""
+    if arm.type != 'ARMATURE':
+        raise ValueError("{:s} is no armature: make one with rig(...)".format(arm.name))
+    if bone not in arm.pose.bones:
+        import difflib
+        close = difflib.get_close_matches(bone, arm.pose.bones.keys(), 3)
+        raise ValueError("no bone {!r} in {:s}{:s}".format(bone, arm.name, (
+            ", close: " + ", ".join(close)) if close else ", bones: " + " ".join(
+                arm.pose.bones.keys())))
+    pb = arm.pose.bones[bone]
+    paths = []
+    if rot is not None:
+        pb.rotation_mode = 'XYZ'
+        pb.rotation_euler = _radians(rot)
+        paths.append("rotation_euler")
+    if loc is not None:
+        pb.location = loc
+        paths.append("location")
+    if scale is not None:
+        pb.scale = (scale,) * 3 if isinstance(scale, (int, float)) else scale
+        paths.append("scale")
+    if frame is not None:
+        for path in paths:
+            pb.keyframe_insert(path, frame=frame)
+        for curve in _fcurves(arm):
+            if curve.data_path.startswith('pose.bones["{:s}"]'.format(bone)):
+                for point in curve.keyframe_points:
+                    if abs(point.co.x - frame) < 1e-3:
+                        point.interpolation = 'BEZIER'
+    bpy.context.view_layer.update()
+    return pb
+
+
+# -----------------------------------------------------------------------------
+# Wave 11, physics: rigid bodies, colliders, cloth and baking. A simulation is computed frame
+# after frame; a render or look that jumps to frame 60 shows it at its start unless it is baked.
+
+# Cloth presets: (mass kg, tension and compression stiffness, bending, air damping).
+_CLOTH = {"cotton": (0.3, 15, 0.5, 1.0), "silk": (0.15, 5, 0.05, 1.0),
+          "leather": (0.4, 80, 150, 1.0), "rubber": (3.0, 15, 25, 1.0),
+          "denim": (1.0, 40, 10, 1.0)}
+
+
+def _phys_world():
+    """The rigid body world of the scene, made if there is none, its cache over the film."""
+    scene = bpy.context.scene
+    if scene.rigidbody_world is None:
+        with bpy.context.temp_override(scene=scene):
+            bpy.ops.rigidbody.world_add()
+    world = scene.rigidbody_world
+    if world.collection is None:
+        world.collection = bpy.data.collections.new("RigidBodyWorld")
+    world.point_cache.frame_start = scene.frame_start
+    world.point_cache.frame_end = scene.frame_end
+    return world
+
+
+def rigid(ob, kind="ACTIVE", mass=1.0, shape="CONVEX_HULL", friction=0.5, bounce=0.1):
+    """ob takes part in the rigid body simulation: kind ACTIVE (falls, collides) or PASSIVE
+    (stays, others hit it); shape CONVEX_HULL, MESH (exact, for passive ground), BOX, SPHERE.
+    Again: the settings change. Returns ob."""
+    kind, shape = kind.upper(), shape.upper()
+    if kind not in ("ACTIVE", "PASSIVE"):
+        raise ValueError("kind is ACTIVE or PASSIVE, not {!r}".format(kind))
+    _phys_world()
+    if ob.rigid_body is None:
+        op("rigidbody.object_add", ob, type=kind)
+    body = ob.rigid_body
+    body.type = kind
+    body.collision_shape = shape
+    body.mass = mass
+    body.friction = friction
+    body.restitution = bounce
+    return ob
+
+
+def collider(ob, friction=0.5, bounce=0.0):
+    """ob stays where it is and stops what falls on it: a passive rigid body (exact shape) and a
+    collision for cloth. Returns ob."""
+    rigid(ob, "PASSIVE", shape="MESH", friction=friction, bounce=bounce)
+    if not any(mod.type == 'COLLISION' for mod in ob.modifiers):
+        ob.modifiers.new("Collision", 'COLLISION')
+    ob.collision.cloth_friction = 5 + 20 * friction
+    return ob
+
+
+def cloth(ob, preset="cotton", pin=None, quality=5):
+    """ob is cloth: it falls and drapes over colliders. preset cotton silk leather rubber denim;
+    pin: a vertex group (name) whose vertices stay put. The mesh needs vertices to bend: a
+    plane of 4 corners can not fold, subdivide it (add('grid', ...) or modifier SUBSURF before).
+    Again: the settings change. Returns the Cloth modifier."""
+    if preset not in _CLOTH:
+        raise ValueError("no preset {!r}, use: {:s}".format(preset, " ".join(_CLOTH)))
+    if ob.type != 'MESH':
+        raise ValueError("{:s} is no mesh: cloth needs one".format(ob.name))
+    mod = next((m for m in ob.modifiers if m.type == 'CLOTH'), None) or \
+        ob.modifiers.new("Cloth", 'CLOTH')
+    mass, stiffness, bending, air = _CLOTH[preset]
+    settings = mod.settings
+    settings.quality = quality
+    settings.mass = mass
+    settings.tension_stiffness = settings.compression_stiffness = stiffness
+    settings.bending_stiffness = bending
+    settings.air_damping = air
+    mod.collision_settings.use_self_collision = False
+    if pin is not None:
+        if pin not in ob.vertex_groups:
+            raise ValueError("no vertex group {!r} on {:s} to pin, there are: {:s}".format(
+                pin, ob.name, " ".join(ob.vertex_groups.keys()) or "none"))
+        settings.vertex_group_mass = pin
+    scene = bpy.context.scene
+    mod.point_cache.frame_start = scene.frame_start
+    mod.point_cache.frame_end = scene.frame_end
+    return mod
+
+
+def _phys_caches(scene):
+    """(owner name, point cache) of every simulation of the scene."""
+    caches = []
+    if scene.rigidbody_world is not None and scene.rigidbody_world.enabled:
+        caches.append(("rigid bodies", scene.rigidbody_world.point_cache))
     for ob in scene.objects:
-        kinds[ob.type] = kinds.get(ob.type, 0) + 1
-    lines = [
-        "frames {:d}-{:d} at {:d} fps, now {:d}; render {:d}x{:d} {:s}; camera {:s}".format(
-            scene.frame_start, scene.frame_end, render.fps, scene.frame_current,
-            render.resolution_x, render.resolution_y, render.engine,
-            scene.camera.name if scene.camera else "NONE"),
-        "objects: " + (", ".join("{:d} {:s}".format(n, k.lower()) for k, n in sorted(kinds.items()))
-                       or "none"),
-    ]
-    # Objects that share a name up to the number are listed once.
-    groups = {}
-    for ob in scene.objects:
-        groups.setdefault(ob.name.split(".")[0], []).append(ob)
-    for i, (name, obs) in enumerate(groups.items()):
-        if i == limit:
-            lines.append("... and {:d} more names".format(len(groups) - limit))
-            break
-        ob = obs[0]
-        text = "{:s} {:s} at ({:.1f}, {:.1f}, {:.1f})".format(name, ob.type.lower(), *ob.location)
-        if len(obs) > 1:
-            text = "{:s} x{:d}, first {:s}".format(name, len(obs), text[len(name) + 1:])
-        if ob.animation_data and ob.animation_data.action:
-            text += " animated"
-        lines.append(text)
-    return "\n".join(lines)
+        for mod in ob.modifiers:
+            cache = getattr(mod, "point_cache", None)
+            if cache is not None and mod.show_render:
+                caches.append((ob.name, cache))
+        for system in getattr(ob, "particle_systems", ()):
+            caches.append((ob.name, system.point_cache))
+    return caches
+
+
+def bake():
+    """Compute every simulation of the scene over its frames and keep it: then any frame, in
+    any order (look --frame, render --every), shows the right state. Run again after changing
+    the scene. Returns the number of simulations baked."""
+    scene = bpy.context.scene
+    caches = _phys_caches(scene)
+    if not caches:
+        raise ValueError("nothing to bake: no rigid body, cloth or particles in the scene")
+    for _owner, cache in caches:
+        cache.frame_start = scene.frame_start
+        cache.frame_end = scene.frame_end
+    now = scene.frame_current
+    with bpy.context.temp_override(scene=scene):
+        bpy.ops.ptcache.free_bake_all()
+        bpy.ops.ptcache.bake_all(bake=True)
+    scene.frame_set(now)
+    return len(caches)
+
+
+# -----------------------------------------------------------------------------
+# Wave 12, output: film settings in one call, the GPU when there is one. The commands still,
+# render --estimate and video --fps/--quality/--audio use the functions at the end of the file.
+
+def film(transparent=None, motion_blur=None, time_limit=None, denoise=None):
+    """Settings of the picture, each left as it is when None: transparent background (PNG and
+    EXR keep it; an H.264 video shows black there), motion_blur, time_limit seconds a frame may
+    take (0: none; Cycles, EEVEE from Blender 5.3), denoise (Cycles). Returns them as they
+    are now."""
+    scene = bpy.context.scene
+    render = scene.render
+    if transparent is not None:
+        render.film_transparent = bool(transparent)
+    if motion_blur is not None:
+        render.use_motion_blur = bool(motion_blur)
+    if time_limit is not None:
+        for engine in (scene.eevee, getattr(scene, "cycles", None)):
+            if engine is not None and hasattr(engine, "time_limit"):
+                engine.time_limit = float(time_limit)
+    if denoise is not None and hasattr(scene, "cycles"):
+        scene.cycles.use_denoising = bool(denoise)
+    # EEVEE has a time limit from Blender 5.3 on, Cycles before.
+    limits = [engine.time_limit for engine in (scene.eevee, getattr(scene, "cycles", None))
+              if engine is not None and hasattr(engine, "time_limit")]
+    return {"transparent": render.film_transparent, "motion_blur": render.use_motion_blur,
+            "time_limit": limits[0] if limits else None,
+            "denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None}
+
+
+def use_gpu():
+    """Cycles on the GPU when the machine has one (OPTIX CUDA HIP METAL ONEAPI), else on the
+    CPU. Returns the kind used: "CUDA", or "CPU"."""
+    scene = bpy.context.scene
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is not None:
+        prefs = addon.preferences
+        for kind in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:
+                continue
+            prefs.get_devices()
+            devices = [device for device in prefs.devices if device.type == kind]
+            if devices:
+                for device in devices:
+                    device.use = True
+                scene.cycles.device = 'GPU'
+                return kind
+        prefs.compute_device_type = 'NONE'
+    if hasattr(scene, "cycles"):
+        scene.cycles.device = 'CPU'
+    return "CPU"
+
+
+# -----------------------------------------------------------------------------
+# Wave 13, compositing: effects on every rendered picture in one call, built from the node
+# groups Blender ships, as a compositor effect of Blender 5 (the scene's node tree of 4.x is
+# deprecated there). Done by hand: an empty node group, its interface, group nodes, links.
+
+_POST = "AI Post"
+# The effects in the order they work on the picture: (argument, node group, its input).
+_POST_STEPS = (("bloom", "Bloom", "Strength"), ("aberration", "Chromatic Aberration", "Factor"),
+               ("contrast", "Tune Image", "Contrast"), ("vignette", "Vignette", "Factor"),
+               ("grain", "Film Grain", "Factor"))
+
+
+def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
+    """Effects on the rendered picture, in every frame, look and still: bloom (a glow around
+    bright parts, 1 is clear), vignette (darker corners, 0 to 1), grain (film grain, 0 to 1),
+    contrast (-1 to 1), aberration (color fringes, 0 to 1). All 0: no effects. Again: the
+    effects are set anew. Returns the compositor node tree, or None."""
+    scene = bpy.context.scene
+    amounts = {"bloom": bloom, "aberration": aberration, "contrast": contrast,
+               "vignette": vignette, "grain": grain}
+    effects = getattr(scene, "compositor_effects", None)
+    # Blender 5.0 to 5.2 have no effects: the scene's compositing node group, which takes the
+    # picture from a Render Layers node.
+    legacy = effects is None
+    if legacy and not hasattr(scene, "compositing_node_group"):
+        raise RuntimeError("post() needs Blender 5: this one has no compositing node group")
+    if legacy:
+        old = scene.compositing_node_group
+        if old is not None and old.name != _POST:
+            raise ValueError("the scene has a compositing node group of its own, {!r}: post() "
+                             "would replace it; scene.compositing_node_group = None "
+                             "first".format(old.name))
+    else:
+        old = effects.get(_POST)
+    if not any(amounts.values()):
+        if old is not None and legacy:
+            scene.compositing_node_group = None
+        elif old is not None:
+            effects.remove(old)
+        return None
+    tree = bpy.data.node_groups.get(_POST)
+    if tree is None or tree.bl_idname != 'CompositorNodeTree':
+        tree = bpy.data.node_groups.new(_POST, 'CompositorNodeTree')
+    tree.nodes.clear()
+    tree.interface.clear()
+    if not legacy:
+        tree.interface.new_socket("Image", in_out='INPUT', socket_type='NodeSocketColor')
+    tree.interface.new_socket("Image", in_out='OUTPUT', socket_type='NodeSocketColor')
+    begin = tree.nodes.new("CompositorNodeRLayers" if legacy else "NodeGroupInput")
+    end = tree.nodes.new("NodeGroupOutput")
+    socket = begin.outputs["Image"] if legacy else begin.outputs[0]
+    shipped = {item for names in _shape_assets().values() for item in names}
+    for step, (argument, group, setting) in enumerate(_POST_STEPS):
+        if not amounts[argument]:
+            continue
+        if group == "Bloom" and group not in shipped:
+            # Blender 5.2 ships no Bloom group: the bloom of the Glare node is what it is made of.
+            node = tree.nodes.new("CompositorNodeGlare")
+            node.label = group
+            node.inputs["Type"].default_value = "Bloom"
+            node.inputs["Strength"].default_value = amounts[argument]
+        else:
+            node = essentials(group, tree, **{setting: amounts[argument]})
+        node.location = (200 * (step + 1), 0)
+        tree.links.new(socket, node.inputs[0])
+        socket = node.outputs[0]
+    end.location = (200 * (len(_POST_STEPS) + 1), 0)
+    tree.links.new(socket, end.inputs[0])
+    if legacy:
+        scene.compositing_node_group = tree
+        scene.render.use_compositing = True
+        return tree
+    effect = old or effects.new(name=_POST)
+    effect.node_group = tree
+    effect.enable_for_render = True
+    return tree
+
+
+# -----------------------------------------------------------------------------
+# Wave 14, assets: files in and out. Import operators of Blender 5 have new names (wm.obj_import,
+# not import_scene.obj), imported models come at any scale, and an export that leaves things
+# out (selection, modifiers) says nothing. load() and the commands import, export and deliver
+# put each in one call that also says what came in or went out.
+
+# Importer and exporter by the ending of a file: (operator, keywords) of bpy.ops.
+_IMPORT = {".obj": ("wm.obj_import", {}), ".stl": ("wm.stl_import", {}),
+           ".ply": ("wm.ply_import", {}), ".fbx": ("import_scene.fbx", {}),
+           ".glb": ("import_scene.gltf", {}), ".gltf": ("import_scene.gltf", {}),
+           ".usd": ("wm.usd_import", {}), ".usda": ("wm.usd_import", {}),
+           ".usdc": ("wm.usd_import", {}), ".usdz": ("wm.usd_import", {}),
+           ".abc": ("wm.alembic_import", {})}
+_EXPORT = {".obj": ("wm.obj_export", {"export_selected_objects": True,
+                                       "apply_modifiers": True}),
+           ".stl": ("wm.stl_export", {"export_selected_objects": True, "apply_modifiers": True}),
+           ".ply": ("wm.ply_export", {"export_selected_objects": True, "apply_modifiers": True}),
+           ".fbx": ("export_scene.fbx", {"use_selection": True, "use_mesh_modifiers": True}),
+           ".glb": ("export_scene.gltf", {"use_selection": True, "export_format": 'GLB',
+                                          "export_apply": True}),
+           ".gltf": ("export_scene.gltf", {"use_selection": True,
+                                           "export_format": 'GLTF_SEPARATE', "export_apply": True}),
+           ".usd": ("wm.usd_export", {"selected_objects_only": True}),
+           ".usdc": ("wm.usd_export", {"selected_objects_only": True}),
+           ".usda": ("wm.usd_export", {"selected_objects_only": True}),
+           ".usdz": ("wm.usd_export", {"selected_objects_only": True}),
+           ".abc": ("wm.alembic_export", {"selected": True})}
+
+
+def _asset_op(name):
+    module, _dot, op_name = name.partition(".")
+    return getattr(getattr(bpy.ops, module), op_name)
+
+
+def _asset_box(obs):
+    """(low, high) corners of the world boxes of the objects as they render."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points = [ob.matrix_world @ Vector(corner) for ob in (o.evaluated_get(depsgraph) for o in obs)
+              for corner in ob.bound_box if _has_surface(ob)]
+    if not points:
+        return Vector(), Vector()
+    return (Vector([min(p[i] for p in points) for i in range(3)]),
+            Vector([max(p[i] for p in points) for i in range(3)]))
+
+
+def _asset_facts(obs):
+    """Objects, faces, materials and size of what came in or goes out, in one short line."""
+    meshes = [ob for ob in obs if ob.type == 'MESH']
+    faces = sum(len(ob.data.polygons) for ob in meshes)
+    materials = {slot.material.name for ob in obs for slot in ob.material_slots if slot.material}
+    low, high = _asset_box(obs)
+    size = high - low
+    return "{:d} objects, {:s} faces, {:d} materials, {:s} x {:s} x {:s}".format(
+        len(obs), "{:.1f}k".format(faces / 1000) if faces >= 10000 else str(faces),
+        len(materials), _num(size.x), _num(size.y), _num(size.z))
+
+
+def load(path, size=None, ground=True, at=(0, 0, 0), name=None):
+    """Bring a model file in: obj stl ply fbx glb gltf usd usdz abc, or the objects of a .blend.
+    Its objects go under an empty named name (the file's name), scaled so the largest side is
+    size (None: as it came), its middle over `at`, standing on z = at's z when ground. A name
+    that exists is replaced, with what came in under it. Returns the empty."""
+    full = os.path.abspath(path)
+    if not os.path.isfile(full):
+        raise FileNotFoundError("no file {:s}".format(path))
+    ending = os.path.splitext(full)[1].lower()
+    if ending != ".blend" and ending not in _IMPORT:
+        raise ValueError("can not import {!r}: {:s} .blend".format(
+            ending, " ".join(sorted(_IMPORT))))
+    _object_mode()
+    before = set(bpy.data.objects)
+    if ending == ".blend":
+        with bpy.data.libraries.load(full, link=False) as (source, into):
+            into.objects = list(source.objects)
+        for ob in into.objects:
+            if ob is not None and ob.name not in bpy.context.collection.objects:
+                bpy.context.collection.objects.link(ob)
+    else:
+        operator, settings = _IMPORT[ending]
+        _asset_op(operator)(filepath=full, **settings)
+    new = [ob for ob in bpy.data.objects if ob not in before]
+    if not new:
+        raise RuntimeError("{:s} brought no objects in".format(path))
+    name = name or os.path.splitext(os.path.basename(full))[0]
+    old = bpy.data.objects.get(name)
+    if old is not None and old not in before:
+        # It came in with the file, with the name the empty takes: it stays, named apart.
+        old.name = "{:s} {:s}".format(name, old.type.lower())
+    elif old is not None:
+        # An earlier load of that name: what came in then goes with it, else it would stay
+        # under the new empty, a second model in the same place.
+        _remove(list(old.children_recursive))
+    root = bpy.data.objects.new(name, None)
+    bpy.context.collection.objects.link(root)
+    root = _replace(name, root)
+    bpy.context.view_layer.update()
+    for ob in new:
+        if ob.parent is None:
+            world = ob.matrix_world.copy()
+            ob.parent = root
+            ob.matrix_world = world
+    bpy.context.view_layer.update()
+    low, high = _asset_box(new)
+    side = max(high - low)
+    if size and side > 0:
+        root.scale = (size / side,) * 3
+    bpy.context.view_layer.update()
+    low, high = _asset_box(new)
+    middle = (low + high) / 2
+    goal = Vector(at)
+    root.location += Vector((goal.x - middle.x, goal.y - middle.y,
+                             (goal.z - low.z) if ground else 0.0))
+    bpy.context.view_layer.update()
+    return root
+
+
+def _asset_tree(root):
+    """root and everything below it."""
+    return [root] + list(root.children_recursive)
+
+
+# -----------------------------------------------------------------------------
+# Used by the commands of client.py
+
+def _num(value):
+    """2 decimals at most, no trailing zeros: 2.50 -> 2.5, 1.00 -> 1, -0.00 -> 0."""
+    text = "{:.2f}".format(value).rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
+def _vec(values):
+    return "(" + ", ".join(_num(v) for v in values) + ")"
+
+
+def _type_name(item):
+    """"Ink (Solidify)" for a modifier or constraint, just the name when it says the type."""
+    kind = item.bl_rna.properties["type"].enum_items[item.type].name
+    return item.name if kind.startswith(item.name.split(".")[0]) else "{:s} ({:s})".format(
+        item.name, kind)
+
+
+def _animated(owner, prefix=""):
+    """["location 1-24", ...]: the animated paths and the frames of their first and last key."""
+    from bpy_extras import anim_utils
+    data = getattr(owner, "animation_data", None)
+    if not data or not data.action:
+        return []
+    bag = anim_utils.action_get_channelbag_for_slot(data.action, data.action_slot)
+    spans = {}
+    for curve in bag.fcurves if bag else ():
+        start, end = curve.range()
+        low, high = spans.get(curve.data_path, (start, end))
+        spans[curve.data_path] = (min(low, start), max(high, end))
+    return [prefix + path + " " + _num(low) + ("" if high == low else "-" + _num(high))
+            for path, (low, high) in spans.items()]
+
+
+def _kind(ob):
+    if ob.type == 'LIGHT':
+        return "{:s} light, energy {:s},".format(ob.data.type.lower(), _num(ob.data.energy))
+    if ob.type == 'CAMERA':
+        data = ob.data
+        kind = "scene camera" if bpy.context.scene.camera == ob else "camera"
+        if data.type == 'PERSP':
+            return "{:s} {:s} mm".format(kind, _num(data.lens))
+        return "{:s} {:s} {:s}".format(kind, data.type.lower(), _num(data.ortho_scale))
+    return ob.type.lower()
+
+
+def _lowest_z(ob):
+    """The lowest z in the world of the object as it renders (with its modifiers): what stands
+    on the ground has 0 there."""
+    import numpy as np
+    shown = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    matrix = np.array(shown.matrix_world)
+    if shown.type == 'MESH' and len(shown.data.vertices):
+        points = np.empty(len(shown.data.vertices) * 3, dtype=np.float64)
+        shown.data.vertices.foreach_get("co", points)
+        points = points.reshape(-1, 3)
+    else:
+        points = np.array([tuple(corner) for corner in shown.bound_box])
+    return float((points @ matrix[2, :3] + matrix[2, 3]).min())
+
+
+def _facts(ob):
+    """One to three lines about the object, what has its default value is left out. Where it is
+    is said in the world, also for a child."""
+    head = "{:s}: {:s} at {:s}".format(ob.name, _kind(ob), _vec(ob.matrix_world.translation))
+    if len(ob.rotation_mode) == 3:
+        rotation = ob.rotation_euler
+    else:
+        rotation = ob.matrix_basis.to_quaternion().to_euler()
+    # A tracking constraint replaces the rotation, its own value would only mislead.
+    if any(abs(a) > 1e-5 for a in rotation) and _aim(ob) is None:
+        head += " rot " + _vec(math.degrees(a) for a in rotation)
+    if any(abs(s - 1) > 1e-5 for s in ob.scale):
+        head += " scale " + _vec(ob.scale)
+    if ob.type in _GEOMETRY_TYPES and any(ob.dimensions):
+        head += " size " + _vec(ob.dimensions) + " bottom z " + _num(_lowest_z(ob))
+    if ob.parent:
+        head += ", parent " + ob.parent.name
+    details = []
+    if ob.type == 'MESH':
+        faces = len(ob.data.polygons)
+        details.append("{:d} verts, {:d} face{:s}".format(
+            len(ob.data.vertices), faces, "" if faces == 1 else "s"))
+    if ob.material_slots:
+        details.append("materials " + ", ".join(
+            slot.material.name if slot.material else "(empty)" for slot in ob.material_slots))
+    elif ob.type in _GEOMETRY_TYPES:
+        details.append("no material")
+    if ob.modifiers:
+        details.append("modifiers " + ", ".join(
+            _type_name(m) + ("" if m.show_render else " off") for m in ob.modifiers))
+    if ob.constraints:
+        details.append("constraints " + ", ".join(
+            _type_name(c) + (" -> " + c.target.name if getattr(c, "target", None) else "") +
+            (" muted" if c.mute else "") for c in ob.constraints))
+    shown = ob.name in bpy.context.view_layer.objects and not ob.hide_get()
+    hidden = [where for where, hide in (("render", ob.hide_render),
+                                        ("viewport", ob.hide_viewport or not shown)) if hide]
+    if hidden:
+        details.append("hidden in " + " and ".join(hidden))
+    lines = [head] + (["  " + "; ".join(details)] if details else [])
+    paths = _animated(ob) + _animated(ob.data, "data.")
+    if paths:
+        lines.append("  animated " + ", ".join(paths[:6]) + (" ..." if len(paths) > 6 else ""))
+    return lines
+
+
+def aif_track(pattern, start=None, end=None, step=None, limit=24):
+    """Where objects are, frame by frame: world position, the lowest point of what renders
+    (z), and the speed in units per second, for motion checked by numbers. Returns
+    [found, text]."""
+    import fnmatch
+    scene = bpy.context.scene
+    obs = [ob for ob in scene.objects if fnmatch.fnmatchcase(ob.name, pattern)]
+    if not obs:
+        import difflib
+        close = difflib.get_close_matches(pattern, [ob.name for ob in scene.objects], 3)
+        return [False, "no object {:s}{:s}".format(
+            pattern, ", close: " + ", ".join(close) if close else "")]
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+    if step is None:
+        step = max(1, math.ceil((end - start + 1) / 12))
+    frames = list(range(start, end + 1, step))
+    if frames[-1] != end:
+        frames.append(end)
+    fps = scene.render.fps / scene.render.fps_base
+    now = scene.frame_current
+    lines = []
+    try:
+        for ob in obs[:4]:
+            lines.append("{:s}: frame x y z bottom speed".format(ob.name))
+            last = None
+            for number in frames[:limit]:
+                scene.frame_set(number)
+                place = ob.matrix_world.translation.copy()
+                bottom = _lowest_z(ob)
+                speed = "" if last is None else _num(
+                    (place - last[1]).length / ((number - last[0]) / fps))
+                lines.append("  {:d} {:s} {:s} {:s} {:s} {:s}".format(
+                    number, _num(place.x), _num(place.y), _num(place.z),
+                    "-" if bottom is None else _num(bottom), speed).rstrip())
+                last = (number, place)
+    finally:
+        scene.frame_set(now)
+    if len(obs) > 4:
+        lines.append("... and {:d} more objects".format(len(obs) - 4))
+    return [True, "\n".join(lines)]
+
+
+def aif_import(path, size=None, ground=True, at=(0, 0, 0), name=None):
+    """The import command: load(), then one line on what came in."""
+    root = load(path, size, ground, at, name)
+    obs = [ob for ob in _asset_tree(root) if ob is not root]
+    low, _high = _asset_box(obs)
+    return "{:s}: {:s}{:s}".format(root.name, _asset_facts(obs),
+                                   ", on the ground" if ground else "")
+
+
+def _asset_counts(obs, unit):
+    """What an export must keep: mesh objects, points of the shape as rendered (places in the
+    world, rounded to unit: formats split vertices at seams, glTF and FBX do, the shape stays),
+    materials."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    meshes = [ob for ob in obs if ob.type == 'MESH']
+    points = set()
+    for ob in meshes:
+        shown = ob.evaluated_get(depsgraph)
+        mesh = shown.to_mesh()
+        matrix = shown.matrix_world
+        points.update(tuple(round(c / unit) for c in matrix @ v.co) for v in mesh.vertices)
+        shown.to_mesh_clear()
+    materials = {slot.material.name.split(".")[0] for ob in meshes for slot in ob.material_slots
+                 if slot.material}
+    return len(meshes), len(points), len(materials)
+
+
+# What a format keeps of (meshes, points, materials): STL and PLY write one mesh without
+# materials, Alembic keeps no materials.
+_KEEPS = {".stl": (False, True, False), ".ply": (False, True, False),
+          ".abc": (True, True, False)}
+
+
+def aif_export(path, pattern=None, modifiers=True):
+    """The export command: the objects (all, or those whose names match the pattern) into a
+    file by its ending, then read back into the file and compared, and what was read removed
+    again. Returns one line."""
+    import fnmatch
+    ending = os.path.splitext(path)[1].lower()
+    if ending not in _EXPORT:
+        raise ValueError("can not export {!r}: {:s}".format(ending, " ".join(sorted(_EXPORT))))
+    scene = bpy.context.scene
+    obs = [ob for ob in scene.objects if ob.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META',
+                                                     'EMPTY', 'ARMATURE', 'LIGHT', 'CAMERA'}
+           and (pattern is None or fnmatch.fnmatchcase(ob.name, pattern))]
+    if pattern is not None:
+        # The objects named and what hangs below them.
+        obs = list({o for ob in obs for o in [ob] + list(ob.children_recursive)})
+    if not any(ob.type == 'MESH' for ob in obs):
+        raise ValueError("nothing to export{:s}: no mesh".format(
+            "" if pattern is None else " matches " + pattern))
+    operator, settings = _EXPORT[ending]
+    settings = dict(settings)
+    if not modifiers:
+        for key in ("apply_modifiers", "use_mesh_modifiers", "export_apply"):
+            if key in settings:
+                settings[key] = False
+    low, high = _asset_box(obs)
+    unit = max(1e-6, (high - low).length * 1e-4)
+    sent = _asset_counts(obs, unit)
+    with ctx(obs):
+        _asset_op(operator)(filepath=path, **settings)
+    # Read back: what came in is compared and removed, with its data.
+    before = set(bpy.data.objects)
+    datas = {kind: set(getattr(bpy.data, kind)) for kind in ("meshes", "materials", "images",
+                                                            "cameras", "lights", "actions")}
+    _object_mode()
+    _asset_op(_IMPORT[ending][0])(filepath=path, **_IMPORT[ending][1])
+    came = [ob for ob in bpy.data.objects if ob not in before]
+    back = _asset_counts(came, unit)
+    bpy.data.batch_remove(came)
+    for kind, known in datas.items():
+        extra = [d for d in getattr(bpy.data, kind) if d not in known and d.users == 0]
+        if extra:
+            bpy.data.batch_remove(extra)
+    facts = "{:s}: {:d} meshes, {:d} points, {:d} materials".format(path, *sent)
+    keeps = _KEEPS.get(ending, (True, True, True))
+    if all(a == b for a, b, kept in zip(sent, back, keeps) if kept):
+        lost = [what for what, kept in zip(("meshes", "points", "materials"), keeps) if not kept]
+        return facts + "; read back the same" + (" ({:s} keeps no {:s})".format(
+            ending[1:], " or ".join(m for m in lost if m == "materials") or "objects apart")
+            if lost else "")
+    return facts + "; read back {:d} meshes, {:d} points, {:d} materials: check it".format(*back)
+
+
+def aif_deliver(path):
+    """Pack the files the scene uses into the .blend, make the paths relative, save it: one
+    file that opens anywhere. Returns one line with what it holds."""
+    import bpy as _bpy
+    with contextlib.suppress(RuntimeError):
+        _bpy.ops.file.pack_all()
+    _bpy.ops.wm.save_as_mainfile(filepath=path, relative_remap=True)
+    with contextlib.suppress(RuntimeError):
+        _bpy.ops.file.make_paths_relative()
+        _bpy.ops.wm.save_mainfile()
+    packed = sum(1 for data in list(_bpy.data.images) + list(_bpy.data.fonts) +
+                 list(_bpy.data.sounds) if getattr(data, "packed_file", None))
+    return "{:s}: {:d} objects, {:d} files packed, {:.1f} MB".format(
+        path, len(_bpy.data.objects), packed, os.path.getsize(path) / 1e6)
+
+
+def _srgb_code(code):
+    """The linear value whose sRGB byte is `code`: an object color that comes out of a Standard
+    view as exactly that byte."""
+    c = code / 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def aif_visible(frame=None, width=160):
+    """How much of the picture each object covers, by a flat render with one color per object:
+    numbers instead of a picture. Objects in front of the camera that cover nothing are hidden
+    behind others. Returns one line."""
+    import tempfile
+    import numpy as np
+    scene = bpy.context.scene
+    if scene.camera is None:
+        raise RuntimeError("no camera: make one with camera(...)")
+    obs = [ob for ob in scene.objects if _has_surface(ob) and not ob.hide_render]
+    if not obs:
+        return "no objects"
+    if len(obs) > 215:
+        obs = obs[:215]
+    codes = {}
+    changes = [(ob, "color", None) for ob in obs]
+    for index, ob in enumerate(obs):
+        code = (40 + (index % 6) * 40, 40 + (index // 6 % 6) * 40, 40 + (index // 36) * 40)
+        codes[code] = ob.name
+        changes[index] = (ob, "color", tuple(_srgb_code(c) for c in code) + (1.0,))
+    render = scene.render
+    shading = scene.display.shading
+    changes += [(render, "engine", 'BLENDER_WORKBENCH'), (shading, "light", 'FLAT'),
+                (shading, "color_type", 'OBJECT'), (shading, "show_shadows", False),
+                (shading, "show_cavity", False), (shading, "show_object_outline", False),
+                (shading, "show_specular_highlight", False), (shading, "show_xray", False),
+                (render, "film_transparent", True), (scene.display, "render_aa", 'OFF'),
+                (scene.view_settings, "view_transform", 'Standard'),
+                (scene.view_settings, "look", 'None'), (scene.view_settings, "exposure", 0.0),
+                (scene.view_settings, "gamma", 1.0),
+                (render, "resolution_percentage",
+                 max(1, min(100, math.ceil(100 * width / render.resolution_x))))]
+    with tempfile.TemporaryDirectory() as directory, _png(render.image_settings):
+        path = os.path.join(directory, "visible.png")
+        changes.append((render, "filepath", path))
+        now = scene.frame_current
+        with _changed(changes):
+            image = render.image_settings
+            mode = image.color_mode
+            image.color_mode = 'RGBA'
+            try:
+                scene.frame_set(now if frame is None else frame)
+                bpy.ops.render.render(write_still=True)
+            finally:
+                image.color_mode = mode
+                scene.frame_set(now)
+        pixels = aif_pixels(path)
+    total = pixels.shape[0] * pixels.shape[1]
+    alpha = pixels[:, :, 3] > 0.5
+    rgb = np.round(pixels[:, :, :3][alpha] * 255).astype(int)
+    keys = np.array(list(codes), dtype=int)
+    counts = {}
+    if len(rgb):
+        nearest = np.abs(rgb[:, None, :] - keys[None, :, :]).sum(axis=2).argmin(axis=1)
+        for index, count in zip(*np.unique(nearest, return_counts=True)):
+            counts[codes[tuple(keys[index])]] = int(count)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    camera = scene.camera.evaluated_get(depsgraph)
+    hidden = sorted(ob.name for ob in obs if ob.name not in counts and
+                    _aif_in_view(scene, camera, ob.evaluated_get(depsgraph)))
+    parts = ["{:s} {:s}%".format(name, _num(100.0 * count / total))
+             for name, count in sorted(counts.items(), key=lambda item: -item[1])[:8]]
+    if len(counts) > 8:
+        parts.append("{:d} more".format(len(counts) - 8))
+    line = ", ".join(parts) or "nothing"
+    line += "; background {:s}%".format(_num(100.0 * (total - int(alpha.sum())) / total))
+    if hidden:
+        line += "; in view but hidden behind others: " + ", ".join(hidden[:6])
+    return line
+
+
+def _aif_in_view(scene, camera, ob):
+    """qc.py's test of the box against the view, when qc.py is loaded."""
+    test = globals().get("_in_view")
+    return True if test is None else test(scene, camera, ob)
+
+
+def aif_imgstats(path):
+    """Numbers of a picture instead of looking at it. Returns one line."""
+    import numpy as np
+    px = aif_pixels(path)
+    height, width = px.shape[:2]
+    rgb = px[:, :, :3]
+    luma = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    low, high = np.percentile(luma, [5, 95])
+    saturation = (rgb.max(axis=2) - rgb.min(axis=2)).mean()
+    return ("{:d}x{:d}: brightness {:s}, contrast {:s}, {:s}% white, {:s}% black, "
+            "saturation {:s}".format(width, height, _num(float(luma.mean())),
+                                     _num(float(high - low)),
+                                     _num(100.0 * float((rgb.min(axis=2) > 0.98).mean())),
+                                     _num(100.0 * float((rgb.max(axis=2) < 0.02).mean())),
+                                     _num(float(saturation))))
+
+
+def aif_diff(first, second, out=None):
+    """What changed between two pictures of one size: the share of pixels, where, how much;
+    out: a picture of the change (red where it changed). Returns one line."""
+    import numpy as np
+    a, b = aif_pixels(first)[:, :, :3], aif_pixels(second)[:, :, :3]
+    if a.shape != b.shape:
+        raise ValueError("the pictures differ in size: {:d}x{:d} and {:d}x{:d}".format(
+            a.shape[1], a.shape[0], b.shape[1], b.shape[0]))
+    change = np.abs(a - b).max(axis=2)
+    moved = change > 0.05
+    height, width = change.shape
+    if out:
+        picture = np.repeat(((a + b) / 4)[:, :, :1], 3, axis=2)
+        picture[moved] = (1.0, 0.1, 0.1)
+        aif_save_image(picture, out)
+    if not moved.any():
+        return "the same picture ({:d}x{:d})".format(width, height)
+    rows, cols = np.nonzero(moved)
+    return ("{:s}% of the pixels changed, by {:s} on average, at x {:d}-{:d} y {:d}-{:d} of "
+            "{:d}x{:d} (y from the top)".format(
+                _num(100.0 * float(moved.mean())), _num(float(change[moved].mean())),
+                int(cols.min()), int(cols.max()), int(rows.min()), int(rows.max()), width, height))
+
+
+def aif_measure(first, second):
+    """How two objects stand to each other, by their boxes in the world: per axis the gap or the
+    overlap, and the distance of their middles. Returns one line."""
+    obs = []
+    for name in (first, second):
+        ob = bpy.data.objects.get(name)
+        if ob is None:
+            import difflib
+            close = difflib.get_close_matches(name, bpy.data.objects.keys(), 3)
+            raise ValueError("no object {:s}{:s}".format(
+                name, ", close: " + ", ".join(close) if close else ""))
+        obs.append(ob)
+    boxes = [_asset_box([ob]) for ob in obs]
+    parts = []
+    for axis, letter in enumerate("xyz"):
+        (low_a, high_a), (low_b, high_b) = [(box[0][axis], box[1][axis]) for box in boxes]
+        gap = max(low_b - high_a, low_a - high_b)
+        if gap > 1e-6:
+            where = ""
+            if letter == "z":
+                where = " ({:s} above)".format(obs[1].name if low_b > high_a else obs[0].name)
+            parts.append("{:s} gap {:s}{:s}".format(letter, _num(gap), where))
+        elif gap > -1e-6:
+            parts.append("{:s} touching".format(letter))
+        else:
+            parts.append("{:s} overlap {:s}".format(letter, _num(-gap)))
+    middles = [(box[0] + box[1]) / 2 for box in boxes]
+    return "{:s} to {:s}: {:s}; middles {:s} apart".format(
+        obs[0].name, obs[1].name, ", ".join(parts), _num((middles[1] - middles[0]).length))
+
+
+def aif_inspect(pattern, limit=8):
+    """Facts about the objects whose names match the pattern (* and ? work).
+
+    Returns [found, text]. Without a match the text is one line with names that come close.
+    """
+    import difflib
+    import fnmatch
+    import re
+    scene = bpy.context.scene
+    # The values of animated objects at the current frame, not the last ones keyed.
+    scene.frame_set(scene.frame_current)
+    names = sorted(ob.name for ob in scene.objects)
+    matches = [name for name in names if fnmatch.fnmatchcase(name, pattern)]
+    if not matches:
+        close = difflib.get_close_matches(re.sub(r"[*?\[\]]", "", pattern), names, 3)
+        return [False, "no object {:s}{:s}".format(
+            pattern, ", close: " + ", ".join(close) if close else "")]
+    lines = []
+    for name in matches[:limit]:
+        lines += _facts(scene.objects[name])
+    if len(matches) > limit:
+        lines.append("... and {:d} more".format(len(matches) - limit))
+    return [True, "\n".join(lines)]
 
 
 def aif_render_frame(frame, path):
@@ -326,63 +4071,283 @@ def aif_save_image(pixels, path, quality=85):
 
 
 def _shrink(pixels, width):
-    """Nearest-neighbor resize to the given width, good enough for a preview."""
+    """Nearest-neighbor resize to the given width, good enough for a preview. Never wider: the
+    pixels would only repeat, and cost the agent more tokens to read than the picture is worth."""
     import numpy as np
+    if width >= pixels.shape[1]:
+        return pixels
     height_new = max(1, round(pixels.shape[0] * width / pixels.shape[1]))
     rows = (np.arange(height_new) * pixels.shape[0] / height_new).astype(int)
     cols = (np.arange(width) * pixels.shape[1] / width).astype(int)
     return pixels[rows][:, cols]
 
 
-def aif_look(path, width=480, frame=None):
-    """Render one frame small. Returns [width, height] of the picture."""
+def _shader_color(mat):
+    """The color of the shader at the material output, when it is a plain value."""
+    tree = mat.node_tree
+    for node in tree.nodes if tree else ():
+        if node.type == 'OUTPUT_MATERIAL' and node.is_active_output and \
+                node.inputs["Surface"].is_linked:
+            shader = node.inputs["Surface"].links[0].from_node
+            for name in ("Base Color", "Color"):
+                socket = shader.inputs.get(name)
+                if socket is not None and not socket.is_linked:
+                    return tuple(socket.default_value)
+    return None
+
+
+def _fast_settings(scene):
+    """Workbench in solid colors: the layout, in a fraction of the time of a real render."""
+    shading = scene.display.shading
+    changes = [(scene.render, "engine", 'BLENDER_WORKBENCH'), (scene.display, "render_aa", 'FXAA'),
+               (shading, "light", 'STUDIO'), (shading, "color_type", 'MATERIAL'),
+               (shading, "show_shadows", False), (shading, "show_cavity", False)]
+    # Workbench shows the display color of a material. The color in its nodes is closer to
+    # what the real render shows, where there is one.
+    for mat in bpy.data.materials:
+        color = _shader_color(mat)
+        if color is not None:
+            changes.append((mat, "diffuse_color", color))
+    # An outline (ink) is a hull whose material culls back faces, else it covers the object.
+    # Workbench does not cull by material: the hulls are left out.
+    for ob in scene.objects:
+        slots = ob.material_slots
+        for mod in ob.modifiers:
+            if mod.type == 'SOLIDIFY' and mod.use_flip_normals and mod.show_render and slots:
+                hull = slots[min(mod.material_offset, len(slots) - 1)].material
+                if hull and hull.use_backface_culling:
+                    changes.append((mod, "show_render", False))
+    return changes
+
+
+@contextlib.contextmanager
+def _changed(changes):
+    """Set (owner, name, value) for a while. Everything is put back, also after an error."""
+    before = []
+    try:
+        for owner, name, value in changes:
+            old = getattr(owner, name)
+            # Arrays are views of the property, they would change along.
+            before.append((owner, name, old if isinstance(old, (str, int, float)) else tuple(old)))
+            setattr(owner, name, value)
+        yield
+    finally:
+        for owner, name, value in reversed(before):
+            setattr(owner, name, value)
+
+
+@contextlib.contextmanager
+def _png(image):
+    """PNG files for a while, whatever the scene writes otherwise: the commands that read the
+    frames (look, video, sheet, check) read PNG only."""
+    before = [(name, getattr(image, name)) for name in (
+        "media_type", "file_format", "color_mode", "color_depth") if hasattr(image, name)]
+    try:
+        if hasattr(image, "media_type"):
+            image.media_type = 'IMAGE'
+        image.file_format = 'PNG'
+        yield
+    finally:
+        # In this order: a file format exists for its media type only.
+        for name, value in before:
+            with contextlib.suppress(TypeError):
+                setattr(image, name, value)
+
+
+def _crop_settings(scene, name, width):
+    """Render settings for a picture of the part of the frame an object fills, with a little
+    room around it, at about `width` pixels: a detail without a big picture."""
+    from bpy_extras.object_utils import world_to_camera_view
+    ob = bpy.data.objects.get(name)
+    if ob is None:
+        import difflib
+        close = difflib.get_close_matches(name, bpy.data.objects.keys(), 3)
+        raise ValueError("no object {:s}{:s}".format(
+            name, ", close: " + ", ".join(close) if close else ""))
+    if scene.camera is None:
+        raise RuntimeError("no camera: make one with camera(...)")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    shown = ob.evaluated_get(depsgraph)
+    points = [world_to_camera_view(scene, scene.camera, shown.matrix_world @ Vector(c))
+              for c in shown.bound_box]
+    points = [p for p in points if p.z > 0]
+    if not points:
+        raise ValueError("{:s} is behind the camera".format(name))
+    room = 0.05
+    x0 = max(0.0, min(p.x for p in points) - room)
+    x1 = min(1.0, max(p.x for p in points) + room)
+    y0 = max(0.0, min(p.y for p in points) - room)
+    y1 = min(1.0, max(p.y for p in points) + room)
+    if x1 - x0 < 0.01 or y1 - y0 < 0.01:
+        raise ValueError("{:s} is not in the picture: frame() it first".format(name))
+    render = scene.render
+    percentage = max(1, min(100, math.ceil(100 * width / ((x1 - x0) * render.resolution_x))))
+    return [(render, "use_border", True), (render, "use_crop_to_border", True),
+            (render, "border_min_x", x0), (render, "border_max_x", x1),
+            (render, "border_min_y", y0), (render, "border_max_y", y1),
+            (render, "resolution_percentage", percentage)]
+
+
+def aif_look(path, width=480, frame=None, fast=False, crop=None):
+    """Render one frame small, `fast` with Workbench; crop: only the part an object fills, in
+    more detail. Returns [width, height] of the picture, which is never wider than the
+    render."""
     import tempfile
     scene = bpy.context.scene
     render = scene.render
-    before = (render.filepath, render.resolution_percentage, scene.frame_current)
+    # The file path as it is: aif_render_frame() sets it, it is put back afterwards.
+    changes = [(render, "filepath", render.filepath), (render, "resolution_percentage", max(
+        1, min(100, math.ceil(100 * width / render.resolution_x))))]
+    frame_before = scene.frame_current
     with tempfile.TemporaryDirectory() as directory:
         png = os.path.join(directory, "look.png")
         try:
-            render.resolution_percentage = max(1, min(100, math.ceil(100 * width / render.resolution_x)))
-            aif_render_frame(scene.frame_current if frame is None else frame, png)
+            extra = (_fast_settings(scene) if fast else []) + (
+                _crop_settings(scene, crop, width) if crop else [])
+            with _changed(changes + extra), _png(render.image_settings):
+                aif_render_frame(frame_before if frame is None else frame, png)
         finally:
-            render.filepath, render.resolution_percentage = before[:2]
-            scene.frame_set(before[2])
+            scene.frame_set(frame_before)
         return aif_save_image(_shrink(aif_pixels(png)[:, :, :3], width), path)
+
+
+_FRAME_FILE = re.compile(r"(-?\d+)\.png", re.IGNORECASE)
+
+
+def _frames_of_scene(directory):
+    """The files of the frames of the scene in the directory, as `render` names them (0001.png),
+    in the order of their numbers. Other pictures, and frames past the end that an earlier,
+    longer render left, are not part of the animation."""
+    scene = bpy.context.scene
+    first, last = scene.frame_start, scene.frame_end
+    numbered = {}
+    for name in os.listdir(directory):
+        match = _FRAME_FILE.fullmatch(name)
+        if match and first <= int(match.group(1)) <= last:
+            numbered[int(match.group(1))] = name
+    if not numbered:
+        raise RuntimeError("No frames {:d}-{:d} in {:s}".format(first, last, directory))
+    return [numbered[number] for number in sorted(numbered)]
+
+
+def _picture_size(path):
+    """(width, height) of a picture, from the head of a PNG file without loading it."""
+    with open(path, "rb") as fh:
+        head = fh.read(24)
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+    image = bpy.data.images.load(path, check_existing=False)
+    try:
+        return tuple(image.size)
+    finally:
+        bpy.data.images.remove(image)
 
 
 def aif_sheet(directory, path, count=8, columns=4, width=320):
     """Several frames of an animation in one small picture. Returns [width, height]."""
     import numpy as np
-    names = sorted(n for n in os.listdir(directory) if n.endswith(".png"))
-    if not names:
-        raise RuntimeError("No frames in " + directory)
-    count = min(count, len(names))
+    names = _frames_of_scene(directory)
+    count = max(1, min(count, len(names)))
+    columns = max(1, min(columns, count))
     picks = [names[round(i * (len(names) - 1) / max(1, count - 1))] for i in range(count)]
-    cells = [_shrink(aif_pixels(os.path.join(directory, n))[:, :, :3], width) for n in picks]
-    height = cells[0].shape[0]
+    paths = [os.path.join(directory, name) for name in picks]
+    # No wider than the frames, and all as wide as the narrowest of them.
+    width = min([width] + [_picture_size(p)[0] for p in paths])
+    cells = [_shrink(aif_pixels(p)[:, :, :3], width) for p in paths]
+    height = max(cell.shape[0] for cell in cells)
     rows = math.ceil(count / columns)
     sheet = np.zeros((rows * height, columns * width, 3), dtype=np.float32)
     for i, cell in enumerate(cells):
         y, x = (i // columns) * height, (i % columns) * width
-        sheet[y:y + height, x:x + width] = cell[:height]
+        sheet[y:y + cell.shape[0], x:x + width] = cell
     return aif_save_image(sheet, path)
 
 
-def aif_encode(directory, video, fps=None):
-    """Cut the frames into an H.264 video inside Blender. Needs a Blender with FFmpeg."""
+# File formats of a still, by the ending of its name.
+_STILL_FORMATS = {".png": 'PNG', ".jpg": 'JPEG', ".jpeg": 'JPEG', ".exr": 'OPEN_EXR',
+                  ".webp": 'WEBP', ".tif": 'TIFF', ".tiff": 'TIFF'}
+
+
+def aif_still(path, frame=None, transparent=False):
+    """One frame at the full size of the render into path, the format by its ending: a picture
+    to deliver, not to look at. Returns [width, height]."""
+    ending = os.path.splitext(path)[1].lower()
+    if ending not in _STILL_FORMATS:
+        raise ValueError("a still is {:s}, not {!r}".format(
+            " ".join(sorted(set(_STILL_FORMATS))), ending or path))
+    scene = bpy.context.scene
+    render = scene.render
+    image = render.image_settings
+    changes = []
+    if hasattr(image, "media_type"):
+        changes.append((image, "media_type", 'IMAGE'))
+    changes += [(image, "file_format", _STILL_FORMATS[ending]), (render, "filepath", path),
+                (render, "film_transparent", bool(transparent or render.film_transparent))]
+    now = scene.frame_current
+    with _changed(changes):
+        # Alpha where the format has it: a transparent PNG with RGB only would be black there.
+        if _STILL_FORMATS[ending] in ('PNG', 'OPEN_EXR', 'WEBP', 'TIFF'):
+            image.color_mode = 'RGBA' if render.film_transparent else 'RGB'
+        else:
+            image.color_mode = 'RGB'
+        scene.frame_set(now if frame is None else frame)
+        try:
+            bpy.ops.render.render(write_still=True)
+        finally:
+            scene.frame_set(now)
+    size = render.resolution_percentage / 100
+    return [int(render.resolution_x * size), int(render.resolution_y * size)]
+
+
+def aif_estimate(start=None, end=None, every=1):
+    """How long render would take: one frame in the middle, at a quarter of the size, timed,
+    times 16 for the full size, times the frames. Returns [seconds a frame, frames]."""
+    import tempfile
+    import time
+    scene = bpy.context.scene
+    render = scene.render
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+    frames = len(range(start, end + 1, every))
+    with tempfile.TemporaryDirectory() as directory, _png(render.image_settings), _changed([
+            (render, "filepath", os.path.join(directory, "estimate.png")),
+            (render, "resolution_percentage", max(1, render.resolution_percentage // 4))]):
+        now = scene.frame_current
+        scene.frame_set((start + end) // 2)
+        try:
+            began = time.perf_counter()
+            bpy.ops.render.render(write_still=True)
+            took = time.perf_counter() - began
+        finally:
+            scene.frame_set(now)
+    # Render time grows with the pixels, a quarter of the size is a 16th of them; a part of the
+    # time does not grow (shaders, scene): this is an upper estimate.
+    return [round(took * 16, 2), frames]
+
+
+def aif_encode(directory, video, fps=None, quality="high", audio=None):
+    """Cut the frames into an H.264 video inside Blender, in the size of the frames. Needs a
+    Blender with FFmpeg. quality lossless high medium low; audio: a sound file underneath."""
     if not bpy.app.build_options.codec_ffmpeg:
         raise RuntimeError("This Blender was built without FFmpeg")
+    rates = {"lossless": 'LOSSLESS', "high": 'HIGH', "medium": 'MEDIUM', "low": 'LOW'}
+    if quality not in rates:
+        raise ValueError("quality is {:s}, not {!r}".format(" ".join(rates), quality))
+    if audio is not None and not os.path.isfile(audio):
+        raise FileNotFoundError("no sound file {:s}".format(audio))
     source = bpy.context.scene
-    names = sorted(n for n in os.listdir(directory) if n.endswith(".png"))
-    if not names:
-        raise RuntimeError("No frames in " + directory)
+    names = _frames_of_scene(directory)
+    width, height = _picture_size(os.path.join(directory, names[0]))
+    if width % 2 or height % 2:
+        # H.264 takes no odd size. Said here with the way out, before a scene is made for it.
+        raise RuntimeError("frames are {:d}x{:d}, a video needs an even width and height: "
+                           "render_setup() rounds them".format(width, height))
     scene = bpy.data.scenes.new("Edit")
     try:
-        scene.render.resolution_x = source.render.resolution_x
-        scene.render.resolution_y = source.render.resolution_y
+        scene.render.resolution_x = width
+        scene.render.resolution_y = height
         scene.render.resolution_percentage = 100
-        scene.render.fps = fps or source.render.fps
+        _set_fps(scene.render, fps or source.render.fps / source.render.fps_base)
         scene.frame_start = 1
         scene.frame_end = len(names)
         scene.view_settings.view_transform = 'Standard'
@@ -396,9 +4361,952 @@ def aif_encode(directory, video, fps=None):
         image.file_format = 'FFMPEG'
         scene.render.ffmpeg.format = 'MPEG4'
         scene.render.ffmpeg.codec = 'H264'
-        scene.render.ffmpeg.constant_rate_factor = 'HIGH'
+        scene.render.ffmpeg.constant_rate_factor = rates[quality]
+        if audio is not None:
+            editor.strips.new_sound("Sound", audio, 2, 1)
+            scene.render.ffmpeg.audio_codec = 'AAC'
         scene.render.filepath = video
         bpy.ops.render.render(animation=True, scene=scene.name)
     finally:
         bpy.data.scenes.remove(scene)
     return len(names)
+
+
+# -----------------------------------------------------------------------------
+# For the commands render, preview and scene of client.py
+
+def _cancelled():
+    """True when the agent's client has gone or the step's time is up: a long loop stops early.
+    server.py puts its own check in place of this one before each step; this one is for a kit
+    that runs without it."""
+    return False
+
+
+def _render_frames(frames, path):
+    """Render the frames as the PNG files path(frame). The current frame and the output path of
+    the scene are put back afterwards."""
+    scene = bpy.context.scene
+    frame_before = scene.frame_current
+    try:
+        with _changed([(scene.render, "filepath", scene.render.filepath)]), \
+                _png(scene.render.image_settings):
+            for done, frame in enumerate(frames):
+                if _cancelled():
+                    raise RuntimeError("cancelled after {:d} of {:d} frames".format(
+                        done, len(frames)))
+                aif_render_frame(frame, path(frame))
+    finally:
+        scene.frame_set(frame_before)
+
+
+def aif_render(directory, start=None, end=None, every=1, missing=False):
+    """Render the frames start to end (those of the scene by default) as DIR/0001.png and so on.
+    `every`: every Nth frame only. `missing`: only those that have no file yet. Returns how many
+    frames were rendered."""
+    scene = bpy.context.scene
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+
+    def path(frame):
+        return os.path.join(directory, "{:04d}.png".format(frame))
+    frames = [frame for frame in range(start, end + 1, every)
+              if not (missing and os.path.exists(path(frame)))]
+    _render_frames(frames, path)
+    return len(frames)
+
+
+def aif_detach(directory, blend, start=None, end=None, every=1, missing=False):
+    """For render --detach: the scene as it is now saved to blend (a copy, the open file stays),
+    and the frames to render. Returns the list of frames."""
+    scene = bpy.context.scene
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+    frames = [frame for frame in range(start, end + 1, every) if not (
+        missing and os.path.exists(os.path.join(directory, "{:04d}.png".format(frame))))]
+    bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+    return frames
+
+
+def aif_preview(path, count=8, columns=4, width=240):
+    """`count` frames from the first to the last, each `width` wide, in one picture. Rendered
+    fast as by look --fast, the animation itself is not rendered. Returns [width, height]."""
+    import tempfile
+    scene = bpy.context.scene
+    render = scene.render
+    first, last = scene.frame_start, scene.frame_end
+    count = max(1, min(count, last - first + 1))
+    frames = sorted({round(first + i * (last - first) / max(1, count - 1)) for i in range(count)})
+    changes = [(render, "resolution_percentage", max(
+        1, min(100, math.ceil(100 * width / render.resolution_x))))]
+    with tempfile.TemporaryDirectory() as directory:
+        with _changed(changes + _fast_settings(scene)):
+            # Named like the frames of `render`, which is what aif_sheet() takes.
+            _render_frames(frames, lambda frame: os.path.join(
+                directory, "{:04d}.png".format(frame)))
+        return aif_sheet(directory, path, len(frames), min(columns, len(frames)), width)
+
+
+def _key_range(*owners):
+    """(first, last) frame of the keys of the owners, None when none of them is animated."""
+    from bpy_extras import anim_utils
+    frames = []
+    for owner in owners:
+        data = getattr(owner, "animation_data", None)
+        if data and data.action:
+            bag = anim_utils.action_get_channelbag_for_slot(data.action, data.action_slot)
+            for curve in bag.fcurves if bag else ():
+                frames.extend(curve.range())
+    return (min(frames), max(frames)) if frames else None
+
+
+def aif_summary(limit=25):
+    """The scene in a few short lines: frames and render settings once, then a line per name,
+    with the frames of the first and the last key of what is animated. At the current frame."""
+    scene = bpy.context.scene
+    render = scene.render
+    # Where animated objects are at this frame, not where the last key put them.
+    scene.frame_set(scene.frame_current)
+    size = "{:d}x{:d}".format(render.resolution_x, render.resolution_y)
+    if render.resolution_percentage != 100:
+        size += " at {:d}%".format(render.resolution_percentage)
+    lines = ["frames {:d}-{:d} at {:s} fps, now {:d}; render {:s} {:s}; camera {:s}".format(
+        scene.frame_start, scene.frame_end, _num(render.fps / render.fps_base),
+        scene.frame_current, size, render.engine.replace("BLENDER_", "").lower(),
+        scene.camera.name if scene.camera else "NONE")]
+    # Objects that share a name up to the number are listed once.
+    groups = {}
+    for ob in scene.objects:
+        groups.setdefault(ob.name.split(".")[0], []).append(ob)
+    for name, obs in list(groups.items())[:limit]:
+        ob = obs[0]
+        # In the world: the location of a child is relative to its parent.
+        text = "{:s} {:s} at {:s}".format(name, ob.type.lower(), _vec(ob.matrix_world.translation))
+        if len(obs) > 1:
+            text = "{:s} x{:d}, first {:s}".format(name, len(obs), text[len(name) + 1:])
+        keys = _key_range(ob, ob.data)
+        if keys:
+            text += " animated " + _num(keys[0]) + (
+                "" if keys[1] == keys[0] else "-" + _num(keys[1]))
+        if ob.hide_render:
+            text += " hidden"
+        lines.append(text)
+    if len(groups) > limit:
+        lines.append("... and {:d} more names".format(len(groups) - limit))
+    return "\n".join(lines) if groups else lines[0] + "\nno objects"
+
+
+# -----------------------------------------------------------------------------
+# For the command api of client.py: the Python API of the Blender that runs, looked up instead
+# of remembered. Blender 5 renamed and removed much of what an agent knows from 4.x, and a step
+# that fails on a wrong name costs a trace and a second try.
+
+# An answer is cut after so many lines or characters, whichever comes first, with "N more".
+# 2500 characters are about 600 tokens, about what a step that fails on a wrong name costs with
+# its trace and the second try. All inputs of the Principled BSDF fit (1438); --grep narrows a
+# type with more properties.
+_API_LINES = 50
+_API_CHARS = 2500
+# Enum items shown in a list of properties, and for one property alone: all, there are 83
+# modifier types.
+_API_ITEMS = 10
+_API_ITEMS_ONE = 120
+# Types of Blender's own interface (WM_OT_, VIEW3D_PT_ ...): no code of the agent needs them.
+_API_UI = re.compile(r"[A-Z0-9]+_[A-Z]{2,3}_")
+# Subtypes that change what a number means, in a word. The others are said as they are.
+_API_SUBTYPES = {"ANGLE": "radians", "EULER": "radians", "COLOR": "linear-color",
+                 "COLOR_GAMMA": "srgb-color", "NONE": "", "UNSIGNED": "", "BYTE_STRING": ""}
+# The node tree for the prefix of a node type. The other kinds are tried after it.
+_API_TREES = (("ShaderNode", "ShaderNodeTree"), ("CompositorNode", "CompositorNodeTree"),
+              ("TextureNode", "TextureNodeTree"), ("GeometryNode", "GeometryNodeTree"),
+              ("FunctionNode", "GeometryNodeTree"))
+# Node trees made for one answer by kind, removed when it is done: nothing of them stays in
+# the file.
+_api_trees = {}
+# The types that pointers defined in Python lead to, by the pointer of the property, for one
+# answer (see _api_props).
+_api_targets = {}
+
+
+def _api_short(text, width=90):
+    """The first line of a description, cut to the width."""
+    text = (text or "").strip().split("\n")[0]
+    return text if len(text) <= width else text[:width - 3].rstrip() + "..."
+
+
+def _api_num(value):
+    """A number as short as it stays readable: 0.5, 1e-05, 3, True."""
+    if isinstance(value, float):
+        text = "{:.4g}".format(value)
+        return "0" if text == "-0" else text
+    return str(value)
+
+
+def _api_literal(value):
+    """A value as Python, long arrays in short: 'text', 0.5, (0, 0, 1), (0,)*16, identity."""
+    if isinstance(value, str):
+        return repr(value)
+    if isinstance(value, (set, frozenset)):
+        return "{" + ", ".join(repr(item) for item in sorted(value)) + "}" if value else "set()"
+    try:
+        rows = list(value)
+    except TypeError:
+        return _api_num(value)
+    # A matrix comes as rows.
+    flat = [item for row in rows for item in (row if hasattr(row, "__iter__") else [row])]
+    side = math.isqrt(len(flat))
+    if len(flat) > 4 and side * side == len(flat) and flat == [
+            float(i % (side + 1) == 0) for i in range(len(flat))]:
+        return "identity"
+    if len(flat) > 4 and len(set(flat)) == 1:
+        return "({:s},)*{:d}".format(_api_num(flat[0]), len(flat))
+    shown = ", ".join(_api_num(item) for item in flat[:4])
+    return "(" + shown + (", ...)" if len(flat) > 4 else ",)" if len(flat) == 1 else ")")
+
+
+def _api_join(items):
+    """Enum items in braces: {A B C}, quoted when one has a space ('AgX - Punchy')."""
+    if any(" " in item for item in items):
+        return "{" + ", ".join(repr(item) for item in items) + "}"
+    return "{" + " ".join(items) + "}"
+
+
+def _api_props(rna):
+    """The properties of a type that can be read without harm: not rna_type, and of the
+    pointers that an add-on defined in Python only those whose type Blender still has.
+
+    An add-on that is turned off, or registers its types again when a file is read, leaves such
+    a pointer to the freed type: reading its fixed_type ends Blender (WindowManager.addon_tags
+    of the extensions). Its type is taken from its definition in Python instead."""
+    cls = getattr(bpy.types, rna.identifier, None)
+    props = []
+    for prop in rna.properties:
+        if prop.identifier == "rna_type":
+            continue
+        if getattr(prop, "is_runtime", False) and prop.type in ('POINTER', 'COLLECTION'):
+            kind = None
+            for klass in cls.__mro__ if cls is not None else ():
+                found = vars(klass).get(prop.identifier) or vars(klass).get(
+                    "__annotations__", {}).get(prop.identifier)
+                kind = getattr(found, "keywords", {}).get("type")
+                if kind is not None:
+                    break
+            if not getattr(kind, "is_registered", False):
+                continue
+            _api_targets[prop.as_pointer()] = kind.bl_rna
+        props.append(prop)
+    return props
+
+
+def _api_fixed(prop):
+    """The type a pointer or collection leads to, None if it is not known."""
+    if getattr(prop, "is_runtime", False):
+        return _api_targets.get(prop.as_pointer())
+    return prop.fixed_type
+
+
+def _api_type(prop):
+    """What a property holds: bool, float[3] radians, enum, Object, FCurve[]."""
+    kind = prop.type
+    if kind in ('POINTER', 'COLLECTION'):
+        target = _api_fixed(prop)
+        return (target.identifier if target else "struct") + ("[]" if kind == 'COLLECTION' else "")
+    if kind == 'ENUM':
+        return "set" if prop.is_enum_flag else "enum"
+    text = {"BOOLEAN": "bool", "INT": "int", "FLOAT": "float", "STRING": "str"}.get(
+        kind, kind.lower())
+    if kind != 'STRING' and getattr(prop, "is_array", prop.array_length > 0):
+        sizes = [size for size in prop.array_dimensions if size] or [prop.array_length or ""]
+        text += "".join("[{}]".format(size) for size in sizes)
+    subtype = _API_SUBTYPES.get(prop.subtype, prop.subtype.lower())
+    return text + (" " + subtype if subtype else "")
+
+
+def _api_range(prop):
+    """' 0..1', ' >=0' or '': the limits Blender holds a number to."""
+    if prop.type not in ('INT', 'FLOAT'):
+        return ""
+    # The limits of the type itself say nothing.
+    big = 2 ** 31 - 1 if prop.type == 'INT' else 1e38
+    low = prop.hard_min if prop.hard_min > -big else None
+    high = prop.hard_max if prop.hard_max < big else None
+    if low is not None and high is not None:
+        return " {:s}..{:s}".format(_api_num(low), _api_num(high))
+    if low is not None:
+        return " >=" + _api_num(low)
+    return " <=" + _api_num(high) if high is not None else ""
+
+
+def _api_deprecated(prop, short=False):
+    """' DEPRECATED since 5.0, removed in 6.0: what to use instead', '' for a property that is
+    not. Blender 5 says so in its RNA, older ones do not."""
+    if not getattr(prop, "is_deprecated", False):
+        return ""
+    if short:
+        return " DEPRECATED"
+    since, gone = (".".join(str(number) for number in tuple(version)[:2]) for version in (
+        prop.deprecated_version, prop.deprecated_removal_version))
+    return " DEPRECATED since {:s}, removed in {:s}: {:s}".format(
+        since, gone, _api_short(prop.deprecated_note, 70))
+
+
+def _api_live_items(owner, name, flag=False, call=None):
+    """The enum items that work on a live struct. Blender fills some lists in only when it is
+    asked with a context: bl_rna names EEVEE alone as RenderSettings.engine. A value that is no
+    item is refused with all items in the message, and nothing changes. None if that fails.
+    `call`: instead of setting owner.name, call it with the value that is no item."""
+    import ast
+    import warnings
+    bad = {"__aif__"} if flag else "__aif__"
+    try:
+        with warnings.catch_warnings():
+            # Of a deprecated property: the agent asked about it, it did not use it.
+            warnings.simplefilter("ignore")
+            if call is None:
+                setattr(owner, name, bad)
+            else:
+                call(bad)
+    except (TypeError, ValueError) as ex:
+        # Only the refusal of this value lists the items of this property.
+        match = re.search(r"__aif__.* not found in (\(.*\))", str(ex))
+        try:
+            items = ast.literal_eval(match.group(1)) if match else None
+        except (ValueError, SyntaxError):
+            items = None
+        if items is not None:
+            # One item comes without a comma: ('VIEWER').
+            return [items] if isinstance(items, str) else list(items)
+    except Exception:  # noqa: BLE001, a struct that refuses in another way has no list for us
+        pass
+    return None
+
+
+def _api_call_items(owner, func, param):
+    """The items of an enum parameter of a function that work, from a call that Blender refuses
+    before the function runs: the parameter gets a value that is no item, the required ones
+    before it stand-ins of their type."""
+    method = getattr(owner, func.identifier, None) if owner is not None else None
+    if method is None or not func.use_self:
+        return None
+    values = {}
+    for other in func.parameters:
+        if other.identifier == param.identifier:
+            break
+        if other.is_output or not other.is_required:
+            continue
+        if other.type == 'ENUM':
+            value = set() if other.is_enum_flag else next(
+                (item.identifier for item in other.enum_items), None)
+        else:
+            value = {"STRING": "", "INT": 0, "FLOAT": 0.0, "BOOLEAN": False}.get(other.type)
+        if value is None:
+            # A pointer: no stand-in that would not do something.
+            return None
+        if getattr(other, "is_array", False) and other.array_length:
+            value = [value] * other.array_length
+        values[other.identifier] = value
+    return _api_live_items(None, None, param.is_enum_flag, lambda bad: method(
+        **values, **{param.identifier: bad}))
+
+
+def _api_items(prop, owner, limit):
+    """(' {A B C}', items): the enum items of a property, those that work on the live struct
+    when there is one, and the ones that need other settings of it."""
+    static = [item.identifier for item in prop.enum_items]
+    live = None
+    if owner is not None and not prop.is_readonly:
+        live = _api_live_items(owner, prop.identifier, prop.is_enum_flag)
+    items = live or static
+    # A list of one item (DEFAULT, NONE) stands in for one that Blender fills in when asked.
+    other = [item for item in static if item not in items] if live and len(static) > 1 else []
+    text = " " + _api_join(items[:limit])
+    if len(items) > limit:
+        text = text[:-1] + " +{:d} more}}".format(len(items) - limit)
+    if other and limit < _API_ITEMS_ONE:
+        text += " (+{:d} with other settings)".format(len(other))
+    elif other:
+        text += " (with other settings: {:s}{:s})".format(
+            " ".join(other[:limit]), " ..." if len(other) > limit else "")
+    return text, items
+
+
+def _api_value(prop, value):
+    """' =value' of a property: an enum item as it is, else Python."""
+    if prop.type == 'ENUM' and isinstance(value, str) and " " not in value:
+        return " =" + value if value else ""
+    return " =" + _api_literal(value)
+
+
+def _api_default(prop, items=None):
+    """' =value' of a property that can be set, '' when it has none worth saying."""
+    if prop.is_readonly or prop.type in ('POINTER', 'COLLECTION'):
+        return ""
+    if prop.type == 'ENUM':
+        if prop.is_enum_flag:
+            return _api_value(prop, set(prop.default_flag)) if prop.default_flag else ""
+        # The default of a list that Blender fills in can be no item of it.
+        value = prop.default
+        return _api_value(prop, value) if value and (items is None or value in items) else ""
+    if prop.type == 'STRING':
+        return " =" + repr(prop.default) if prop.default else ""
+    if getattr(prop, "is_array", prop.array_length > 0):
+        return " =" + _api_literal(prop.default_array)
+    return " =" + _api_num(prop.default)
+
+
+def _api_prop(prop, live, one=False, fresh=None):
+    """One line on a property: name: type {items} =default range ro DEPRECATED.
+
+    live(): a struct of the type that exists, or None, for enum items Blender fills in when
+    asked. fresh: a struct just made, its values are the defaults (those of a node can be other
+    than the ones RNA names). one: the property alone, with all its items."""
+    text = prop.identifier + ": " + _api_type(prop)
+    items = None
+    if prop.type == 'ENUM':
+        listed, items = _api_items(prop, live() if not prop.is_readonly else None,
+                                   _API_ITEMS_ONE if one else _API_ITEMS)
+        text += listed
+    elif prop.type == 'COLLECTION' and prop.srna is not None and len(prop.srna.functions):
+        # What adds to the collection and removes from it: new() of fcurves.
+        text += " (" + " ".join(func.identifier for func in prop.srna.functions) + ")"
+    if fresh is not None and not prop.is_readonly and prop.type not in ('POINTER', 'COLLECTION'):
+        text += _api_value(prop, getattr(fresh, prop.identifier))
+    else:
+        text += _api_default(prop, items)
+    text += _api_range(prop)
+    if prop.is_readonly and prop.type != 'COLLECTION':
+        text += " ro"
+    return text + _api_deprecated(prop)
+
+
+def _api_param(param, items):
+    """'name' of a required parameter, 'name=default' of another one."""
+    name = param.identifier
+    if param.is_required:
+        return name
+    if param.type in ('POINTER', 'COLLECTION'):
+        return name + "=None"
+    if param.type == 'STRING':
+        return name + "=" + repr(param.default)
+    default = _api_default(param, items)
+    return name + ("=" + default[2:] if default else "")
+
+
+def _api_signature(func, live, enums=None):
+    """'new(data_path, index=0) -> FCurve' of an RNA function. enums gets (name, items) of its
+    enum parameters, the items that work on the live struct when there is one."""
+    args, outputs = [], []
+    for param in func.parameters:
+        if param.is_output:
+            outputs.append(_api_type(param))
+            continue
+        items = None
+        if param.type == 'ENUM':
+            items = _api_call_items(live(), func, param) or [
+                item.identifier for item in param.enum_items]
+            if enums is not None:
+                enums.append((param.identifier, items))
+        args.append(_api_param(param, items))
+    text = func.identifier + "(" + ", ".join(args) + ")"
+    if outputs:
+        text += " -> " + ", ".join(outputs)
+    return text + ("" if func.use_self else " (of the class)")
+
+
+def _api_python(cls, rna, inherited=False):
+    """[(name, line)] of what Blender's own Python adds to a type, which RNA does not list:
+    Mesh.from_pydata(), Object.children. inherited: of its base types too."""
+    import inspect
+    known = {prop.identifier for prop in rna.properties} | {
+        func.identifier for func in rna.functions} | {"bl_rna"}
+    found = []
+    for klass in cls.__mro__ if inherited else (cls,):
+        if klass is bpy.types.bpy_struct or klass is object:
+            break
+        for name, value in vars(klass).items():
+            if name.startswith("_") or name in known or name in dict(found):
+                continue
+            if isinstance(value, (staticmethod, classmethod)):
+                value = value.__func__
+            if inspect.isfunction(value):
+                try:
+                    signature = re.sub(r"^\((self|cls)(, )?", "(", str(inspect.signature(value)))
+                except (TypeError, ValueError):
+                    signature = "(...)"
+                found.append((name, name + signature))
+            elif isinstance(value, property):
+                found.append((name, name + ": python" + (" ro" if value.fset is None else "")))
+    return found
+
+
+def _api_match(grep, *names):
+    """True when a name has the text, "emission color" matches emission_color too."""
+    texts = {grep, grep.replace(" ", "_")}
+    return any(text in name.lower() for name in names if name for text in texts)
+
+
+def _api_lazy(find):
+    """find() once, when it is asked for, then its value again."""
+    found = []
+
+    def get():
+        if not found:
+            found.append(find())
+        return found[0]
+    return get
+
+
+def _api_tree(kind):
+    """A node tree of the kind for this answer only, removed when it is done."""
+    if kind not in _api_trees:
+        _api_trees[kind] = bpy.data.node_groups.new(".aif-api", kind)
+    return _api_trees[kind]
+
+
+def _api_ids():
+    """The data-blocks of the file, as their pointers."""
+    return {block.as_pointer() for prop in bpy.data.bl_rna.properties
+            if prop.type == 'COLLECTION' for block in getattr(bpy.data, prop.identifier)}
+
+
+def _api_cleanup(before):
+    """Remove the trees of this answer and what their nodes added (String to Curves loads a
+    font): every data-block that was not there before."""
+    _api_targets.clear()
+    while _api_trees:
+        bpy.data.node_groups.remove(_api_trees.popitem()[1])
+    added = [block for prop in bpy.data.bl_rna.properties if prop.type == 'COLLECTION'
+             for block in getattr(bpy.data, prop.identifier) if block.as_pointer() not in before]
+    if added:
+        bpy.data.batch_remove(set(added))
+
+
+def _api_instance(rna):
+    """A struct of the type that exists in the file, for the enum items that work on it. None
+    if none is found. Searched along pointers from the scene and the first item of each kind of
+    data; for the types of nodes from a geometry node tree of its own, which takes every kind
+    of socket."""
+    cls = getattr(bpy.types, rna.identifier, None)
+    if cls is None:
+        return None
+    roots = []
+    if "Node" in rna.identifier:
+        tree = _api_tree("GeometryNodeTree")
+        tree.interface.new_socket("Value", in_out='INPUT', socket_type='NodeSocketFloat')
+        tree.nodes.new("GeometryNodeSetPosition")
+        roots.append(tree)
+    context = bpy.context
+    roots += [context.scene, context.view_layer, context.preferences]
+    for prop in bpy.data.bl_rna.properties:
+        data = getattr(bpy.data, prop.identifier) if prop.type == 'COLLECTION' else None
+        if data is not None and len(data):
+            roots.append(data[0])
+    queue, seen = [root for root in roots if root is not None], set()
+    while queue:
+        item = queue.pop(0)
+        if isinstance(item, cls):
+            return item
+        kind = item.bl_rna.identifier
+        if kind in seen:
+            continue
+        seen.add(kind)
+        for prop in _api_props(item.bl_rna):
+            target = _api_fixed(prop) if prop.type in ('POINTER', 'COLLECTION') else None
+            target = target.identifier if target is not None else ""
+            # The depsgraph makes what it lists when asked, and deprecated ones warn.
+            if not target or target.startswith("Depsgraph") or getattr(
+                    prop, "is_deprecated", False):
+                continue
+            try:
+                value = getattr(item, prop.identifier)
+                if prop.type == 'COLLECTION':
+                    value = value[0] if len(value) else None
+            except Exception:  # noqa: BLE001, a pointer that can not be read leads nowhere
+                continue
+            if isinstance(value, bpy.types.bpy_struct):
+                queue.append(value)
+    return None
+
+
+def _api_type_names():
+    """The names of the types in bpy.types that code uses, not those of the interface."""
+    return [name for name in dir(bpy.types) if not name.startswith("_") and not
+            _API_UI.match(name) and hasattr(getattr(bpy.types, name), "bl_rna")]
+
+
+def _api_op_names():
+    return [module + "." + name for module in dir(bpy.ops)
+            for name in dir(getattr(bpy.ops, module))]
+
+
+def _api_close(word, names, limit=4):
+    """', close: A B' with names like the word: the same but for case, those that have it in
+    them (shortest first), the most alike. '' when none comes close."""
+    import difflib
+    lower = word.lower()
+    by_case = {}
+    for name in names:
+        by_case.setdefault(name.lower(), name)
+    found = [by_case[lower]] if lower in by_case else []
+    found += sorted((name for name in by_case.values() if lower in name.lower()), key=len)
+    found += [by_case[name] for name in difflib.get_close_matches(lower, list(by_case), limit)]
+    found = list(dict.fromkeys(found))[:limit]
+    return ", close: " + " ".join(found) if found else ""
+
+
+def _api_find_type(name):
+    """The RNA of the type of that name, or of the only one that has it but for case."""
+    cls = getattr(bpy.types, name, None)
+    if cls is None or not hasattr(cls, "bl_rna"):
+        same = [other for other in _api_type_names() if other.lower() == name.lower()]
+        cls = getattr(bpy.types, same[0]) if len(same) == 1 else None
+    return cls.bl_rna if cls is not None else None
+
+
+def _api_operator(name):
+    """bpy.ops.module.name of 'module.name', None if Blender has no such operator. bpy.ops
+    makes a wrapper for any name, only its listing says which exist."""
+    module, _dot, function = name.partition(".")
+    if not function or module not in dir(bpy.ops):
+        return None
+    ops = getattr(bpy.ops, module)
+    return getattr(ops, function) if function in dir(ops) else None
+
+
+def _api_title(rna, path=None):
+    """'Scene(ID): description' of a type, 'Scene.eevee -> SceneEEVEE: ...' when the agent came
+    by a pointer."""
+    text = (path + " -> " if path else "") + rna.identifier
+    if rna.base is not None:
+        text += "(" + rna.base.identifier + ")"
+    description = _api_short(rna.description, 80)
+    return text + (": " + description if description else "")
+
+
+def _api_struct(rna, live, grep, title, fresh=None):
+    """(lines, tail) on a type: its own properties and functions, one tail line for what it
+    inherits. With grep those with the text in their name, inherited or not. fresh: a struct of
+    the type just made, whose values are the defaults."""
+    cls = getattr(bpy.types, rna.identifier, None)
+    base = None if grep else rna.base
+    props = [prop for prop in _api_props(rna) if not (base and prop.identifier in base.properties)]
+    funcs = [func for func in rna.functions if not (base and func.identifier in base.functions)]
+    if fresh is not None:
+        # Of a node only what code calls on it, not input_template() of its class.
+        funcs = [func for func in funcs if func.use_self]
+    python = _api_python(cls, rna, inherited=bool(grep)) if cls is not None else []
+    if grep:
+        props = [prop for prop in props if _api_match(grep, prop.identifier, prop.name)]
+        funcs = [func for func in funcs if _api_match(grep, func.identifier)]
+        python = [entry for entry in python if _api_match(grep, entry[0])]
+    lines = [title]
+    for prop in props:
+        lines.append(_api_prop(prop, live, one=bool(grep) and len(props) <= 3, fresh=fresh))
+        if grep and len(props) <= 3 and prop.description:
+            # A few found: what they are for is worth its characters.
+            lines.append("  " + _api_short(prop.description, 120))
+    lines += [_api_signature(func, live) for func in funcs] + [line for _name, line in python]
+    tail = []
+    if base is not None:
+        count = len([prop for prop in base.properties if prop.identifier != "rna_type"])
+        tail.append("+ {:d} props, {:d} functions of {:s}: api {:s}".format(
+            count, len(base.functions), base.identifier, base.identifier))
+    return lines, tail
+
+
+def _api_sockets(sockets, grep):
+    """A line per socket: name: type =default, 'off' when its node does not use it now. With
+    their index when names repeat (the inputs of Math are all Value)."""
+    names = [socket.name for socket in sockets]
+    numbered = len(set(names)) < len(names)
+    lines = []
+    for index, socket in enumerate(sockets):
+        if grep and not _api_match(grep, socket.name, socket.identifier):
+            continue
+        kind = socket.bl_idname.replace("NodeSocket", "", 1) or socket.type.lower()
+        text = ("[{:d}] ".format(index) if numbered else "") + socket.name + ": " + kind
+        if socket.type == 'MENU':
+            # Its items are those of the node, set by name: inputs["Type"].default_value = "Bloom".
+            items = _api_live_items(socket, "default_value")
+            text += " " + _api_join(items) if items else ""
+        value = getattr(socket, "default_value", None)
+        if value is not None and not isinstance(value, bpy.types.bpy_struct):
+            text += " =" + _api_literal(value)
+        if not socket.enabled:
+            text += " off"
+        lines.append(text)
+    return lines
+
+
+def _api_node(rna):
+    """A new node of the type in a tree of this answer, None for a type that is no node of its
+    own (ShaderNode) or fits no tree."""
+    name = rna.identifier
+    kinds = [tree for prefix, tree in _API_TREES if name.startswith(prefix)]
+    for kind in dict.fromkeys(kinds + [tree for _prefix, tree in _API_TREES]):
+        try:
+            return _api_tree(kind).nodes.new(name)
+        except RuntimeError as ex:
+            if "undefined" in str(ex):
+                return None
+    return None
+
+
+def _api_node_lines(rna, node, grep):
+    """(lines, tail) on a node type: its settings with the values a new node has (RNA can name
+    other defaults), its inputs and outputs as a new node has them."""
+    title = '{:s}({:s}) "{:s}": {:s}'.format(rna.identifier, rna.base.identifier, rna.name,
+                                             _api_short(rna.description, 70))
+    lines, tail = _api_struct(rna, lambda: node, grep, title, fresh=node)
+    inputs, outputs = _api_sockets(node.inputs, grep), _api_sockets(node.outputs, grep)
+    lines += (["inputs:"] + inputs if inputs else []) + (["outputs:"] + outputs if outputs else [])
+    return lines, tail
+
+
+def _api_one(rna, prop, live):
+    """Lines on one property: all its items, what it is for; of a collection what adds to it."""
+    lines = [rna.identifier + "." + _api_prop(prop, live, one=True)]
+    if prop.description:
+        lines.append("  " + _api_short(prop.description, 200))
+    if prop.type == 'COLLECTION':
+        owner = live()
+        items = getattr(owner, prop.identifier, None) if owner is not None else None
+        for func in prop.srna.functions if prop.srna is not None else ():
+            lines += _api_function(func, lambda: items, prop.identifier + ".")
+        if _api_fixed(prop) is not None:
+            lines.append("  items: api " + _api_fixed(prop).identifier)
+    return lines
+
+
+def _api_function(func, live, prefix):
+    """Lines on one RNA function: its call, what it does, the items of its enum parameters."""
+    enums = []
+    lines = [prefix + _api_signature(func, live, enums)]
+    if func.description:
+        lines.append("  " + _api_short(func.description, 200))
+    for name, items in enums:
+        lines.append("  {:s}: {:s}".format(name, _api_join(items[:_API_ITEMS_ONE])))
+    return lines
+
+
+def _api_python_one(cls, name, prefix):
+    """Lines on a method or property of Blender's own Python, its doc in short."""
+    import inspect
+    for klass in cls.__mro__:
+        if name in vars(klass) and hasattr(klass, "bl_rna"):
+            value = vars(klass)[name]
+            line = dict(_api_python(klass, klass.bl_rna)).get(name, name)
+            doc = inspect.getdoc(getattr(value, "__func__", value)) or ""
+            return [prefix + line] + (["  " + _api_short(doc, 200)] if doc else [])
+    return None
+
+
+def _api_path(path, grep):
+    """(found, lines, tail) for TYPE.prop.prop: a type, the type a pointer leads to, one
+    property or one function. bpy.context. and bpy.data. go by what is there now."""
+    parts = path.split(".")
+    if parts[0] == "bpy" and len(parts) > 1 and parts[1] in ("context", "data"):
+        owner = getattr(bpy, parts[1])
+        rna, parts = owner.bl_rna, parts[2:]
+    else:
+        owner = None
+        rna = _api_find_type(parts[0])
+        if rna is None:
+            return False, ["no type {:s}{:s}; api find TEXT searches names".format(
+                parts[0], _api_close(parts[0], _api_type_names()))], []
+        parts = parts[1:]
+    title = None
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        live = _api_lazy(lambda rna=rna, owner=owner: owner if owner is not None else
+                         _api_instance(rna))
+        prop = next((prop for prop in _api_props(rna) if prop.identifier == part), None)
+        cls = getattr(bpy.types, rna.identifier, None)
+        if prop is None:
+            func = rna.functions.get(part)
+            if func is not None and last:
+                return True, _api_function(func, live, rna.identifier + "."), []
+            python = _api_python_one(cls, part, rna.identifier + ".") if cls else None
+            if python is not None and last:
+                return True, python, []
+            # bpy.context.object is no property of the context, it is there all the same.
+            value = getattr(owner, part, None) if owner is not None else None
+            if isinstance(value, bpy.types.bpy_struct):
+                rna, owner = value.bl_rna, value
+                continue
+            if owner is not None and value is None and hasattr(owner, part):
+                return False, ["{:s}.{:s} is None now".format(rna.identifier, part)], []
+            names = [prop.identifier for prop in rna.properties] + [
+                func.identifier for func in rna.functions] + (
+                [name for name, _line in _api_python(cls, rna, True)] if cls else [])
+            return False, ["no {:s}.{:s}{:s}".format(rna.identifier, part, _api_close(
+                part, names))], []
+        if prop.type == 'POINTER' or prop.type == 'COLLECTION' and not last:
+            if owner is not None:
+                owner = getattr(owner, part, None)
+                if prop.type == 'COLLECTION':
+                    owner = owner[0] if owner is not None and len(owner) else None
+            if last:
+                title = rna.identifier + "." + part + _api_deprecated(prop)
+            # What is there now can be more than the type says: Object.data is a Mesh.
+            rna = owner.bl_rna if isinstance(owner, bpy.types.bpy_struct) else _api_fixed(prop)
+            if rna is None:
+                return False, ["{:s} leads to no type".format(part)], []
+            continue
+        if not last:
+            return False, ["{:s}.{:s} is {:s}, it has no {:s}".format(
+                rna.identifier, part, _api_type(prop), parts[index + 1])], []
+        return True, _api_one(rna, prop, live), []
+    live = _api_lazy(lambda: owner if owner is not None else _api_instance(rna))
+    cls = getattr(bpy.types, rna.identifier, None)
+    if title is None and cls is not None and issubclass(cls, bpy.types.Node):
+        node = _api_node(rna)
+        if node is not None:
+            return (True, *_api_node_lines(rna, node, grep))
+    return (True, *_api_struct(rna, live, grep, _api_title(rna, title)))
+
+
+def _api_poll(op):
+    """Why the operator does not run where `run` runs code, as Blender says when it is called.
+    A made-up keyword makes the call fail before the operator runs even when its poll passes
+    this time: nothing is done."""
+    try:
+        op(aif_no_such_property=True)
+    except RuntimeError as ex:
+        match = re.search(r"\.poll\(\) (.+)", str(ex))
+        if match:
+            return re.sub(r"^failed, ", "", match.group(1).strip())
+    except Exception:  # noqa: BLE001, it has no message for us
+        pass
+    return "context is incorrect"
+
+
+def _api_op(name, grep):
+    """(found, lines, tail) on an operator: its parameters, without those of the file browser
+    that Blender hides (filter_glob ...), and why it does not run here if it does not."""
+    name = re.sub(r"^bpy\.ops\.|\(.*\)$", "", name.strip())
+    if not name:
+        return False, ["api op MODULE.NAME, as wm.obj_export"], []
+    op = _api_operator(name)
+    if op is None:
+        return False, ["no op {:s}{:s}".format(name, _api_close(name, _api_op_names()))], []
+    rna = op.get_rna_type()
+    title = op.idname_py() + ": " + _api_short(rna.description, 80)
+    if not op.poll():
+        title += "; poll fails here: " + _api_poll(op)
+    # The parameters as a struct, for the enum items that work: its last used values.
+    last = _api_lazy(lambda: bpy.context.window_manager.operator_properties_last(
+        op.idname_py()))
+    props = [prop for prop in _api_props(rna) if not prop.is_hidden and (
+        not grep or _api_match(grep, prop.identifier, prop.name))]
+    lines = [title]
+    for prop in props:
+        # A few: all their items and what they are for.
+        lines.append(_api_prop(prop, last, one=len(props) <= 3))
+        if len(props) <= 3 and prop.description:
+            lines.append("  " + _api_short(prop.description, 120))
+    if not props:
+        lines.append("nothing with {:s} in its name".format(grep) if grep else "no parameters")
+    return True, lines, []
+
+
+def _api_new_nodes():
+    """(type name, node) of a new node of every node type, each removed after it was used."""
+    for name in _api_type_names():
+        cls = getattr(bpy.types, name)
+        node = _api_node(cls.bl_rna) if issubclass(cls, bpy.types.Node) else None
+        if node is not None:
+            yield name, node
+            node.id_data.nodes.remove(node)
+
+
+def _api_find(text):
+    """(found, lines, tail): the properties, sockets of nodes, functions, types and operators
+    with the text in their name. The same name first, then those that start with it. A property
+    is named where it is defined, not again in every type that inherits it."""
+    word = text.strip().lower().replace(" ", "_")
+    if not word:
+        return False, ["api find TEXT: names of properties, sockets, types and ops with TEXT"], []
+    hits, names = [], set()
+
+    def hit(full, short, kind, line):
+        """A hit when the name has the word; line() makes its line only then."""
+        # Type.name with a dot in the text, else the name alone: fcurves is no hit in
+        # FCurveSample.co.
+        name = (full if "." in word else short).lower().replace(" ", "_")
+        names.add(short)
+        if word in name:
+            hits.append((0 if word == name else 1 if name.startswith(word) else 2, kind, line()))
+
+    for type_name in _api_type_names():
+        cls = getattr(bpy.types, type_name)
+        rna = cls.bl_rna
+        base = rna.base
+        hit(type_name, type_name, 3, lambda: "type " + type_name)
+        for prop in _api_props(rna):
+            if not (base and prop.identifier in base.properties):
+                full = type_name + "." + prop.identifier
+                hit(full, prop.identifier, 0, lambda: full + ": " + _api_type(prop) +
+                    _api_deprecated(prop, True))
+        for func in rna.functions:
+            if base is None or func.identifier not in base.functions:
+                full = type_name + "." + func.identifier
+                hit(full, func.identifier, 2, lambda: full + "()")
+        for name, _line in _api_python(cls, rna):
+            full = type_name + "." + name
+            hit(full, name, 2, lambda: full + " (python)")
+    # The names of sockets are what code of the agent gets wrong most: Emission Color.
+    for type_name, node in _api_new_nodes():
+        for side, sockets in (("input", node.inputs), ("output", node.outputs)):
+            for socket in sockets:
+                hit(type_name + "." + socket.name, socket.name, 1, lambda: "{:s} {:s} {:s}: {:s}"
+                    .format(type_name, side, socket.name,
+                            socket.bl_idname.replace("NodeSocket", "", 1)))
+    for name in _api_op_names():
+        hit(name, name.split(".")[1], 4, lambda: "op " + name)
+    if not hits:
+        return False, ["nothing has {:s} in its name{:s}".format(
+            text.strip(), _api_close(word, sorted(names)))], []
+    return True, list(dict.fromkeys(line for _rank, _kind, line in sorted(hits))), []
+
+
+def _api_cut(lines, tail, full, limit, hint):
+    """The lines as one text, cut after `limit` lines or _API_CHARS characters, with how many
+    lines were left out. The tail lines come last, always."""
+    if full:
+        return "\n".join(lines + tail)
+    kept, size = [], sum(len(line) + 1 for line in tail)
+    for line in lines:
+        if len(kept) >= limit or size + len(line) > _API_CHARS:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    if len(kept) < len(lines):
+        kept.append("... {:d} more lines: {:s}".format(len(lines) - len(kept), hint))
+    return "\n".join(kept + tail)
+
+
+def aif_api(words, grep=None, full=False):
+    """The answer of `client.py api`: [found, text].
+
+    words: [TYPE.PROP], [node type], ["op", "module.name"] or ["find", TEXT ...]."""
+    words = [word for word in words if word]
+    grep = grep.strip().lower() if grep else None
+    limit, hint = _API_LINES, "--grep TEXT or --full"
+    before = _api_ids()
+    try:
+        if not words:
+            found, lines, tail = False, ["api TYPE[.PROP], api op MODULE.NAME, api find TEXT"], []
+        elif words[0] == "find":
+            found, lines, tail = _api_find(" ".join(words[1:]))
+            limit, hint = 30, "a longer TEXT, or --full"
+        elif words[0] == "op":
+            found, lines, tail = _api_op(" ".join(words[1:]), grep)
+        elif words[0].startswith("bpy.ops.") or _api_operator(words[0]) is not None:
+            found, lines, tail = _api_op(words[0], grep)
+        else:
+            path = ".".join(words)
+            path = path[len("bpy.types."):] if path.startswith("bpy.types.") else path
+            found, lines, tail = _api_path(path, grep)
+        return [found, _api_cut(lines, tail, full, limit, hint)]
+    finally:
+        _api_cleanup(before)

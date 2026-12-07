@@ -1,50 +1,83 @@
-"""Client for the command channel of the AI-first Blender (scripts/startup/bl_ai_first.py).
+"""The tool of the agent: drives a headless Blender through its channel (server.py).
 
 From the shell, one command per step of the agent:
 
+    python3 client.py start                     # a headless Blender, unless one runs already
     python3 client.py ping
     python3 client.py help                      # the helpers that `run` code can use
-    python3 client.py run -l "Add a cube" -c "add('cube', flat('Red', '#e8463a'), 'Box')"
-    python3 client.py run -l "Build the scene" scene.py
+    python3 client.py run -c "add('cube', flat('Red', '#e8463a'), 'Box')"
+    python3 client.py run scene.py
+    python3 client.py run --timeout 30 scene.py  # stopped after 30 s (100 by default, 0: never)
+    python3 client.py run --atomic scene.py     # an error takes the whole step back
+    python3 client.py undo                      # take back the last step that changed the scene
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
-    python3 client.py render frames/            # all frames, one visible step per frame
+    python3 client.py inspect "Ball*"           # facts about objects, defaults left out
+    python3 client.py preview motion.jpg        # 8 frames in one picture, fast, nothing rendered
+    python3 client.py render frames/            # all frames
+    python3 client.py render frames/ --every 4  # a quick look, --missing fills in the rest
     python3 client.py video frames/ film.mp4
     python3 client.py sheet frames/ sheet.jpg   # several frames in one small picture
     python3 client.py check frames/ --video film.mp4   # quality gate, prints only problems
-    python3 client.py shot window.png           # the Blender window, as people see it
     python3 client.py save film.blend
-    python3 client.py log actions.txt           # all actions so far, into a file
     python3 client.py stats                     # what this session cost the agent so far
+    python3 client.py stats --reset             # the same, then from zero
+    python3 client.py checkpoint before-light   # keep the scene as it is now
+    python3 client.py restore before-light      # and go back to it, also after a crash
+    python3 client.py stop
+
+`start` takes the Blender from --blender, $BLENDER_AI_FIRST_BLENDER or `blender` on the PATH.
+A Python with the bpy module from PyPI works too: --blender path/to/python.
 
 As a module:
 
     from client import Blender
     blender = Blender()                       # newest running session of this user
-    blender.run("bpy.ops.mesh.primitive_cube_add()", label="Add a cube")
+    blender.run("bpy.ops.mesh.primitive_cube_add()")
 
 The code runs inside Blender on the main thread. The value of the variable `result` comes back.
 
 Everything here is made to cost an agent few tokens: helpers live in kit.py and are loaded into
-Blender once, loops over frames run here, answers are short, error traces are cut down to the
+Blender once, a command is one request, answers are short, error traces are cut down to the
 lines of the agent. `stats` counts what the agent wrote and read, so savings can be measured.
 """
 import argparse
 import ast
+import contextlib
+import difflib
+import glob
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import socket
+import subprocess
 import sys
+import tempfile
 import time
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MODULE = os.path.join(HERE, "server.py")
 BLENDER_SIDE = ("kit.py", "qc.py")
 # What an agent types in front of every command, counted as written by it.
 COMMAND_PREFIX = "python3 client.py "
 OUTPUT_LIMIT = 1500
+# All an agent needs to read when there is no Blender, so it is kept short.
+NO_BLENDER = "No running AI-first Blender. Start one: python3 client.py start"
+START_TIMEOUT = 120.0
+# How long a Blender that runs may take to answer `start`, or to quit.
+ANSWER_TIMEOUT = 30.0
+# Seconds `run` gives code by default. Below the 120 s that the tool of an agent usually waits
+# for a command: a step stopped by Blender says so, one whose client the tool kills says nothing.
+RUN_TIMEOUT = 100.0
+CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# The Python of Blender 5.1 and newer, older ones run 3.11. Python syntax only grows: a client on
+# this Python or a newer one rejects no code that Blender would run.
+BLENDER_PYTHON = (3, 13)
 
 
 def session_dir():
@@ -53,36 +86,90 @@ def session_dir():
 
 
 def pid_alive(pid):
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
         return True
-    return True
+    # A process that has ended, but whose parent has not waited for it yet, is gone as well.
+    # Seen where the first process of a container does not reap orphans.
+    try:
+        with open("/proc/{:d}/stat".format(pid), encoding="utf-8") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
 
 
-def find_session(pid=None):
-    """The session file of the given process, or of the newest running Blender."""
+def _pid_alive_windows(pid):
+    # os.kill(pid, 0) would send Ctrl-C there.
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # Access denied: it runs, as another user.
+    code = ctypes.c_ulong()
+    ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+    kernel32.CloseHandle(handle)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def sessions(pid=None):
+    """Sessions of the Blenders whose process runs, newest first.
+
+    A Blender that crashed leaves its session file behind, such files are removed. The process
+    ID of one can belong to another program by now, connect() skips those.
+    """
     directory = session_dir()
-    sessions = []
+    found = []
     for name in os.listdir(directory) if os.path.isdir(directory) else []:
-        if not (name.startswith("session-") and name.endswith(".json")):
+        match = re.match(r"session-(\d+)\.json$", name)
+        if not match:
             continue
         path = os.path.join(directory, name)
+        if not pid_alive(int(match.group(1))):
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            continue
+        if pid is not None and int(match.group(1)) != pid:
+            continue
         try:
             with open(path, encoding="utf-8") as fh:
                 session = json.load(fh)
+            found.append((os.path.getmtime(path), session))
         except (OSError, ValueError):
             continue
-        if pid is not None and session.get("pid") != pid:
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [session for _time, session in found if isinstance(session, dict)]
+
+
+def session_key(session):
+    """Names a session in the files next to it. A process ID alone can come back."""
+    return hashlib.sha1(str(session.get("token")).encode("utf-8")).hexdigest()[:12]
+
+
+def connect(pid=None, timeout=3600.0):
+    """(session, socket) of the newest Blender that takes a connection."""
+    for session in sessions(pid):
+        try:
+            sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=5.0)
+        except (OSError, KeyError, TypeError):
+            # Nothing listens there: its process ID was given to another program.
             continue
-        if not pid_alive(session.get("pid", -1)):
-            continue
-        sessions.append((os.path.getmtime(path), session))
-    if not sessions:
-        raise RuntimeError("No running AI-first Blender found in " + directory)
-    return max(sessions, key=lambda item: item[0])[1]
+        sock.settimeout(timeout)
+        return session, sock
+    raise RuntimeError(NO_BLENDER)
+
+
+def find_session(pid=None):
+    """The session of the given process, or of the newest Blender that takes a connection."""
+    session, sock = connect(pid, timeout=5.0)
+    sock.close()
+    return session
 
 
 def blender_side():
@@ -106,12 +193,125 @@ def blender_side():
 
 
 def reference():
-    """The text an agent reads to use the helpers, taken from kit.py without running it."""
+    """What an agent reads to use the helpers and commands, taken from kit.py without running
+    it, so `help` needs no Blender. A Reference."""
     with open(os.path.join(HERE, "kit.py"), encoding="utf-8") as fh:
         for node in ast.parse(fh.read()).body:
-            if isinstance(node, ast.Assign) and node.targets[0].id == "REFERENCE":
-                return node.value.value
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "REFERENCE":
+                return Reference(node.value.value)
     raise RuntimeError("kit.py has no REFERENCE")
+
+
+class Reference:
+    """kit.REFERENCE in its parts (its format is explained there): the core that `help` prints
+    in every session, the topics, and the entry of each helper and command.
+
+    Only the core is read every time, so it stays short; the rest costs tokens only when the
+    agent asks for it.
+    """
+    WIDTH = 96
+
+    def __init__(self, text):
+        core, *parts = re.split(r"^## ", text, flags=re.M)
+        self.text = core.rstrip("\n")
+        # name: [header, line, ...]
+        self.topics = {}
+        # name: [(topic, [line, ...]), ...]; a name documented twice has two, tests look.
+        self.entries = {}
+        for part in parts:
+            lines = part.rstrip("\n").split("\n")
+            topic = lines[0].split(":")[0].strip()
+            self.topics[topic] = lines
+            entry = None
+            for line in lines[1:]:
+                head = re.match(r"  ([a-z_][\w-]*)", line)
+                if head:
+                    entry = [line]
+                    self.entries.setdefault(head.group(1), []).append((topic, entry))
+                elif entry is not None and line.startswith("   "):
+                    entry.append(line)
+                else:
+                    entry = None
+
+    def listed(self):
+        """The topics that hold entries; one still empty is a slot for helpers to come."""
+        return [topic for topic in self.topics
+                if any(places[0][0] == topic for places in self.entries.values())]
+
+    def commands(self):
+        """{name: synopsis} of the command entries in their order, as "look FILE [--fast]"."""
+        found = {}
+        for name, places in self.entries.items():
+            head = places[0][1][0][2:]
+            if not head.startswith(name + "("):
+                found[name] = re.split(r" {3,}", head)[0]
+        return found
+
+    def core(self):
+        """The text of `help`: the core of kit.py, the commands without their options, and the
+        topics in one line at the end."""
+        # Names only: every wave adds commands, `help NAME` gives a command's arguments.
+        lines, line = [], "Commands:"
+        for name in self.commands():
+            if len(line) + 1 + len(name) > self.WIDTH:
+                lines.append(line)
+                line = " "
+            line += " " + name
+        lines.append(line)
+        lines.append("More: help TOPIC | help NAME (all options)")
+        # Wrapped like the commands: every wave adds a topic, a line has at most WIDTH.
+        line = "Topics:"
+        for name in self.listed():
+            if len(line) + 1 + len(name) > self.WIDTH:
+                lines.append(line)
+                line = " "
+            line += " " + name
+        lines.append(line)
+        return "\n".join([self.text] + lines)
+
+    def topic(self, name):
+        lines = self.topics[name]
+        return "\n".join([lines[0].strip()] + lines[1:])
+
+    def entry(self, name):
+        return "\n".join(line[2:] for line in self.entries[name][0][1])
+
+    def unknown(self, name):
+        """One line: the topics and names that come close or mention it, else the topics."""
+        close = difflib.get_close_matches(name, list(self.topics) + list(self.entries), 3)
+        word = re.compile(r"(?<![\w-]){:s}(?![\w-])".format(re.escape(name)), re.I)
+        for topic, lines in self.topics.items():
+            notes = [lines[0]] + [line for line in lines[1:] if not line.startswith("  ")]
+            if any(word.search(line) for line in notes):
+                close.append(topic)
+        for entry, places in self.entries.items():
+            if any(word.search(line) for line in places[0][1]):
+                close.append(entry)
+        close = list(dict.fromkeys(close))[:6]
+        return "no topic or name {:s}; {:s}".format(
+            name, "see " + " ".join(close) if close else "topics: " + " ".join(self.listed()))
+
+
+def show_help(names, out):
+    """`help`: the core, or each topic or entry named. Returns the exit code, 1 when a name
+    is unknown: it gets one line on stderr with what comes close."""
+    ref = reference()
+    if not names:
+        out(ref.core())
+        return 0
+    code = 0
+    for name in names:
+        # add() as written in code, or Add.
+        key = name.strip().lower()
+        key = key[:-2] if key.endswith("()") else key
+        if key in ref.topics:
+            out(ref.topic(key))
+        elif key in ref.entries:
+            out(ref.entry(key))
+        else:
+            out(ref.unknown(key), sys.stderr)
+            code = 1
+    return code
 
 
 def trim_error(error, shift=0):
@@ -135,13 +335,53 @@ def trim_error(error, shift=0):
     return "\n".join(lines)
 
 
-def cap(text, limit=OUTPUT_LIMIT):
-    """Long output would cost the agent more than it is worth, keep the start and the end."""
+def command_error(error):
+    """What went wrong in a command other than `run`. The agent wrote none of its code, so the
+    lines of that code and of kit.py would only mislead it: the message is all it gets."""
+    return "\n".join(line for line in trim_error(error).split("\n")
+                     if not re.match(r"line \d+ of (your code|kit\.py|qc\.py)", line))
+
+
+def syntax_error(code):
+    """One line on a mistake in the syntax of the code, and the line of the code with a caret
+    when it is short. None for valid code. Checked here, so a typo costs no request to Blender.
+
+    Its line numbers are those of the errors that Blender finds when the code runs.
+    """
+    if sys.version_info < BLENDER_PYTHON:
+        # An older Python here could reject what Blender runs. Blender finds the mistake then.
+        return None
+    try:
+        with warnings.catch_warnings():
+            # Blender would print them to its own output only, where the agent never sees them.
+            warnings.simplefilter("ignore")
+            compile(code, "<ai-first>", "exec")
+    except SyntaxError as ex:
+        where = "line {:d} of your code".format(ex.lineno) if ex.lineno else "your code"
+        text = "{:s}: {:s}: {:s}".format(where, type(ex).__name__, ex.msg)
+        source = (ex.text or "").rstrip()
+        shown = source.lstrip()
+        if shown and len(shown) <= 100 and ex.offset:
+            column = max(0, ex.offset - 1 - (len(source) - len(shown)))
+            text += "\n    {:s}\n    {:s}^".format(shown, " " * column)
+        return text
+    except ValueError:
+        # A null byte, on a Python that does not call that a SyntaxError. Blender says it.
+        return None
+    return None
+
+
+def cap(text, limit=OUTPUT_LIMIT, full=True):
+    """Long output would cost the agent more than it is worth, keep the start and the end.
+
+    `full`: the command has --full, which shows all.
+    """
     if len(text) <= limit:
         return text
     head, tail = limit * 2 // 3, limit // 3
-    return "{:s}\n... {:d} characters left out, --full shows all ...\n{:s}".format(
-        text[:head].rstrip(), len(text) - head - tail, text[-tail:].lstrip())
+    return "{:s}\n... {:d} characters left out{:s} ...\n{:s}".format(
+        text[:head].rstrip(), len(text) - head - tail, ", --full shows all" if full else "",
+        text[-tail:].lstrip())
 
 
 class BlenderError(RuntimeError):
@@ -150,24 +390,53 @@ class BlenderError(RuntimeError):
 
 class Blender:
     def __init__(self, session=None, pid=None, timeout=3600.0):
-        self.session = session or find_session(pid)
-        self.sock = socket.create_connection(("127.0.0.1", self.session["port"]), timeout=timeout)
+        self.timeout = timeout
+        if session is None:
+            self.session, self.sock = connect(pid, timeout)
+        else:
+            self.session = session
+            self.sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=timeout)
         self.stream = self.sock.makefile("rwb")
         self.requests = 0
+        # The whole answer of the last `run`.
+        self.response = {}
+        # Blender's line on what became of the step before, whose client left.
+        self.output_note = lambda text: sys.stderr.write(text + "\n")
 
     def close(self):
         self.stream.close()
         self.sock.close()
 
+    def wait(self, limit):
+        """Seconds to wait for an answer when the code may run `limit` seconds.
+
+        Never less than the code may run, plus some time for the queue.
+        0 is no limit, so no end of the wait either. None: the wait this client was made with,
+        so `start` and `stop` give up on a Blender that does not answer after ANSWER_TIMEOUT.
+        """
+        if limit == 0 or self.timeout is None:
+            return None
+        if limit is None:
+            return self.timeout
+        return max(self.timeout, limit + 60.0)
+
     def request(self, **request):
         request.setdefault("token", self.session["token"])
+        if request.get("type") == "exec" and "cwd" not in request:
+            # Relative paths in the code then mean what they mean in the agent's shell.
+            with contextlib.suppress(OSError):
+                request["cwd"] = os.getcwd()
+        self.sock.settimeout(self.wait(request.get("timeout")))
         self.requests += 1
         self.stream.write(json.dumps(request).encode("utf-8") + b"\n")
         self.stream.flush()
         line = self.stream.readline()
         if not line:
             raise BlenderError("Blender closed the connection")
-        return json.loads(line)
+        response = json.loads(line)
+        if isinstance(response, dict) and response.get("note"):
+            self.output_note(response["note"])
+        return response
 
     def ping(self):
         return self.request(type="ping")
@@ -177,21 +446,25 @@ class Blender:
 
     def key(self):
         """Names this session in the files next to it. A process ID alone can come back."""
-        return hashlib.sha1(self.session["token"].encode("utf-8")).hexdigest()[:12]
+        return session_key(self.session)
 
     def load_kit(self):
         code, version = blender_side()
-        response = self.request(type="exec", code=code, label="Load the helper kit", undo=False)
+        response = self.request(type="exec", code=code)
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
         with open(self._kit_file(), "w", encoding="utf-8") as fh:
             fh.write(version + self.key())
 
-    def run(self, code, label="", undo=True, kit=False):
+    def run(self, code, kit=False, timeout=None, **options):
         """Run code in Blender. Returns the value of `result`, raises BlenderError on failure.
 
         With `kit` the helpers of kit.py and qc.py can be used. They are sent once per Blender
         and again when they changed, never with every request.
+
+        Code that runs longer than `timeout` seconds is stopped (None or 0: no limit).
+        `options` go into the request: step=True makes it a step of the agent that `undo` can
+        take back, with atomic= and quiet= (server.py). The whole answer is `self.response`.
         """
         if kit:
             version = blender_side()[1]
@@ -202,29 +475,44 @@ class Blender:
                 loaded = False
             if not loaded:
                 self.load_kit()
-            # One line in front of the code, trim_error() takes it out of the line numbers again.
-            guard = 'if globals().get("_aif_kit") != {!r}: raise NameError("aif-kit-missing")\n'
-            response = self.request(type="exec", code=guard.format(version) + code, label=label,
-                                    undo=undo)
+            # Blender runs the code only with these helpers loaded, else it says aif-kit-missing.
+            response = self.request(type="exec", code=code, timeout=timeout, kit=version,
+                                    **options)
             if not response.get("ok") and "aif-kit-missing" in response.get("error", ""):
                 # Blender lost the helpers, for example because another client replaced them.
                 self.load_kit()
-                response = self.request(type="exec", code=guard.format(version) + code,
-                                        label=label, undo=undo)
+                response = self.request(type="exec", code=code, timeout=timeout,
+                                        kit=version, **options)
         else:
-            response = self.request(type="exec", code=code, label=label, undo=undo)
-        if not response.get("ok"):
-            raise BlenderError(response.get("error", "unknown error"))
+            response = self.request(type="exec", code=code, timeout=timeout, **options)
+        self.response = response
+        # Also from code that failed: what it printed before shows how far it got.
         if response.get("stdout"):
             self.output(response["stdout"])
+        if response.get("stderr"):
+            self.output_error(response["stderr"])
+        if not response.get("ok"):
+            raise BlenderError(response.get("error", "unknown error"))
         return response.get("result")
 
     def output(self, text):
         sys.stdout.write(text)
 
+    def output_error(self, text):
+        sys.stderr.write(cap(text))
+
 
 # -----------------------------------------------------------------------------
 # What a session costs the agent
+
+def remove_leftovers(directory):
+    """Files of Blenders that are gone."""
+    for name in os.listdir(directory):
+        match = re.match(r"(?:usage-(\d+)\.json|kit-(\d+))$", name)
+        if match and not pid_alive(int(match.group(1) or match.group(2))):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(directory, name))
+
 
 class Usage:
     """Counts per Blender what the agent wrote and read, in usage-<pid>.json next to the session."""
@@ -244,18 +532,39 @@ class Usage:
             data = {}
         return {key: int(data.get(key, 0)) for key in self.KEYS}
 
-    def add(self, **counts):
+    def add(self, name=None, **counts):
         data = self.read()
         for key, value in counts.items():
             data[key] += value
+        by = self.by_command()
+        if name is not None:
+            row = by.setdefault(name, [0, 0, 0, 0])
+            for index, key in enumerate(("commands", "written", "read", "pixels")):
+                row[index] += counts.get(key, 0)
         with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump(dict(data, session=self.session), fh)
-        # Files of Blenders that are gone.
-        directory = os.path.dirname(self.path)
-        for name in os.listdir(directory):
-            match = re.match(r"(?:usage-(\d+)\.json|kit-(\d+))$", name)
-            if match and not pid_alive(int(match.group(1) or match.group(2))):
-                os.remove(os.path.join(directory, name))
+            json.dump(dict(data, session=self.session, by=by), fh)
+        remove_leftovers(os.path.dirname(self.path))
+
+    def by_command(self):
+        """{command: [times, written, read, pixels]} of this session."""
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return data.get("by", {}) if data.get("session") == self.session else {}
+
+    def text_by_command(self):
+        rows = sorted(self.by_command().items(),
+                      key=lambda item: -(item[1][1] + item[1][2] + item[1][3] / 784 * 4))
+        return "\n".join("{:s} {:d}x: {:d} written, {:d} read{:s}".format(
+            name, times, written, read, ", {:d} pixels".format(pixels) if pixels else "")
+            for name, (times, written, read, pixels) in rows) or "nothing counted yet"
+
+    def reset(self):
+        """From zero, for a fresh measurement."""
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"session": self.session}, fh)
 
     def text(self):
         data = self.read()
@@ -266,14 +575,21 @@ class Usage:
 
 
 class Output:
-    """Prints and counts what the agent gets to read."""
+    """Prints and counts what the agent gets to read.
 
-    def __init__(self):
+    `full`: None for a command without --full, else whether it was given.
+    """
+
+    def __init__(self, full=None):
+        self.full = full
         self.read = 0
         self.pictures = 0
         self.pixels = 0
 
     def __call__(self, text, stream=None):
+        # Errors are cut like other output: a huge trace or message must not flood the agent.
+        if stream is not None and not self.full:
+            text = cap(text, full=self.full is not None)
         if text and not text.endswith("\n"):
             text += "\n"
         self.read += len(text)
@@ -285,53 +601,638 @@ class Output:
         self("{:s} {:d}x{:d}".format(path, *size))
 
 
+def state_line(state):
+    return json.dumps(state, separators=(",", ":"))
+
+
+# -----------------------------------------------------------------------------
+# Starting and ending Blender
+
+def install_patterns(system=sys.platform, environ=os.environ, home="~"):
+    """Where the installers of Blender put it, as glob patterns: for a Blender that is not on
+    the PATH, as on Windows and macOS it seldom is."""
+    home = os.path.expanduser(home)
+    if system == "darwin":
+        return ["/Applications/Blender*.app/Contents/MacOS/Blender",
+                os.path.join(home, "Applications", "Blender*.app", "Contents", "MacOS", "Blender")]
+    if system.startswith("win"):
+        roots = [environ.get(n) for n in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+        return [os.path.join(root, "Blender Foundation", "Blender*", "blender.exe")
+                for root in roots if root]
+    return ["/opt/blender*/blender", os.path.join(home, "blender*", "blender"),
+            "/snap/blender/current/blender"]
+
+
+def blender_version(path):
+    """Numbers of the version in the folder names of an installed Blender, for sorting."""
+    numbers = []
+    for part in re.split(r"[\\/]", path):
+        if part.lower().startswith("blender"):
+            numbers += [int(n) for n in re.findall(r"(?<![a-z0-9])\d+", part.lower())]
+    return numbers
+
+
+def installed_blenders(patterns):
+    """The Blenders found at the patterns, newest first."""
+    found = {path for pattern in patterns for path in glob.glob(pattern)
+             if os.path.isfile(path) and os.access(path, os.X_OK)}
+    return sorted(found, key=lambda path: (blender_version(path), path), reverse=True)
+
+
+def find_blender(given=None):
+    """(path of the Blender to start, None), or (None, one line that says what to do)."""
+    given = given or os.environ.get("BLENDER_AI_FIRST_BLENDER")
+    path = shutil.which(os.path.expanduser(given or "blender"))
+    if path:
+        return os.path.abspath(path), None
+    if not given:
+        # Not on the PATH: where its installer puts it.
+        for path in installed_blenders(install_patterns()):
+            return os.path.abspath(path), None
+    return None, "No Blender {:s}. Give its path: python3 client.py start --blender PATH".format(
+        "at " + given if given else "on the PATH")
+
+
+def headless_command(blender):
+    if os.path.basename(blender).lower().startswith("python"):
+        # A Python with the bpy module from PyPI.
+        return [blender, MODULE]
+    return [blender, "-b", "--factory-startup", "--python", MODULE]
+
+
+def launch(command, directory):
+    """Start Blender so that it outlives this client. Returns (process, file of its output)."""
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # Named after the process ID of Blender once that is known.
+    output = os.path.join(directory, "blender-start-{:d}.out".format(os.getpid()))
+    if os.name == "nt":
+        detach = dict(creationflags=subprocess.DETACHED_PROCESS |
+                      subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        detach = dict(start_new_session=True)
+    try:
+        with open(output, "wb") as fh:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=fh,
+                                       stderr=subprocess.STDOUT, **detach)
+    except OSError:
+        os.remove(output)
+        raise
+    path = os.path.join(directory, "blender-{:d}.out".format(process.pid))
+    try:
+        os.replace(output, path)
+    except OSError:
+        # Windows does not rename a file that another process has open.
+        path = output
+    return process, path
+
+
+def wait_answer(process, timeout=START_TIMEOUT):
+    """State of the Blender just started, once it answers. None if it ended or took too long."""
+    session = os.path.join(session_dir(), "session-{:d}.json".format(process.pid))
+    end = time.monotonic() + timeout
+    while process.poll() is None and time.monotonic() < end:
+        if os.path.exists(session):
+            try:
+                blender = Blender(pid=process.pid, timeout=10.0)
+                try:
+                    return blender.ping()["result"]
+                finally:
+                    blender.close()
+            except (RuntimeError, OSError, ValueError, KeyError):
+                pass
+        time.sleep(0.05)
+    return None
+
+
+def last_lines(path, count=10):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [line.rstrip()[:200] for line in fh if line.strip()]
+    except OSError:
+        return "(no output)"
+    return "\n".join(lines[-count:]) or "(no output)"
+
+
+def crash_report():
+    """One line on the newest Blender that crashed since the last start, None if none did.
+
+    A Blender that crashed (or was killed) leaves its output behind, `stop` removes it. Called
+    before a Blender starts, which could get the process ID of that one. The output is renamed,
+    so the next start does not tell it again. Only the newest is kept.
+    """
+    directory = session_dir()
+    crashed = []
+    for name in os.listdir(directory) if os.path.isdir(directory) else []:
+        match = re.match(r"blender-(\d+)\.out$", name)
+        if match and not pid_alive(int(match.group(1))):
+            path = os.path.join(directory, name)
+            with contextlib.suppress(OSError):
+                crashed.append((os.path.getmtime(path), int(match.group(1)), path))
+    if not crashed:
+        return None
+    crashed.sort()
+    for name in os.listdir(directory):
+        if re.match(r"crash-\d+\.out$", name):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(directory, name))
+    for _time, _pid, path in crashed[:-1]:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    _time, pid, path = crashed[-1]
+    kept = os.path.join(directory, "crash-{:d}.out".format(pid))
+    try:
+        os.replace(path, kept)
+    except OSError:
+        kept = path
+    names = list(old_checkpoints(""))
+    # Its last words were about the GPU: it may have none that can render.
+    gpu = re.search(r"EGL|OpenGL|Vulkan|GPU|GLX", last_lines(kept, 3))
+    return "The last Blender crashed. {:s}Its output: {:s}{:s}".format(
+        "Checkpoints to restore: {:s}. ".format(" ".join(names)) if names else "", kept,
+        "; it ends with GPU errors: python3 client.py doctor" if gpu else "")
+
+
+def start_blender(args, out):
+    """Start a headless Blender, unless one answers already. Prints its state."""
+    try:
+        blender = Blender(pid=args.pid, timeout=ANSWER_TIMEOUT)
+    except RuntimeError:
+        blender = None
+    if blender is not None:
+        blender.output_note = lambda text: out(text, sys.stderr)
+        try:
+            out(state_line(blender.ping()["result"]))
+            return 0
+        except socket.timeout:
+            out("Blender {:d} runs but does not answer. End it: python3 client.py stop".format(
+                blender.session["pid"]), sys.stderr)
+            return 1
+        except (BlenderError, OSError, ValueError, KeyError):
+            # Another program listens on the port of a Blender that is gone.
+            pass
+        finally:
+            blender.close()
+
+    path, hint = find_blender(args.blender)
+    if path is None:
+        out(hint, sys.stderr)
+        return 1
+    crash = crash_report()
+    if crash:
+        out(crash, sys.stderr)
+    try:
+        process, output = launch(headless_command(path), session_dir())
+    except OSError as ex:
+        out("{:s} could not be started: {:s}".format(path, ex.strerror or str(ex)), sys.stderr)
+        return 1
+    state = wait_answer(process)
+    if state is not None:
+        out(state_line(state))
+        return 0
+    if process.poll() is None:
+        # Of no use to the agent, and the next start would add one more.
+        process.kill()
+        process.wait()
+        text = "Blender did not answer within {:.0f} s".format(START_TIMEOUT)
+    else:
+        text = "Blender ended while starting, exit code {:d}".format(process.returncode)
+    out("{:s}. Its last output:\n{:s}".format(text, last_lines(output)), sys.stderr)
+    return 1
+
+
+def wait_gone(pid, timeout):
+    end = time.monotonic() + timeout
+    while pid_alive(pid):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def runs_channel(pid):
+    """Checked before a process is ended by force, its ID may have gone to another program.
+
+    Every Blender that start() brings up has the channel module on its command line.
+    """
+    try:
+        with open("/proc/{:d}/cmdline".format(pid), "rb") as fh:
+            command = fh.read().decode("utf-8", "replace")
+    except OSError:
+        try:
+            command = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                     capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            # Windows has neither, there the session file and the port have to do.
+            return os.name == "nt"
+    return os.path.basename(MODULE) in command
+
+
+def end_process(pid):
+    """For a Blender stuck in code that does not return. True once the process is gone."""
+    # SIGTERM still lets a headless Blender remove its session file, SIGKILL is for one that
+    # is stuck in C code. On Windows both end the process at once.
+    for number in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        with contextlib.suppress(OSError):
+            os.kill(pid, number)
+        if wait_gone(pid, 5.0):
+            return True
+    return False
+
+
+def forget(pid, key, checkpoints=True):
+    """Remove the files of a Blender that was ended on purpose.
+
+    Not those of one that crashed: its checkpoints are the only copy of the work then, and its
+    output says what happened. Nor the checkpoints of one that was ended by force (`checkpoints`
+    False), for the same reason.
+    """
+    directory = session_dir()
+    for name in ("session-{:d}.json", "blender-{:d}.out"):
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(directory, name.format(pid)))
+    if checkpoints:
+        shutil.rmtree(os.path.join(directory, "checkpoints-" + key), ignore_errors=True)
+    remove_leftovers(directory)
+
+
+def stop_blender(args, out):
+    """Quit Blender and wait until its process is gone. Prints nothing when that worked."""
+    end = time.monotonic() + ANSWER_TIMEOUT
+    try:
+        blender = Blender(pid=args.pid, timeout=ANSWER_TIMEOUT)
+    except RuntimeError:
+        out("No AI-first Blender running")
+        return 0
+    pid, key = blender.session["pid"], blender.key()
+    # On the step before, which ends with Blender anyway.
+    blender.output_note = lambda text: None
+    try:
+        answer = blender.request(type="quit")
+    except (BlenderError, OSError, ValueError):
+        # Gone before the answer was read, or stuck in code that does not return.
+        answer = {"ok": True}
+    blender.close()
+    if not answer.get("ok"):
+        # Another program has the process ID and the port of a Blender that is gone.
+        out("Blender {:d} refused to quit: {:s}".format(pid, answer.get("error", "")),
+            sys.stderr)
+        return 1
+    if not wait_gone(pid, end - time.monotonic()):
+        if not (runs_channel(pid) and end_process(pid)):
+            out("Blender {:d} did not quit within {:.0f} s".format(pid, ANSWER_TIMEOUT),
+                sys.stderr)
+            return 1
+        # Its scene is gone: the checkpoints stay, restore finds them in the next Blender.
+        kept = checkpoint_names(os.path.join(session_dir(), "checkpoints-" + key))
+        out("Blender {:d} did not quit within {:.0f} s and was ended{:s}".format(
+            pid, ANSWER_TIMEOUT, ". Its checkpoints stay: " + " ".join(kept) if kept else ""))
+        forget(pid, key, checkpoints=False)
+        return 0
+    forget(pid, key)
+    return 0
+
+
+# -----------------------------------------------------------------------------
+# Checkpoints
+
+# Opening a checkpoint replaces all data in Blender, so what the variables of the agent point to
+# (`ball = add(...)`) is gone. They are pointed to the data of the same path in the checkpoint,
+# `bpy.data.objects['Ball']`: the path they have now or, for data removed since the checkpoint,
+# the one they had then. The helpers and all other variables stay as they are.
+PATHS = '''\
+def _aif_paths(namespace):
+    """Where variables point to: bpy.data.objects['Ball'], "" for data that was removed."""
+    def where(value):
+        if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            return None
+        try:
+            text = repr(value)
+        except ReferenceError:
+            return ""
+        if text.startswith("bpy.data."):
+            return text
+        return "" if text.endswith(" invalid>") else None
+    paths = {}
+    for name, value in namespace.items():
+        if type(value) in (list, tuple):
+            found = [where(item) for item in value]
+            if any(text is not None for text in found):
+                paths[name] = found
+        elif where(value) is not None:
+            paths[name] = where(value)
+    return paths
+'''
+
+RESTORE = PATHS + '''\
+def _aif_restore(namespace, name, path):
+    before = namespace.get("_aif_points", {}).get(name, {})
+    now = _aif_paths(namespace)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    def again(text, old, value):
+        text = text or (old if text == "" else None)
+        try:
+            return eval(text, {"bpy": bpy}) if text else value
+        except Exception:
+            return value
+    for var, text in now.items():
+        value, old = namespace[var], before.get(var)
+        if isinstance(text, list):
+            old = old if isinstance(old, list) else []
+            items = [again(text[i], old[i] if i < len(old) else None, item)
+                     for i, item in enumerate(value)]
+            if type(value) is list:
+                value[:] = items
+            else:
+                namespace[var] = tuple(items)
+        else:
+            namespace[var] = again(text, old if isinstance(old, str) else None, value)
+'''
+
+
+def checkpoint_names(directory):
+    """Names of the checkpoints, oldest first."""
+    try:
+        files = [name for name in os.listdir(directory) if name.endswith(".blend")]
+    except OSError:
+        return []
+    files.sort(key=lambda name: os.path.getmtime(os.path.join(directory, name)))
+    return [name[:-len(".blend")] for name in files]
+
+
+def old_checkpoints(key):
+    """{name: path} of the checkpoints of Blenders that are gone, oldest first; of a name the
+    newest. A Blender that crashed, or was ended by force, leaves them: the only copy of its work.
+
+    `key`: of the session that asks, its own checkpoints are not old.
+    """
+    directory = session_dir()
+    live = {"checkpoints-" + session_key(session) for session in sessions()}
+    live.add("checkpoints-" + key)
+    found = []
+    for folder in os.listdir(directory) if os.path.isdir(directory) else []:
+        if not folder.startswith("checkpoints-") or folder in live:
+            continue
+        with contextlib.suppress(OSError):
+            for name in os.listdir(os.path.join(directory, folder)):
+                path = os.path.join(directory, folder, name)
+                if name.endswith(".blend"):
+                    found.append((os.path.getmtime(path), name[:-len(".blend")], path))
+    paths = {}
+    for _time, name, path in sorted(found):
+        paths.pop(name, None)
+        paths[name] = path
+    return paths
+
+
+def checkpoint(args, blender, out):
+    """checkpoint NAME, restore NAME, or the names of the checkpoints. Returns the exit code.
+
+    Those of a Blender that is gone are listed as old:NAME. restore NAME takes one of them when
+    this Blender has no NAME, so the work survives a crash.
+    """
+    directory = os.path.join(session_dir(), "checkpoints-" + blender.key())
+    names = checkpoint_names(directory)
+    old = old_checkpoints(blender.key())
+    listed = names + ["old:" + name for name in old]
+    if args.name is None:
+        out(" ".join(listed) or "no checkpoints")
+        return 0
+    path = os.path.join(directory, args.name + ".blend")
+    if args.command == "restore":
+        if args.name not in names:
+            path = old.get(args.name[len("old:"):] if args.name.startswith("old:") else args.name)
+        if path is None:
+            out("No checkpoint {:s}, there are{:s}".format(
+                args.name, ": " + " ".join(listed) if listed else " none"), sys.stderr)
+            return 1
+        blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
+                    "del _aif_paths, _aif_restore\n".format(args.name, path))
+        return 0
+    if not CHECKPOINT_NAME.fullmatch(args.name):
+        out("A checkpoint name has only A-Z a-z 0-9 _ -", sys.stderr)
+        return 1
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # A copy: the file that is open in Blender stays the same.
+    blender.run(PATHS + "bpy.ops.wm.save_as_mainfile(filepath={!r}, copy=True)\n"
+                "_aif_points = globals().get('_aif_points', {{}})\n"
+                "_aif_points[{!r}] = _aif_paths(globals())\n"
+                "del _aif_paths\n".format(path, args.name))
+    # Blender keeps a file it replaces as NAME.blend1, a checkpoint needs no history.
+    with contextlib.suppress(OSError):
+        os.remove(path + "1")
+    return 0
+
+
+class Parser(argparse.ArgumentParser):
+    """A mistake in a command costs the agent one short line, not a block of usage."""
+
+    def error(self, message):
+        match = re.match(r"argument command: invalid choice: '?(.*?)'? \(choose from (.*)\)$",
+                         message)
+        if match:
+            close = difflib.get_close_matches(match.group(1),
+                                              re.findall(r"[\w-]+", match.group(2)), 1)
+            message = "unknown command {:s}{:s}".format(
+                match.group(1), ", did you mean {:s}?".format(close[0]) if close else "")
+        self.exit(2, "{:s}: {:s}; see python3 client.py help\n".format(self.prog, message))
+
+
+def positive(text):
+    """A whole number of 1 or more. Checked here, Blender would fail with a long trace."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("{:s} is less than 1".format(text))
+    return value
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = Parser(prog="client.py", description=__doc__.split("\n")[0])
     parser.add_argument("--pid", type=int, help="process ID of the Blender to talk to")
     commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("start", help="start a headless Blender, unless one runs")
+    start.add_argument("--blender", help="the Blender to start, or a Python with bpy")
+    commands.add_parser("stop", help="quit Blender")
     commands.add_parser("ping", help="state of Blender")
-    commands.add_parser("help", help="the helpers that `run` code can use")
+    doctor_parser = commands.add_parser("doctor", help="what this machine and Blender can do")
+    doctor_parser.add_argument("--blender", help="that Blender, else the running or the one start "
+                               "takes")
+    commands.add_parser("help", help="the core reference; or topics, helpers and commands "
+                        "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
     commands.add_parser("scene", help="short summary of the scene")
-    commands.add_parser("stats", help="what the session cost the agent so far")
+    stats = commands.add_parser("stats", help="what the session cost the agent so far")
+    stats.add_argument("--reset", action="store_true", help="then count from zero")
+    stats.add_argument("--by-command", action="store_true", help="which commands cost what")
+
+    batch = commands.add_parser("do", help="several commands in one call")
+    batch.add_argument("commands", help='"scene; check; look out/a.jpg --fast"')
 
     run = commands.add_parser("run", help="run Python code in Blender")
-    run.add_argument("-l", "--label", default="", help="what this step does, shown in Blender")
     run.add_argument("-c", "--code", help="Python code to run")
-    run.add_argument("--no-undo", action="store_true", help="do not make an undo step")
+    run.add_argument("--timeout", type=float, default=RUN_TIMEOUT, metavar="S",
+                     help="stop the code after S seconds, 0 for no limit (%(default)g)")
     run.add_argument("--full", action="store_true", help="do not shorten long output")
+    run.add_argument("--atomic", action="store_true",
+                     help="an error or a stop puts the scene back as it was before the step")
+    run.add_argument("--quiet", action="store_true", help="no line on what the step changed")
     run.add_argument("file", nargs="?", help="file with Python code, '-' or nothing for stdin")
+    commands.add_parser("reset", help="forget your variables, keep bpy and the helpers")
+    commands.add_parser("undo", help="take back your last N run steps that changed the scene"
+                        ).add_argument("steps", nargs="?", type=positive, default=1, metavar="N")
 
     look = commands.add_parser("look", help="small picture of one frame")
     look.add_argument("file")
     look.add_argument("--frame", type=int)
-    look.add_argument("--width", type=int, default=480)
+    look.add_argument("--width", type=positive, default=480)
+    look.add_argument("--fast", action="store_true", help="Workbench, solid colors: the layout")
+    look.add_argument("--crop", metavar="NAME", help="only the part this object fills")
+
+    preview = commands.add_parser("preview", help="frames of the animation in one small "
+                                  "picture, fast like look --fast, nothing else rendered")
+    preview.add_argument("file")
+    preview.add_argument("--count", type=positive, default=8)
+    preview.add_argument("--columns", type=positive, default=4)
+    preview.add_argument("--width", type=positive, default=240, help="of one frame")
+
+    inspect = commands.add_parser("inspect", help="facts about objects, defaults left out")
+    inspect.add_argument("name", help="object name, * and ? work")
+
+    track = commands.add_parser("track", help="where objects are, frame by frame")
+    track.add_argument("name", help="object name, * and ? work")
+    track.add_argument("--start", type=int)
+    track.add_argument("--end", type=int)
+    track.add_argument("--step", type=positive)
+
+    importer = commands.add_parser("import", help="a model file in, scaled and on the ground")
+    importer.add_argument("file")
+    importer.add_argument("--size", type=float, help="the largest side, in meters")
+    importer.add_argument("--at", default="0,0,0", metavar="X,Y,Z")
+    importer.add_argument("--name")
+    importer.add_argument("--no-ground", action="store_true", help="leave its height as it is")
+
+    exporter = commands.add_parser("export", help="objects into a model file, read back")
+    exporter.add_argument("file")
+    exporter.add_argument("--objects", metavar="PATTERN", help="names, * and ? work")
+    exporter.add_argument("--no-modifiers", action="store_true")
+
+    deliver = commands.add_parser("deliver", help="a .blend with all its files packed in")
+    deliver.add_argument("file")
+
+    visible = commands.add_parser("visible", help="how much of the picture each object covers")
+    visible.add_argument("--frame", type=int)
+
+    imgstats = commands.add_parser("imgstats", help="numbers of a picture instead of looking")
+    imgstats.add_argument("file")
+
+    diff = commands.add_parser("diff", help="what changed between two pictures")
+    diff.add_argument("first")
+    diff.add_argument("second")
+    diff.add_argument("--out", metavar="FILE", help="a picture of the change")
+
+    measure = commands.add_parser("measure", help="how two objects stand to each other")
+    measure.add_argument("first")
+    measure.add_argument("second")
+
+    api = commands.add_parser("api", help="the Python API of this Blender, not as remembered")
+    api.add_argument("name", nargs="+", help="TYPE[.PROP], a node type, op MODULE.NAME or "
+                     "find TEXT")
+    api.add_argument("--grep", metavar="TEXT", help="only what has TEXT in its name")
+    api.add_argument("--full", action="store_true", help="do not shorten long answers")
 
     render = commands.add_parser("render", help="render the frames as PNG files")
     render.add_argument("directory")
     render.add_argument("--start", type=int)
     render.add_argument("--end", type=int)
+    render.add_argument("--every", type=positive, default=1, metavar="N",
+                        help="every Nth frame only, for a quick look")
+    render.add_argument("--missing", action="store_true",
+                        help="only the frames without a file, to go on after a stop")
+    render.add_argument("--estimate", action="store_true",
+                        help="how long it would take, from one small frame; renders nothing")
+    render.add_argument("--detach", nargs="?", const=1, type=positive, metavar="N",
+                        help="in N Blenders in the background (1), each every Nth frame")
+
+    jobs = commands.add_parser("jobs", help="renders in the background")
+    jobs.add_argument("--cancel", metavar="ID")
+
+    wait = commands.add_parser("wait", help="until the background renders are done")
+    wait.add_argument("id", nargs="?")
+    wait.add_argument("--timeout", type=float, default=100.0, metavar="S")
+
+    still = commands.add_parser("still", help="one frame at full size, to deliver")
+    still.add_argument("file", help=".png .jpg .exr .webp .tif")
+    still.add_argument("--frame", type=int)
+    still.add_argument("--transparent", action="store_true", help="no background")
 
     video = commands.add_parser("video", help="cut rendered frames into an H.264 video")
     video.add_argument("directory")
     video.add_argument("file")
+    video.add_argument("--fps", type=float, help="frames per second, the scene's by default")
+    video.add_argument("--quality", choices=("lossless", "high", "medium", "low"),
+                       default="high")
+    video.add_argument("--audio", metavar="FILE", help="a sound file underneath")
 
     sheet = commands.add_parser("sheet", help="several frames in one small picture")
     sheet.add_argument("directory")
     sheet.add_argument("file")
-    sheet.add_argument("--count", type=int, default=8)
-    sheet.add_argument("--columns", type=int, default=4)
-    sheet.add_argument("--width", type=int, default=320)
+    sheet.add_argument("--count", type=positive, default=8)
+    sheet.add_argument("--columns", type=positive, default=4)
+    sheet.add_argument("--width", type=positive, default=320, help="of one frame")
 
-    for name, text in (("shot", "screenshot of the Blender window, what people see"),
-                       ("save", "save the .blend file"),
-                       ("log", "write the list of all actions to a text file")):
-        commands.add_parser(name, help=text).add_argument("file")
+    commands.add_parser("save", help="save the .blend file").add_argument("file")
 
     check = commands.add_parser("check", help="quality gate, prints only problems")
     check.add_argument("directory", nargs="?", help="rendered frames")
     check.add_argument("--video", help="video made from the frames")
     check.add_argument("--frames", type=int, help="number of frames there should be")
+
+    point = commands.add_parser("checkpoint", help="keep the scene to go back to it later")
+    point.add_argument("name", nargs="?", help="letters, digits, _ and -; none: list them")
+    commands.add_parser("restore", help="go back to a checkpoint").add_argument("name")
     return parser
+
+
+def agent_code(args, stdin):
+    """(code to run, characters of it read from a file or stdin, problem). The problem is None,
+    or a few short lines on a file that can not be read or on code that is no valid Python."""
+    if args.code is not None:
+        return args.code, 0, syntax_error(args.code)
+    if args.file in (None, "-"):
+        code = sys.stdin.read() if stdin is None else stdin
+    else:
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                code = fh.read()
+        except (OSError, UnicodeDecodeError) as ex:
+            return None, 0, "{:s}: {:s}".format(args.file, getattr(ex, "strerror", None) or str(ex))
+    return code, len(code), syntax_error(code)
+
+
+def target(path):
+    """The absolute path of a file that a command writes. Its folder is made when missing."""
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def duration(seconds):
+    """0.4 s, 12 s, 3.5 min, 1.2 h."""
+    if seconds < 60:
+        return "{:.2g} s".format(seconds) if seconds < 10 else "{:.0f} s".format(seconds)
+    if seconds < 3600:
+        return "{:.2g} min".format(seconds / 60)
+    return "{:.2g} h".format(seconds / 3600)
+
+
+def no_folder(path, out):
+    """True, and one line for the agent, when a folder that a command reads is not there."""
+    if os.path.isdir(path):
+        return False
+    out("No folder {:s}".format(path), sys.stderr)
+    return True
+
+
+def frame_count(directory):
+    return sum(1 for name in os.listdir(directory) if name.endswith(".png"))
 
 
 def command(args, blender, out, stdin):
@@ -340,84 +1241,168 @@ def command(args, blender, out, stdin):
     # What Blender prints by itself ("Info: Saved ...") is of no use to the agent.
     blender.output = lambda text: None
     if name == "help":
-        pass
+        # Printed already, Blender or not: here it is only counted.
+        return args.help_exit, 0
     elif name == "ping":
-        out(json.dumps(blender.ping()["result"], separators=(",", ":")))
+        out(state_line(blender.ping()["result"]))
+    elif name in ("checkpoint", "restore"):
+        return checkpoint(args, blender, out), 0
     elif name == "run":
-        if args.code is not None:
-            code, extra = args.code, 0
-        else:
-            if args.file in (None, "-"):
-                code = sys.stdin.read() if stdin is None else stdin
-            else:
-                with open(args.file, encoding="utf-8") as fh:
-                    code = fh.read()
-            extra = len(code)
-        printed = []
-        blender.output = printed.append
-        try:
-            result = blender.run(code, label=args.label, undo=not args.no_undo, kit=True)
-        except BlenderError as ex:
-            out(cap("".join(printed)) if not args.full else "".join(printed))
-            out(trim_error(str(ex), shift=1), sys.stderr)
+        code, extra, problem = agent_code(args, stdin)
+        if problem:
+            out(problem, sys.stderr)
             return 1, extra
+        printed, warned = [], []
+        blender.output, blender.output_error = printed.append, warned.append
+        short = (lambda text: text) if args.full else cap
+        # A step of the agent: `undo` can take it back.
+        options = dict(step=True, atomic=args.atomic, quiet=args.quiet)
+        try:
+            result = blender.run(code, kit=True, timeout=args.timeout, **options)
+        except BlenderError as ex:
+            out(short("".join(printed)))
+            out(short("".join(warned)), sys.stderr)
+            out(short(trim_error(str(ex))), sys.stderr)
+            # Taken back with --atomic, else what the step left of its work.
+            for line in (blender.response.get("rollback"), blender.response.get("changes")):
+                if line:
+                    out(line, sys.stderr)
+            return 1, extra
+        out(short("".join(warned)), sys.stderr)
         text = "".join(printed)
         if result is not None:
             text += json.dumps(result, separators=(",", ":"))
-        out(text if args.full else cap(text))
+        out(short(text))
+        # One line on what the step changed in the scene, none when it changed nothing.
+        if blender.response.get("changes"):
+            out(blender.response["changes"], sys.stderr)
         return 0, extra
+    elif name == "undo":
+        undone, line = blender.run("result = _aif['_undo']({:d})".format(args.steps), kit=True)
+        out(line, None if undone else sys.stderr)
+        return (0 if undone else 1), 0
+    elif name == "reset":
+        response = blender.request(type="reset")
+        if not response.get("ok"):
+            raise BlenderError(response.get("error", "unknown error"))
     elif name == "scene":
-        out(blender.run("result = _aif['aif_scene']()", label="Summarize the scene", undo=False, kit=True))
+        out(blender.run("result = _aif['aif_summary']()", kit=True))
     elif name == "look":
-        path = os.path.abspath(args.file)
-        label = "Look at the picture" if args.frame is None else "Look at frame {:d}".format(
-            args.frame)
         out.picture(args.file, blender.run(
-            "result = _aif['aif_look']({!r}, {:d}, {!r})".format(path, args.width, args.frame),
-            label=label, undo=False, kit=True))
+            "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r}, {!r})".format(
+                target(args.file), args.width, args.frame, args.fast, args.crop), kit=True))
+    elif name == "preview":
+        out.picture(args.file, blender.run(
+            "result = _aif['aif_preview']({!r}, {:d}, {:d}, {:d})".format(
+                target(args.file), args.count, args.columns, args.width), kit=True))
+    elif name == "inspect":
+        found, text = blender.run("result = _aif['aif_inspect']({!r})".format(args.name),
+                                  kit=True)
+        out(text, None if found else sys.stderr)
+        return (0 if found else 1), 0
+    elif name == "track":
+        found, text = blender.run("result = _aif['aif_track']({!r}, {!r}, {!r}, {!r})".format(
+            args.name, args.start, args.end, args.step), kit=True)
+        out(text, None if found else sys.stderr)
+        return (0 if found else 1), 0
+    elif name == "import":
+        try:
+            at = tuple(float(v) for v in args.at.split(","))
+        except ValueError:
+            at = ()
+        if len(at) != 3:
+            out("--at is X,Y,Z, like 0,0,0", sys.stderr)
+            return 1, 0
+        out(blender.run("result = _aif['aif_import']({!r}, {!r}, {!r}, {!r}, {!r})".format(
+            args.file, args.size, not args.no_ground, at, args.name), kit=True, timeout=0))
+    elif name == "export":
+        target(args.file)
+        # Relative, as the agent typed it: Blender runs in the agent's directory, and the line
+        # it reads back is shorter.
+        out(blender.run("result = _aif['aif_export']({!r}, {!r}, {!r})".format(
+            args.file, args.objects, not args.no_modifiers), kit=True, timeout=0))
+    elif name == "deliver":
+        if not args.file.lower().endswith(".blend"):
+            out("deliver writes a .blend file", sys.stderr)
+            return 1, 0
+        target(args.file)
+        out(blender.run("result = _aif['aif_deliver']({!r})".format(args.file), kit=True,
+                        timeout=0))
+    elif name == "visible":
+        out(blender.run("result = _aif['aif_visible']({!r})".format(args.frame), kit=True,
+                        timeout=0))
+    elif name == "imgstats":
+        if not os.path.isfile(args.file):
+            out("No file {:s}".format(args.file), sys.stderr)
+            return 1, 0
+        out(blender.run("result = _aif['aif_imgstats']({!r})".format(
+            os.path.abspath(args.file)), kit=True))
+    elif name == "diff":
+        for path in (args.first, args.second):
+            if not os.path.isfile(path):
+                out("No file {:s}".format(path), sys.stderr)
+                return 1, 0
+        out(blender.run("result = _aif['aif_diff']({!r}, {!r}, {!r})".format(
+            os.path.abspath(args.first), os.path.abspath(args.second),
+            args.out and target(args.out)), kit=True))
+    elif name == "measure":
+        out(blender.run("result = _aif['aif_measure']({!r}, {!r})".format(
+            args.first, args.second), kit=True))
+    elif name == "api":
+        # Looked up in the Blender that runs: Blender 5 renamed much that the agent remembers.
+        found, text = blender.run("result = _aif['aif_api']({!r}, {!r}, {!r})".format(
+            args.name, args.grep, args.full), kit=True)
+        out(text, None if found else sys.stderr)
+        return (0 if found else 1), 0
+    elif name == "render" and args.detach:
+        return detach_render(args, blender, out), 0
+    elif name == "jobs":
+        return show_jobs(blender, out, args.cancel), 0
+    elif name == "wait":
+        return wait_jobs(blender, out, args.id, args.timeout), 0
+    elif name == "render" and args.estimate:
+        seconds, frames = blender.run("result = _aif['aif_estimate']({!r}, {!r}, {:d})".format(
+            args.start, args.end, args.every), kit=True, timeout=0)
+        out("about {:s} a frame, {:s} for {:d} frames".format(
+            duration(seconds), duration(seconds * frames), frames))
+    elif name == "still":
+        width, height = blender.run("result = _aif['aif_still']({!r}, {!r}, {!r})".format(
+            target(args.file), args.frame, args.transparent), kit=True, timeout=0)
+        # A picture to deliver: the agent need not read it, it is not counted as one.
+        out("{:s} {:d}x{:d}".format(args.file, width, height))
     elif name == "render":
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)
-        start, end = blender.run(
-            "result = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]",
-            label="Start the render", undo=False, kit=True)
-        start = start if args.start is None else args.start
-        end = end if args.end is None else args.end
         time_start = time.monotonic()
-        for frame in range(start, end + 1):
-            # One request per frame, so people see every frame as a step in the log.
-            blender.run("_aif['aif_render_frame']({:d}, {!r})".format(
-                frame, os.path.join(directory, "{:04d}.png".format(frame))),
-                label="Render frame {:d} of {:d}".format(frame - start + 1, end - start + 1),
-                undo=False, kit=True)
-        out("{:d} frames in {:s}, {:.0f} s".format(end - start + 1, args.directory,
+        # All frames in one request, without a time limit: a render takes as long as it takes.
+        count = blender.run("result = _aif['aif_render']({!r}, {!r}, {!r}, {:d}, {!r})".format(
+            directory, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
+        out("{:d} frames in {:s}, {:.0f} s".format(count, args.directory,
                                                    time.monotonic() - time_start))
     elif name == "video":
-        frames = blender.run("result = _aif['aif_encode']({!r}, {!r})".format(
-            os.path.abspath(args.directory), os.path.abspath(args.file)),
-            label="Cut the frames into a video", undo=False, kit=True)
+        if no_folder(args.directory, out):
+            return 1, 0
+        frames = blender.run("result = _aif['aif_encode']({!r}, {!r}, {!r}, {!r}, {!r})".format(
+            os.path.abspath(args.directory), target(args.file), args.fps, args.quality,
+            args.audio and os.path.abspath(args.audio)), kit=True, timeout=0)
         out("{:s}, {:d} frames".format(args.file, frames))
     elif name == "sheet":
-        out.picture(args.file, blender.run("result = _aif['aif_sheet']({!r}, {!r}, {:d}, {:d}, {:d})".format(
-            os.path.abspath(args.directory), os.path.abspath(args.file), args.count, args.columns,
-            args.width), label="Make a contact sheet", undo=False, kit=True))
-    elif name == "shot":
-        blender.run("bpy.ops.screen.screenshot(filepath={!r})".format(os.path.abspath(args.file)),
-                    label="Take a screenshot of the window", undo=False)
+        if no_folder(args.directory, out):
+            return 1, 0
+        # No more columns than frames: empty cells would cost the agent pixels for nothing.
+        columns = max(1, min(args.columns, args.count, frame_count(args.directory)))
+        out.picture(args.file, blender.run(
+            "result = _aif['aif_sheet']({!r}, {!r}, {:d}, {:d}, {:d})".format(
+                os.path.abspath(args.directory), target(args.file), args.count, columns,
+                args.width), kit=True))
     elif name == "save":
-        blender.run("bpy.ops.wm.save_as_mainfile(filepath={!r})".format(
-            os.path.abspath(args.file)), label="Save the file", undo=False)
-    elif name == "log":
-        # Straight into the file. Read through the agent, the log would only cost tokens.
-        text = blender.run("result = bpy.data.texts['AI First Log'].as_string()",
-                           label="Write down the action log", undo=False)
-        with open(args.file, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        blender.run("bpy.ops.wm.save_as_mainfile(filepath={!r})".format(target(args.file)))
     elif name == "check":
+        if args.directory and no_folder(args.directory, out):
+            return 1, 0
         found = blender.run("result = _aif['qc_run']({!r}, {!r}, {!r})".format(
             args.directory and os.path.abspath(args.directory),
-            args.video and os.path.abspath(args.video), args.frames),
-            label="Check the quality", undo=False, kit=True)
+            args.video and os.path.abspath(args.video), args.frames), kit=True)
         # Nothing to say when all is well. Errors first.
         for level, code, text in sorted(found, key=lambda finding: finding[0]):
             out("{:s} {:s}: {:s}".format(level, code, text))
@@ -425,34 +1410,552 @@ def command(args, blender, out, stdin):
     return 0, 0
 
 
+# The second Blender of render --detach: opens the copy of the scene, renders frame after frame,
+# writes how far it is after each, stops when its cancel file appears.
+JOB_SCRIPT = r'''
+import json, os, sys, time, traceback
+import bpy
+JOB = json.loads({job!r})
+
+def write(**state):
+    state.update(id=JOB["id"], total=len(JOB["frames"]), pid=os.getpid(),
+                 directory=JOB["shown"], started=JOB["started"])
+    with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(JOB["state"] + ".tmp", JOB["state"])
+
+done = 0
+try:
+    write(state="running", done=0)
+    bpy.ops.wm.open_mainfile(filepath=JOB["blend"])
+    kit = {{"__name__": "aif_kit"}}
+    for name in ("kit.py", "qc.py"):
+        with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
+            exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
+    scene = bpy.context.scene
+    if JOB.get("threads"):
+        scene.render.threads_mode = 'FIXED'
+        scene.render.threads = JOB["threads"]
+    began = time.time()
+    with kit["_png"](scene.render.image_settings):
+        for frame in JOB["frames"]:
+            if os.path.exists(JOB["state"] + ".cancel"):
+                write(state="cancelled", done=done, seconds=time.time() - began)
+                break
+            kit["aif_render_frame"](frame, os.path.join(JOB["directory"], "%04d.png" % frame))
+            done += 1
+            write(state="running", done=done, seconds=time.time() - began)
+        else:
+            write(state="done", done=done, seconds=time.time() - began)
+except BaseException:
+    write(state="failed", done=done, error=traceback.format_exc().strip().split("\n")[-1])
+finally:
+    try:
+        os.remove(JOB["blend"])
+    except OSError:
+        pass
+'''
+
+
+def jobs_dir(blender):
+    return os.path.join(session_dir(), "jobs-" + blender.key())
+
+
+def detach_render(args, blender, out):
+    """render --detach: a second Blender renders the scene as it is now. Returns the exit code."""
+    executable = blender.session.get("executable")
+    if not executable:
+        out("This Blender did not say what runs it: start it again with python3 client.py start",
+            sys.stderr)
+        return 1
+    folder = jobs_dir(blender)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    number = 1 + max([int(m.group(1)) for m in (re.match(r"render-(\d+)\.json$", n)
+                                                 for n in os.listdir(folder)) if m] or [0])
+    directory = os.path.abspath(args.directory)
+    os.makedirs(directory, exist_ok=True)
+    first = os.path.join(folder, "render-{:d}.blend".format(number))
+    frames = blender.run("result = _aif['aif_detach']({!r}, {!r}, {!r}, {!r}, {:d}, {!r})".format(
+        directory, first, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
+    parts = max(1, min(args.detach, len(frames)))
+    # Threads shared out: N Blenders that each take every core would only wait for each other.
+    threads = max(1, (os.cpu_count() or 1) // parts) if parts > 1 else 0
+    names = []
+    for part in range(parts):
+        job_id = "render-{:d}".format(number + part)
+        blend = os.path.join(folder, job_id + ".blend")
+        if blend != first:
+            # A copy each: a job removes its copy when it ends, while others may still load.
+            shutil.copyfile(first, blend)
+        # Every Nth frame, so each part has some of the start and of the end of the film.
+        mine = frames[part::parts]
+        job = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
+                   blend=blend, state=os.path.join(folder, job_id + ".json"), here=HERE,
+                   started=time.time(), threads=threads)
+        script = os.path.join(folder, job_id + ".py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(JOB_SCRIPT.format(job=json.dumps(job)))
+        with open(job["state"], "w", encoding="utf-8") as fh:
+            json.dump(dict(id=job_id, state="starting", done=0, total=len(mine),
+                           directory=args.directory, started=job["started"]), fh)
+        command = [executable, script] if blender.session.get("module") else \
+            [executable, "-b", "--factory-startup", "--python", script]
+        process, _output = launch(command, folder)
+        # In a file of its own: the job writes its state file meanwhile.
+        with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
+            fh.write(str(process.pid))
+        names.append(job_id)
+    if parts == 1:
+        out("{:s}: {:d} frames to {:s} in the background; jobs, wait".format(
+            names[0], len(frames), args.directory))
+    else:
+        out("{:s} to {:s}: {:d} frames in {:d} parts to {:s} in the background; jobs, "
+            "wait".format(names[0], names[-1], len(frames), parts, args.directory))
+    return 0
+
+
+def job_states(blender):
+    folder = jobs_dir(blender)
+    states = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if re.match(r"render-\d+\.json$", name):
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                    states.append(json.load(fh))
+            except (OSError, ValueError):
+                continue
+    for state in states:
+        if not state.get("pid"):
+            with contextlib.suppress(OSError, ValueError):
+                with open(os.path.join(folder, state["id"] + ".pid"), encoding="utf-8") as fh:
+                    state["pid"] = int(fh.read())
+        # A job whose process ended without saying so has died.
+        if state.get("state") in ("starting", "running") and state.get("pid") and \
+                not pid_alive(state["pid"]):
+            state["state"] = "failed"
+            state.setdefault("error", "the render process ended without finishing")
+    return sorted(states, key=lambda state: int(state["id"].split("-")[1]))
+
+
+def job_line(state):
+    done, total = state.get("done", 0), state.get("total", 0)
+    seconds = state.get("seconds") or 0
+    if state["state"] == "done":
+        return "{:s}: done, {:d} frames in {:s} to {:s}".format(
+            state["id"], done, duration(seconds), state.get("directory", "?"))
+    if state["state"] == "failed":
+        return "{:s}: failed at {:d}/{:d}: {:s}".format(state["id"], done, total,
+                                                       state.get("error", "?"))
+    if state["state"] == "cancelled":
+        return "{:s}: cancelled at {:d}/{:d}".format(state["id"], done, total)
+    line = "{:s}: {:d}/{:d} frames".format(state["id"], done, total)
+    if done:
+        each = seconds / done
+        line += ", {:s} a frame, about {:s} left".format(duration(each),
+                                                         duration(each * (total - done)))
+    return line
+
+
+def show_jobs(blender, out, cancel=None):
+    states = job_states(blender)
+    if cancel is not None:
+        state = next((s for s in states if s["id"] == cancel), None)
+        if state is None:
+            out("No job {:s}, there are: {:s}".format(
+                cancel, " ".join(s["id"] for s in states) or "none"), sys.stderr)
+            return 1
+        if state["state"] in ("starting", "running"):
+            open(os.path.join(jobs_dir(blender), cancel + ".json.cancel"), "w").close()
+            if state.get("pid") and pid_alive(state["pid"]):
+                with contextlib.suppress(OSError):
+                    os.kill(state["pid"], signal.SIGTERM)
+            for _ in range(50):
+                if not state.get("pid") or not pid_alive(state["pid"]):
+                    break
+                time.sleep(0.1)
+            state["state"] = "cancelled"
+            with open(os.path.join(jobs_dir(blender), cancel + ".json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(state, fh)
+        out(job_line(state))
+        return 0
+    out("\n".join(job_line(state) for state in states) or "no jobs")
+    return 0
+
+
+def wait_jobs(blender, out, job_id=None, timeout=100.0):
+    """Until the job (or all) is done, at most `timeout` seconds: under the 120 s an agent's
+    tool waits. Says how far they are."""
+    end = time.monotonic() + timeout
+    while True:
+        states = [s for s in job_states(blender) if job_id is None or s["id"] == job_id]
+        if job_id is not None and not states:
+            out("No job {:s}".format(job_id), sys.stderr)
+            return 1
+        running = [s for s in states if s["state"] in ("starting", "running")]
+        if not running or time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    out("\n".join(job_line(state) for state in states) or "no jobs")
+    return 1 if any(s["state"] == "failed" for s in states) else 0
+
+
+# -----------------------------------------------------------------------------
+# doctor: what this machine and its Blender can do
+
+# Versions of Blender the tests ran on.
+TESTED = ((5, 2), (5, 3))
+# A Blender of its own: starting a GPU context can crash one that has none.
+DOCTOR_TIMEOUT = 90.0
+DOCTOR_SCRIPT = r'''
+import json, os, sys, time
+import bpy
+
+
+def say(tag, facts):
+    print(tag + " " + json.dumps(facts), flush=True)
+
+
+facts = dict(version=bpy.app.version_string, numbers=list(bpy.app.version[:2]),
+             module=not bpy.app.binary_path, python=sys.version.split()[0],
+             ffmpeg=bool(bpy.app.build_options.codec_ffmpeg))
+try:
+    import _cycles
+    facts["oidn"] = bool(getattr(_cycles, "with_openimagedenoise", False))
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    kinds = [item.identifier for item in prefs.bl_rna.properties["compute_device_type"].enum_items
+             if item.identifier != "NONE"]
+    devices = []
+    for kind in kinds:
+        prefs.compute_device_type = kind
+        prefs.get_devices()
+        devices += [kind + " " + d.name for d in prefs.devices if d.type == kind]
+    facts["devices"] = sorted(set(devices))
+except Exception as ex:
+    facts["cycles"] = "{}: {}".format(type(ex).__name__, ex)
+kit = {"__name__": "aif_kit"}
+try:
+    for name in ("kit.py", "qc.py"):
+        with open(os.path.join(HERE, name), encoding="utf-8") as fh:
+            exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
+    facts["kit"] = len([n for n in kit if n.startswith("aif_")])
+except Exception as ex:
+    facts["kit_error"] = "{}: {}".format(type(ex).__name__, ex)
+say("AIF-DOCTOR", facts)
+
+import gpu
+began = time.time()
+try:
+    try:
+        gpu.platform.backend_type_get()
+    except Exception:
+        if hasattr(gpu, "init"):
+            gpu.init()
+        else:
+            # A Blender without gpu.init starts its GPU context with the first picture.
+            scene = bpy.context.scene
+            scene.render.engine = "BLENDER_WORKBENCH"
+            scene.render.resolution_x = scene.render.resolution_y = 8
+            bpy.ops.render.render()
+    say("AIF-GPU", dict(backend=gpu.platform.backend_type_get(),
+                        renderer=gpu.platform.renderer_get(),
+                        device=gpu.platform.device_type_get(),
+                        seconds=round(time.time() - began, 2)))
+except Exception as ex:
+    say("AIF-GPU", dict(error="{}: {}".format(type(ex).__name__, ex)))
+'''
+
+
+def probe_blender(executable, module):
+    """Facts of a Blender from a process of its own: {"blender": {...}, "gpu": {...}, "code":
+    exit code or None when it took too long, "tail": its last lines of other output}."""
+    with tempfile.TemporaryDirectory() as folder:
+        script = os.path.join(folder, "doctor.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("HERE = {!r}\n".format(HERE) + DOCTOR_SCRIPT)
+        command = [executable, script] if module else \
+            [executable, "-b", "--factory-startup", "--python", script]
+        try:
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=DOCTOR_TIMEOUT, cwd=folder)
+            text, code = done.stdout, done.returncode
+        except subprocess.TimeoutExpired as ex:
+            text, code = ex.stdout or b"", None
+        except OSError as ex:
+            return dict(error=ex.strerror or str(ex))
+    facts, rest = dict(code=code), []
+    for line in text.decode("utf-8", "replace").splitlines():
+        for tag, key in (("AIF-DOCTOR ", "blender"), ("AIF-GPU ", "gpu")):
+            if line.startswith(tag):
+                with contextlib.suppress(ValueError):
+                    facts[key] = json.loads(line[len(tag):])
+                break
+        else:
+            if line.strip():
+                rest.append(line.strip()[:160])
+    facts["tail"] = rest[-3:]
+    return facts
+
+
+def free_memory():
+    """Bytes of memory free for new programs, None where that is not known."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def doctor_facts(args, out):
+    """What doctor_lines() reads: gathered here, made up in tests."""
+    facts = dict(cores=os.cpu_count() or 1, memory=free_memory(), cwd=os.getcwd())
+    with contextlib.suppress(OSError):
+        facts["disk"] = shutil.disk_usage(facts["cwd"]).free
+    directory = session_dir()
+    facts["session"] = dict(path=directory, exists=os.path.isdir(directory))
+    if facts["session"]["exists"]:
+        # Windows has no such modes: its folders under the home are the user's own.
+        facts["session"].update(mode=os.stat(directory).st_mode & 0o777 if os.name != "nt" else
+                                0o700, writable=os.access(directory, os.W_OK))
+    executable = module = None
+    try:
+        blender = Blender(pid=args.pid, timeout=ANSWER_TIMEOUT)
+    except (RuntimeError, OSError):
+        blender = None
+    if blender is not None:
+        try:
+            facts["running"] = blender.ping()["result"]
+            facts["jobs"] = sum(1 for s in job_states(blender)
+                                if s["state"] in ("starting", "running"))
+            executable, module = blender.session.get("executable"), blender.session.get("module")
+        except (BlenderError, OSError, ValueError, KeyError):
+            pass
+        finally:
+            blender.close()
+    if args.blender or not executable:
+        executable, hint = find_blender(args.blender)
+        if executable is None:
+            facts["missing"] = hint
+            return facts
+        module = os.path.basename(executable).lower().startswith("python")
+    facts["executable"] = executable
+    out("probing {:s} (up to {:.0f} s) ...".format(executable, DOCTOR_TIMEOUT), sys.stderr)
+    facts["probe"] = probe_blender(executable, module)
+    return facts
+
+
+def gigabytes(count):
+    return "{:.1f} GB".format(count / 1024 ** 3)
+
+
+def doctor_lines(facts):
+    """[(level, name, text)], level "ok", "W" (works, but read it) or "E" (does not work)."""
+    lines = []
+    running = facts.get("running")
+    if running:
+        lines.append(("ok", "running", "Blender {}, pid {}, {} MB, {} render jobs".format(
+            running.get("blender", "?"), running.get("pid", "?"), running.get("rss_mb", "?"),
+            facts.get("jobs", 0))))
+    else:
+        lines.append(("ok", "running", "no Blender: python3 client.py start"))
+    if facts.get("missing"):
+        lines.append(("E", "blender", facts["missing"]))
+    probe = facts.get("probe")
+    if probe is not None:
+        lines += probe_lines(facts["executable"], probe, facts.get("cores", 1))
+    session = facts["session"]
+    if not session["exists"]:
+        lines.append(("ok", "session", "{:s} (made by start)".format(session["path"])))
+    elif not session.get("writable"):
+        lines.append(("E", "session", "cannot write {:s}: set BLENDER_AI_FIRST_DIR to a folder "
+                      "of yours".format(session["path"])))
+    elif session.get("mode", 0) & 0o077:
+        lines.append(("W", "session", "others can open {0:s}, it holds the key of the channel: "
+                      "chmod 700 {0:s}".format(session["path"])))
+    else:
+        lines.append(("ok", "session", "{:s}, yours alone".format(session["path"])))
+    disk = facts.get("disk")
+    if disk is not None:
+        text = "{:s} free in {:s}".format(gigabytes(disk), facts["cwd"])
+        if disk < 0.2 * 1024 ** 3:
+            lines.append(("E", "disk", text + ": no room for renders"))
+        elif disk < 2 * 1024 ** 3:
+            lines.append(("W", "disk", text + ": a 1080p frame is about 3 MB, a film of "
+                          "240 frames about 0.7 GB"))
+        else:
+            lines.append(("ok", "disk", text))
+    memory = facts.get("memory")
+    if memory is not None:
+        text = "{:s} free".format(gigabytes(memory))
+        if memory < 1024 ** 3:
+            lines.append(("W", "memory", text + ": big scenes and Cycles may be ended by the "
+                          "system; ping shows rss_mb"))
+        else:
+            lines.append(("ok", "memory", text))
+    return lines
+
+
+def probe_lines(executable, probe, cores):
+    """The lines of what the Blender at `executable` said of itself."""
+    if probe.get("error"):
+        return [("E", "blender", "{:s} could not be started: {:s}".format(
+            executable, probe["error"]))]
+    tail = " | ".join(probe.get("tail") or []) or "(no output)"
+    info = probe.get("blender")
+    if info is None:
+        if probe.get("code") is None:
+            text = "{:s} did not answer within {:.0f} s".format(executable, DOCTOR_TIMEOUT)
+        else:
+            text = "{:s} ended with code {:d}".format(executable, probe["code"])
+        return [("E", "blender", text + ": " + tail)]
+    lines = []
+    numbers = tuple(info.get("numbers", ()))
+    text = "{:s}, {:s}, Python {:s}, {:s}".format(
+        info.get("version", "?"), "bpy module" if info.get("module") else "program",
+        info.get("python", "?"), executable)
+    tested = ", ".join("{:d}.{:d}".format(*v) for v in TESTED)
+    if numbers in TESTED:
+        lines.append(("ok", "blender", text + " (tested)"))
+    elif numbers > max(TESTED):
+        lines.append(("W", "blender", text + ": newer than the tested {:s}; a helper that "
+                      "fails may meet a renamed API: api NAME".format(tested)))
+    else:
+        lines.append(("W", "blender", text + ": older than the tested {:s}; helpers may fail, "
+                      "Blender {:s} or newer is safe".format(tested, tested.split(",")[0])))
+    if info.get("kit_error"):
+        lines.append(("E", "kit", "the helpers do not load in this Blender: " +
+                      info["kit_error"]))
+    else:
+        lines.append(("ok", "kit", "kit.py and qc.py load, {} commands".format(
+            info.get("kit", "?"))))
+    if info.get("ffmpeg"):
+        lines.append(("ok", "video", "FFmpeg built in"))
+    else:
+        lines.append(("E", "video", "this Blender has no FFmpeg: video and preview cannot "
+                      "make films; render PNG frames"))
+    if info.get("cycles"):
+        lines.append(("W", "cycles", "devices not known: " + info["cycles"]))
+    else:
+        devices = info.get("devices") or []
+        lines.append(("ok", "cycles", "CPU with {:d} cores{:s}; {:s}".format(
+            cores, ", OpenImageDenoise" if info.get("oidn") else ", no denoiser",
+            "GPU: " + ", ".join(devices) if devices else "no GPU device")))
+    gpu = probe.get("gpu")
+    if gpu is None or gpu.get("error"):
+        why = gpu["error"] if gpu else ("Blender ended with code {}: {:s}".format(
+            probe.get("code"), tail) if probe.get("code") is not None else
+            "no answer within {:.0f} s".format(DOCTOR_TIMEOUT))
+        lines.append(("E", "gpu", "no GPU context ({:s}); EEVEE, Workbench, look and sheet "
+                      "need one: render_setup(..., engine=\"CYCLES\"), look --fast fails"
+                      .format(why)))
+    elif gpu.get("device") == "SOFTWARE":
+        lines.append(("W", "gpu", "software only ({:s}, {:s}): EEVEE is slow here, its first "
+                      "frame can take 30 s; Workbench, or Cycles at low samples, renders "
+                      "faster".format(gpu.get("renderer", "?"), gpu.get("backend", "?"))))
+    else:
+        lines.append(("ok", "gpu", "{:s}, {:s}".format(gpu.get("renderer", "?"),
+                                                        gpu.get("backend", "?"))))
+    return lines
+
+
+def doctor(args, out):
+    """Prints a line for each thing this machine needs, E and W say what to change."""
+    lines = doctor_lines(doctor_facts(args, out))
+    out("\n".join("{:s} {:s}: {:s}".format(*line) for line in lines))
+    return 1 if any(level == "E" for level, _name, _text in lines) else 0
+
+
+def batch_parts(text):
+    """The commands of `do`, split at the ; outside quotes: run -c "a; b" stays one command."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";")
+    lexer.whitespace_split = True
+    parts, words = [], []
+    for token in lexer:
+        if token == ";" or set(token) == {";"}:
+            parts.append(words)
+            words = []
+        else:
+            words.append(token)
+    parts.append(words)
+    return [words for words in parts if words]
+
+
+def run_batch(args, blender, out, stdin):
+    """Several commands in one call: one process, one connection. Stops at the first that fails.
+    Returns (exit code, characters of code read from files)."""
+    parser = build_parser()
+    extra = 0
+    for words in batch_parts(args.commands):
+        if words[0] in ("start", "stop", "do", "stats"):
+            out("do runs commands on the Blender that runs, not {:s}".format(words[0]),
+                sys.stderr)
+            return 1, extra
+        try:
+            sub = parser.parse_args(words)
+        except SystemExit:
+            return 2, extra
+        sub.pid = args.pid
+        out.full = getattr(sub, "full", None)
+        if sub.command == "help":
+            code, more = show_help(sub.names, out), 0
+        else:
+            try:
+                code, more = command(sub, blender, out, stdin)
+            except BlenderError as ex:
+                out(command_error(str(ex)), sys.stderr)
+                code, more = 1, 0
+        extra += more
+        if code:
+            return code, extra
+    return 0, extra
+
+
 def main(argv=None, stdin=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
-    out = Output()
+    out = Output(getattr(args, "full", None))
+    # These two bring a Blender up and end it, they work without one.
+    if args.command == "start":
+        return start_blender(args, out)
+    if args.command == "stop":
+        return stop_blender(args, out)
+    if args.command == "doctor":
+        # Without a Blender too: it is for when none starts or one crashes.
+        return doctor(args, out)
     if args.command == "help":
-        out(reference())
+        # From kit.py, so it works without a Blender. One that runs counts it in `stats`.
+        args.help_exit = show_help(args.names, out)
     try:
         blender = Blender(pid=args.pid)
     except (RuntimeError, OSError) as ex:
         if args.command == "help":
-            return 0
+            return args.help_exit
         print(ex, file=sys.stderr)
         return 2
+    blender.output_note = lambda text: out(text, sys.stderr)
     usage = Usage(blender)
     if args.command == "stats":
-        print(usage.text())
+        print(usage.text_by_command() if args.by_command else usage.text())
+        if args.reset:
+            usage.reset()
         return 0
 
     extra = 0
     try:
-        code, extra = command(args, blender, out, stdin)
+        if args.command == "do":
+            code, extra = run_batch(args, blender, out, stdin)
+        else:
+            code, extra = command(args, blender, out, stdin)
     except BlenderError as ex:
-        out(trim_error(str(ex)), sys.stderr)
+        out(command_error(str(ex)), sys.stderr)
         code = 1
     counts = dict(commands=1, written=len(COMMAND_PREFIX + shlex.join(argv)) + extra,
                   read=out.read, pictures=out.pictures, pixels=out.pixels,
                   requests=blender.requests)
-    usage.add(**counts)
+    usage.add(args.command, **counts)
     blender.close()
     return code
 
