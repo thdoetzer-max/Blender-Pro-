@@ -5,9 +5,10 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ccr-*", "claude/**"]
+    paths-ignore: ["**.md", "source-build/**"]
   pull_request:
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "source-build/**"]
   workflow_dispatch:
 
 concurrency:
