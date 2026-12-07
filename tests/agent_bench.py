@@ -31,7 +31,7 @@ from harness import ROOT, check, finish  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 # What the agent gets of this folder: the files CLAUDE.md names and the settings of the project.
-SHIPPED = ("CLAUDE.md", "client.py", "server.py", "kit.py", "qc.py", "noui.py")
+SHIPPED = ("CLAUDE.md", "client.py", "clientlib.py", "server.py", "kit.py", "qc.py", "noui.py")
 SETTINGS = os.path.join(ROOT, ".claude", "settings.json")
 NEW = 'bpy.ops.wm.read_homefile(use_factory_startup=True)'
 CHAIR = ('clear(1)\n'
@@ -258,8 +258,11 @@ def command(args, brief):
 
 
 def tally(lines):
-    """What a stream-json transcript says: the result, tool calls, commands, pictures read."""
-    result, tools, commands, pictures = {}, {}, [], 0
+    """What a stream-json transcript says: the result, tool calls, commands, pictures read.
+    With background tasks claude writes a result each time it stops, and goes on when a task
+    ends: turns and usage are per part, cost and modelUsage add up. The last result counts,
+    turns and usage of all."""
+    result, tools, commands, pictures, turns, parts = {}, {}, [], 0, 0, []
     for line in lines:
         try:
             event = json.loads(line)
@@ -269,6 +272,8 @@ def tally(lines):
             continue
         if event.get("type") == "result":
             result = event
+            turns += event.get("num_turns") or 0
+            parts.append(event.get("usage") or {})
         if event.get("type") != "assistant":
             continue
         for block in (event.get("message") or {}).get("content") or []:
@@ -290,12 +295,13 @@ def tally(lines):
             usage["cache_read"] += counted.get("cacheReadInputTokens", 0)
             usage["output"] += counted.get("outputTokens", 0)
     else:
-        counted = result.get("usage") or {}
-        usage["input"] = counted.get("input_tokens", 0)
-        usage["cache_write"] = counted.get("cache_creation_input_tokens", 0)
-        usage["cache_read"] = counted.get("cache_read_input_tokens", 0)
-        usage["output"] = counted.get("output_tokens", 0)
-    return dict(result=result, tools=tools, commands=commands, pictures=pictures, usage=usage)
+        for counted in parts:
+            usage["input"] += counted.get("input_tokens", 0)
+            usage["cache_write"] += counted.get("cache_creation_input_tokens", 0)
+            usage["cache_read"] += counted.get("cache_read_input_tokens", 0)
+            usage["output"] += counted.get("output_tokens", 0)
+    return dict(result=result, tools=tools, commands=commands, pictures=pictures, usage=usage,
+                turns=turns, parts=len(parts))
 
 
 def run_brief(args, base, environ, name, brief, setup, proofs, number_of_run):
@@ -330,7 +336,7 @@ def run_brief(args, base, environ, name, brief, setup, proofs, number_of_run):
         with open(transcript, encoding="utf-8") as fh:
             found = tally(fh)
         result = found["result"]
-        row.update(turns=result.get("num_turns", 0), cost=round(result.get("total_cost_usd", 0.0), 4),
+        row.update(turns=found["turns"], cost=round(result.get("total_cost_usd", 0.0), 4),
                    tokens=sum(found["usage"].values()), output=found["usage"]["output"],
                    fresh=sum(found["usage"].values()) - found["usage"]["cache_read"],
                    usage=found["usage"], tools=found["tools"],

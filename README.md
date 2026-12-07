@@ -20,7 +20,8 @@ Mit Claude Code: in diesem Ordner `claude` starten. `CLAUDE.md` sagt der KI, wie
 
 | Datei | Wofür |
 |---|---|
-| `client.py` | das Werkzeug der KI, ein Aufruf ist ein Schritt |
+| `client.py` | das Werkzeug der KI, ein Aufruf ist ein Schritt; nur ein Starter, damit Python den Code nicht bei jedem Aufruf neu übersetzt |
+| `clientlib.py` | der Code des Clients |
 | `server.py` | der Kanal in Blender (`blender -b --python server.py` oder `python3 server.py` mit `bpy`) |
 | `kit.py` | Hilfsfunktionen, die der Client einmal in Blender lädt |
 | `qc.py` | Qualitätsprüfung für Szene, Bilder und Video |

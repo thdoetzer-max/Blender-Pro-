@@ -102,12 +102,18 @@ def main():
             "junk", json.dumps([1]), json.dumps(dict(type="assistant", message=dict(content=[
                 dict(type="tool_use", name="Read", input=dict(file_path="out/A.PNG")),
                 dict(type="text", text="hi")]))),
-            json.dumps(dict(type="result", usage=dict(
+            json.dumps(dict(type="result", num_turns=5, total_cost_usd=0.1, usage=dict(
                 input_tokens=1, cache_creation_input_tokens=2, cache_read_input_tokens=3,
-                output_tokens=4)))])
-        check("tally: without modelUsage it counts the usage of the result, skips what is not "
-              "an event, a .PNG read is a picture",
-              found["usage"] == dict(input=1, cache_write=2, cache_read=3, output=4) and
+                output_tokens=4))),
+            json.dumps(dict(type="result", num_turns=2, total_cost_usd=0.3, usage=dict(
+                input_tokens=10, cache_creation_input_tokens=20, cache_read_input_tokens=30,
+                output_tokens=40)))])
+        check("tally: a result each time claude stops (background tasks): turns and usage of "
+              "all add up, the last result counts; without modelUsage the usage of the results; "
+              "what is not an event is skipped, a .PNG read is a picture",
+              found["usage"] == dict(input=11, cache_write=22, cache_read=33, output=44) and
+              found["turns"] == 7 and found["parts"] == 2 and
+              found["result"]["total_cost_usd"] == 0.3 and
               found["pictures"] == 1 and found["tools"] == {"Read": 1}, str(found))
 
         result = bench(blender, fake, log, "do", "--briefs", "night", "--model", "sonnet",
@@ -149,8 +155,8 @@ def main():
               str(argv))
         check("the folder of the agent holds CLAUDE.md, client.py and its files, the settings; "
               "no tests, no out/ as in a fresh clone",
-              calls and {"CLAUDE.md", "client.py", "kit.py", "qc.py", "server.py", "noui.py",
-                         ".claude"} <= set(calls[0]["files"]) and
+              calls and {"CLAUDE.md", "client.py", "clientlib.py", "kit.py", "qc.py", "server.py",
+                         "noui.py", ".claude"} <= set(calls[0]["files"]) and
               "tests" not in calls[0]["files"] and "out" not in calls[0]["files"] and
               calls[0]["claude"] == ["settings.json"],
               str(calls[:1]))
