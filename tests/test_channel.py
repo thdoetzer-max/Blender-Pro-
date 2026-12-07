@@ -20,7 +20,7 @@ sys.path.insert(0, HERE)
 from harness import blender_path, check, finish, start, stop  # noqa: E402
 import client  # noqa: E402
 
-STOPPED = "TimeoutError: the code ran longer than {:s} s and was stopped\n"
+STOPPED = "TimeoutError: stopped after {:s} s; give it more with --timeout S\n"
 
 
 def cli(*argv):
@@ -85,7 +85,8 @@ def test_timeout(session):
 
 def test_client(session):
     args = client.build_parser().parse_args(["run", "-c", "x = 1"])
-    check("run stops code after 600 s unless told otherwise", args.timeout == 600.0, args.timeout)
+    check("run stops code after 100 s unless told otherwise, before the agent's tool gives up",
+          args.timeout == 100.0, args.timeout)
 
     blender = client.Blender()
     waits = []

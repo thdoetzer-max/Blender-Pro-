@@ -34,6 +34,13 @@ Code that runs longer than ``"timeout"`` seconds is stopped with an error, so a 
 not cost the scene (no limit when it is missing or 0). With ``"kit": VERSION`` the code runs only
 when the helper kit of client.py is loaded in that version, else the error is ``KIT_MISSING``.
 
+A client that hangs up before its answer (killed by the time limit of the agent's tool, say) has its
+code stopped like a timeout, or not run at all while it still waits: nobody reads that answer, and
+the next request must not wait behind it. The next answer has a ``"note"`` that says so.
+Blender may swallow that stop in a long call into C, as a render. So helpers of the kit that make
+many such calls (a render of many frames) ask ``_cancelled()`` between them: before each step the
+server puts its own in the namespace of the kit, ``_aif["_cancelled"]``.
+
 ``"type": "ping"`` returns the state, ``"type": "reset"`` forgets the variables of the agent
 (bpy and the helper kit stay), ``"type": "quit"`` ends Blender after the answer. SIGTERM ends it
 like a quit request, also while code runs.
@@ -61,9 +68,12 @@ class _State:
         "closed",
         "home",
         "jobs",
+        "lock",
         "namespace",
+        "note",
         "port",
         "quit",
+        "running",
         "session_path",
         "socket",
         "started",
@@ -72,6 +82,7 @@ class _State:
 
     def __init__(self):
         import queue
+        import threading
         import time
 
         # Set when the channel is closed, requests are not accepted anymore.
@@ -79,10 +90,16 @@ class _State:
         # The directory Blender started in. Requests without "cwd" run there.
         self.home = None
         self.jobs = queue.Queue()
+        # For "left" and "watchdog" of a job, which a connection and the main thread both use.
+        self.lock = threading.Lock()
         self.namespace = {}
+        # One line for the next answer: the step before was stopped, its client had left.
+        self.note = ""
         self.port = 0
         # Set by a quit request or SIGTERM, Blender ends once the answer is sent.
         self.quit = False
+        # The job that runs on the main thread now, None in between.
+        self.running = None
         self.session_path = ""
         self.socket = None
         self.started = time.monotonic()
@@ -135,6 +152,12 @@ class _Timeout(BaseException):
     """
 
 
+class _ClientLeft(BaseException):
+    """
+    Stops code whose client hung up, like `_Timeout`: nobody waits for its answer anymore.
+    """
+
+
 class _Terminate(BaseException):
     """
     Raised by SIGTERM. Stops the code that runs, then Blender ends like after a quit request.
@@ -143,18 +166,19 @@ class _Terminate(BaseException):
 
 class _Watchdog:
     """
-    Raises `_Timeout` in the thread that creates it once ``seconds`` have passed,
-    unless `stop` was called before.
+    Raises `_Timeout` in the thread that creates it once ``seconds`` have passed (never for 0),
+    or the exception given to `fire` by another thread, unless `stop` was called before.
+    Only the first of them is sent.
 
     Python checks for this exception between its own instructions only. A long call into C
     (a render, a bake, ``time.sleep``) can not be interrupted, the exception arrives when that
-    call returns and Python runs again.
+    call returns and Python runs again. Code that must not wait for that asks `_cancelled`.
     """
     __slots__ = (
-        "exception",
         "fired",
         "ident",
         "lock",
+        "noticed",
         "running",
         "set_async_exc",
         "timer",
@@ -165,23 +189,32 @@ class _Watchdog:
         import threading
 
         # Prepared here, so `stop` runs as little Python as possible.
-        self.exception = ctypes.py_object(_Timeout)
         self.ident = ctypes.c_ulong(threading.get_ident())
         self.set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
         # Checking `running` and sending the exception are one step under the lock,
         # so the exception is never sent after `stop`.
         self.lock = threading.Lock()
         self.running = True
-        self.fired = False
-        self.timer = threading.Timer(seconds, self._fire)
-        self.timer.daemon = True
-        self.timer.start()
+        # The class of the exception once it was sent.
+        self.fired = None
+        # Set once the code asked `_cancelled` and learned that it has to end.
+        self.noticed = False
+        self.timer = None
+        if 0.0 < seconds < threading.TIMEOUT_MAX:
+            self.timer = threading.Timer(seconds, self.fire, (_Timeout,))
+            self.timer.daemon = True
+            self.timer.start()
 
-    def _fire(self):
+    def fire(self, exception):
+        """
+        Stop the code with the class ``exception``, from any thread. Nothing once it ended.
+        """
+        import ctypes
+
         with self.lock:
-            if self.running:
-                self.fired = True
-                self.set_async_exc(self.ident, self.exception)
+            if self.running and self.fired is None:
+                self.fired = exception
+                self.set_async_exc(self.ident, ctypes.py_object(exception))
 
     def stop(self):
         """
@@ -189,11 +222,57 @@ class _Watchdog:
         """
         with self.lock:
             self.running = False
-            if self.fired:
+            if self.fired is not None:
                 # Sent but maybe not raised yet, the code ended in between.
                 # Take it back, it must not hit Blender's own code later.
                 self.set_async_exc(self.ident, None)
-        self.timer.cancel()
+        if self.timer is not None:
+            self.timer.cancel()
+
+
+def _cancelled():
+    """
+    ``_cancelled()`` of the kit (``_aif["_cancelled"]``): True once the step that runs has to end,
+    its time is up or its client hung up. For helpers that Python can not stop half way, as a
+    render of many frames, whose stop Blender may swallow: they ask between frames and end once it
+    is True. The step then counts as stopped (timeout or client left), whatever they return or
+    raise.
+    """
+    job = _state.running if _state is not None else None
+    watchdog = job["watchdog"] if job is not None else None
+    if watchdog is None or watchdog.fired is None:
+        return False
+    watchdog.noticed = True
+    return True
+
+
+def _watch(watchdog):
+    """
+    Let `_client_left` stop the job that runs with ``watchdog``, once its client hung up.
+    """
+    job = _state.running if _state is not None else None
+    if job is None:
+        return
+    with _state.lock:
+        job["watchdog"] = watchdog
+        left = job["left"] is not None
+    if left:
+        # It hung up before its code began.
+        watchdog.fire(_ClientLeft)
+
+
+def _client_left(state, job):
+    """
+    The client of the job hung up (connection thread). Its code is stopped when it runs, it is
+    not run when it waits.
+    """
+    import time
+
+    with state.lock:
+        job["left"] = time.monotonic()
+        watchdog = job["watchdog"]
+    if watchdog is not None:
+        watchdog.fire(_ClientLeft)
 
 
 def _compile(code):
@@ -210,18 +289,24 @@ def _compile(code):
 
 def _exec(code_compiled, namespace, timeout):
     """
-    Run the code, stopped by `_Timeout` after ``timeout`` seconds (0 for no limit).
-    Returns the value of an expression.
+    Run the code, stopped by `_Timeout` after ``timeout`` seconds (0 for no limit), or by
+    `_ClientLeft` once its client hung up. Returns the value of an expression.
     """
-    import threading
-
-    if not 0.0 < timeout < threading.TIMEOUT_MAX:
-        return eval(code_compiled, namespace)
     watchdog = _Watchdog(timeout)
+    value = None
     try:
-        return eval(code_compiled, namespace)
+        _watch(watchdog)
+        value = eval(code_compiled, namespace)
+    except (Exception, _Timeout, _ClientLeft):
+        if not watchdog.noticed:
+            raise
     finally:
         watchdog.stop()
+    if watchdog.noticed:
+        # It ended early, also with an error of its own, because `_cancelled` told it to:
+        # stopped all the same. Raised here, so the trace has no other error in it.
+        raise watchdog.fired
+    return value
 
 
 def _float(number):
@@ -382,6 +467,10 @@ def _directory_leave():
 def _namespace_prepare(namespace):
     namespace.setdefault("__name__", "__ai_first__")
     namespace.setdefault("bpy", bpy)
+    # In place of the one of kit.py, which says False: the kit was loaded by a request.
+    kit = namespace.get("_aif")
+    if isinstance(kit, dict):
+        kit["_cancelled"] = _cancelled
 
 
 def _namespace_reset(namespace):
@@ -466,6 +555,7 @@ def _code_answer(code, namespace, timeout):
     log = sys.stderr
     error = ""
     time_start = time.perf_counter()
+    started = time.monotonic()
     try:
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             with warnings.catch_warnings():
@@ -477,8 +567,16 @@ def _code_answer(code, namespace, timeout):
     except _Timeout:
         # The last line would name the class of this module, say what happened instead.
         error = _trace_without_last_line() + (
-            "\nTimeoutError: the code ran longer than {:g} s and was stopped\n".format(timeout)
+            "\nTimeoutError: stopped after {:g} s; give it more with --timeout S\n".format(timeout)
         )
+    except _ClientLeft:
+        # Nobody reads this answer. The next one says what happened.
+        job = _state.running
+        left = job["left"] if job is not None and job["left"] is not None else time.monotonic()
+        _state.note = "previous step stopped: its client left after {:.0f} s".format(
+            max(0.0, left - started),
+        )
+        error = _trace_without_last_line() + "\nstopped: the client left\n"
     except _Terminate:
         error = _trace_without_last_line() + "\nBlender was ended (SIGTERM) while the code ran\n"
     except BaseException:
@@ -529,6 +627,27 @@ def _request_execute(request):
     )}
 
 
+def _job_run(state, job):
+    """
+    The answer to the job, None for code whose client hung up while it waited: it is not run.
+    """
+    request = job["request"]
+    with state.lock:
+        if job["left"] is not None and request.get("type", "exec") == "exec":
+            return None
+        state.running = job
+    try:
+        response = _request_execute(request)
+    except BaseException as ex:
+        response = {"ok": False, "error": "Internal error: {!r}".format(ex)}
+    finally:
+        state.running = None
+    if state.note and job["left"] is None:
+        response["note"] = state.note
+        state.note = ""
+    return response
+
+
 def _job_finish(job, response):
     job["response"] = response
     job["done"].set()
@@ -536,6 +655,26 @@ def _job_finish(job, response):
 
 # -----------------------------------------------------------------------------
 # Server (other threads, no access to `bpy` data here)
+
+def _hung_up(connection):
+    """
+    True once the client closed its end of the connection. What it sent is not read.
+    """
+    import socket
+
+    try:
+        connection.setblocking(False)
+        try:
+            return connection.recv(1, socket.MSG_PEEK) == b""
+        finally:
+            connection.setblocking(True)
+    except BlockingIOError:
+        # Nothing to read: it waits for its answer.
+        return False
+    except OSError:
+        # Reset by the client.
+        return True
+
 
 def _connection_handle(state, connection):
     import hmac
@@ -581,11 +720,21 @@ def _connection_handle(state, connection):
                     "response": None,
                     # Set once the answer is written (or the client is gone).
                     "sent": threading.Event(),
+                    # When the client hung up, by time.monotonic().
+                    "left": None,
+                    # Stops the code of the job while it runs.
+                    "watchdog": None,
                 }
                 state.jobs.put(job)
-                while not job["done"].wait(0.5):
+                # Done wakes this at once. In between, look every 0.1 s whether the client
+                # is still there: the agent's tool may have killed it after its time limit.
+                while not job["done"].wait(0.1):
                     if state.closed:
                         break
+                    if _hung_up(connection):
+                        _client_left(state, job)
+                        job["sent"].set()
+                        return
                 response = job["response"]
                 if response is None:
                     response = {"ok": False, "error": "The channel was closed"}
@@ -786,11 +935,8 @@ def serve():
                 job = state.jobs.get(timeout=0.5)
             except queue.Empty:
                 continue
-            try:
-                response = _request_execute(job["request"])
-            except BaseException as ex:
-                response = {"ok": False, "error": "Internal error: {!r}".format(ex)}
-            _job_finish(job, response)
+            response = _job_run(state, job)
+            _job_finish(job, response or {"ok": False, "error": "Not run, its client left"})
     except (KeyboardInterrupt, _Terminate):
         pass
     finally:

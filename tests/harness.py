@@ -7,12 +7,18 @@ The Blender is the first argument of a test, or $AIF_BLENDER, or `blender` on th
 
 Session and log files go to a temporary directory, the port is chosen freely, so the tests
 never touch a Blender that runs for real.
+
+What Blender prints goes to a file, never to a pipe that nobody reads: a full pipe would stop
+Blender at its next print. `output(process)` is the text so far; `process.stdout` reads that file
+like the pipe it was: line by line while Blender runs, `read()` all once it ended.
 """
+import atexit
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +26,9 @@ sys.path.insert(0, ROOT)
 MODULE = os.path.join(ROOT, "server.py")
 
 failures = []
+# Where the output of the Blenders of this test goes. Not their session directory: that one
+# must hold only what Blender and client.py put there.
+_outputs = []
 
 
 def check(name, condition, detail=""):
@@ -49,11 +58,77 @@ def environment(directory, **extra):
     return dict(os.environ, BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0", **extra)
 
 
+class Output:
+    """What a process prints to its file, read like a pipe: `process.stdout` of `spawn`."""
+
+    def __init__(self, path, process):
+        self.path = path
+        self.process = process
+        self.done = 0
+
+    def text(self):
+        """All it printed so far."""
+        with open(self.path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+
+    def __iter__(self):
+        """Its lines as it prints them, until it ended."""
+        with open(self.path, "rb") as fh:
+            part = b""
+            while True:
+                ended = self.process.poll() is not None
+                for line in iter(fh.readline, b""):
+                    part += line
+                    if part.endswith(b"\n"):
+                        yield part.decode("utf-8", "replace")
+                        part = b""
+                if ended:
+                    break
+                time.sleep(0.05)
+            if part:
+                yield part.decode("utf-8", "replace")
+
+    def read(self):
+        """All it printed that was not read yet, once it ended."""
+        self.process.wait()
+        with open(self.path, "rb") as fh:
+            fh.seek(self.done)
+            data = fh.read()
+        self.done += len(data)
+        return data.decode("utf-8", "replace")
+
+    def close(self):
+        pass
+
+
+def _output_file():
+    if not _outputs:
+        _outputs.append(tempfile.mkdtemp(prefix="aif-test-output-"))
+        atexit.register(shutil.rmtree, _outputs[0], True)
+    fd, path = tempfile.mkstemp(prefix="blender-", suffix=".out", dir=_outputs[0])
+    return fd, path
+
+
+def spawn(command, **options):
+    """Popen with stdout and stderr to a file, `process.stdout` reads it (`Output`)."""
+    fd, path = _output_file()
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=fd,
+                                   stderr=subprocess.STDOUT, **options)
+    finally:
+        os.close(fd)
+    process.stdout = Output(path, process)
+    return process
+
+
+def output(process):
+    """All that a process of `spawn` or `start` printed so far."""
+    return process.stdout.text()
+
+
 def start(blender, directory, timeout=120.0):
     """Start a headless Blender with its session in `directory`. Returns (process, session)."""
-    process = subprocess.Popen(headless_command(blender), stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True,
-                               env=environment(directory))
+    process = spawn(headless_command(blender), env=environment(directory))
     path = os.path.join(directory, "session-%d.json" % process.pid)
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -64,7 +139,7 @@ def start(blender, directory, timeout=120.0):
             break
         time.sleep(0.1)
     process.kill()
-    raise RuntimeError("Blender did not open the channel:\n" + (process.stdout.read() or ""))
+    raise RuntimeError("Blender did not open the channel:\n" + process.stdout.read())
 
 
 def stop(process, timeout=30.0):

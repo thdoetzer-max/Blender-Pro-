@@ -1181,8 +1181,10 @@ def aif_encode(directory, video, fps=None):
 # For the commands render, preview and scene of client.py
 
 def _cancelled():
-    """True when the agent's client has gone and a long loop should stop early."""
-    return False  # CANCEL HOOK: return the server's cancel check here once server.py has one.
+    """True when the agent's client has gone or the step's time is up: a long loop stops early.
+    server.py puts its own check in place of this one before each step; this one is for a kit
+    that runs without it."""
+    return False
 
 
 def _render_frames(frames, path):

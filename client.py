@@ -7,7 +7,7 @@ From the shell, one command per step of the agent:
     python3 client.py help                      # the helpers that `run` code can use
     python3 client.py run -c "add('cube', flat('Red', '#e8463a'), 'Box')"
     python3 client.py run scene.py
-    python3 client.py run --timeout 30 scene.py  # stopped after 30 s (600 by default, 0: never)
+    python3 client.py run --timeout 30 scene.py  # stopped after 30 s (100 by default, 0: never)
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
     python3 client.py inspect "Ball*"           # facts about objects, defaults left out
@@ -21,7 +21,7 @@ From the shell, one command per step of the agent:
     python3 client.py stats                     # what this session cost the agent so far
     python3 client.py stats --reset             # the same, then from zero
     python3 client.py checkpoint before-light   # keep the scene as it is now
-    python3 client.py restore before-light      # and go back to it
+    python3 client.py restore before-light      # and go back to it, also after a crash
     python3 client.py stop
 
 `start` takes the Blender from --blender, $BLENDER_AI_FIRST_BLENDER or `blender` on the PATH.
@@ -67,6 +67,9 @@ NO_BLENDER = "No running AI-first Blender. Start one: python3 client.py start"
 START_TIMEOUT = 120.0
 # How long a Blender that runs may take to answer `start`, or to quit.
 ANSWER_TIMEOUT = 30.0
+# Seconds `run` gives code by default. Below the 120 s that the tool of an agent usually waits
+# for a command: a step stopped by Blender says so, one whose client the tool kills says nothing.
+RUN_TIMEOUT = 100.0
 CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # The Python of Blender 5.1 and newer, older ones run 3.11. Python syntax only grows: a client on
 # this Python or a newer one rejects no code that Blender would run.
@@ -138,6 +141,11 @@ def sessions(pid=None):
             continue
     found.sort(key=lambda item: item[0], reverse=True)
     return [session for _time, session in found if isinstance(session, dict)]
+
+
+def session_key(session):
+    """Names a session in the files next to it. A process ID alone can come back."""
+    return hashlib.sha1(str(session.get("token")).encode("utf-8")).hexdigest()[:12]
 
 
 def connect(pid=None, timeout=3600.0):
@@ -273,6 +281,8 @@ class Blender:
             self.sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=timeout)
         self.stream = self.sock.makefile("rwb")
         self.requests = 0
+        # Blender's line on what became of the step before, whose client left.
+        self.output_note = lambda text: sys.stderr.write(text + "\n")
 
     def close(self):
         self.stream.close()
@@ -282,11 +292,14 @@ class Blender:
         """Seconds to wait for an answer when the code may run `limit` seconds.
 
         Never less than the code may run, plus some time for the queue.
-        0 is no limit, so no end of the wait either. None: the wait this client was made with.
+        0 is no limit, so no end of the wait either. None: the wait this client was made with,
+        so `start` and `stop` give up on a Blender that does not answer after ANSWER_TIMEOUT.
         """
         if limit == 0 or self.timeout is None:
             return None
-        return max(self.timeout, (limit or 0.0) + 60.0)
+        if limit is None:
+            return self.timeout
+        return max(self.timeout, limit + 60.0)
 
     def request(self, **request):
         request.setdefault("token", self.session["token"])
@@ -301,7 +314,10 @@ class Blender:
         line = self.stream.readline()
         if not line:
             raise BlenderError("Blender closed the connection")
-        return json.loads(line)
+        response = json.loads(line)
+        if isinstance(response, dict) and response.get("note"):
+            self.output_note(response["note"])
+        return response
 
     def ping(self):
         return self.request(type="ping")
@@ -311,7 +327,7 @@ class Blender:
 
     def key(self):
         """Names this session in the files next to it. A process ID alone can come back."""
-        return hashlib.sha1(self.session["token"].encode("utf-8")).hexdigest()[:12]
+        return session_key(self.session)
 
     def load_kit(self):
         code, version = blender_side()
@@ -517,6 +533,42 @@ def last_lines(path, count=10):
     return "\n".join(lines[-count:]) or "(no output)"
 
 
+def crash_report():
+    """One line on the newest Blender that crashed since the last start, None if none did.
+
+    A Blender that crashed (or was killed) leaves its output behind, `stop` removes it. Called
+    before a Blender starts, which could get the process ID of that one. The output is renamed,
+    so the next start does not tell it again. Only the newest is kept.
+    """
+    directory = session_dir()
+    crashed = []
+    for name in os.listdir(directory) if os.path.isdir(directory) else []:
+        match = re.match(r"blender-(\d+)\.out$", name)
+        if match and not pid_alive(int(match.group(1))):
+            path = os.path.join(directory, name)
+            with contextlib.suppress(OSError):
+                crashed.append((os.path.getmtime(path), int(match.group(1)), path))
+    if not crashed:
+        return None
+    crashed.sort()
+    for name in os.listdir(directory):
+        if re.match(r"crash-\d+\.out$", name):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(directory, name))
+    for _time, _pid, path in crashed[:-1]:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    _time, pid, path = crashed[-1]
+    kept = os.path.join(directory, "crash-{:d}.out".format(pid))
+    try:
+        os.replace(path, kept)
+    except OSError:
+        kept = path
+    names = list(old_checkpoints(""))
+    return "The last Blender crashed. {:s}Its output: {:s}".format(
+        "Checkpoints to restore: {:s}. ".format(" ".join(names)) if names else "", kept)
+
+
 def start_blender(args, out):
     """Start a headless Blender, unless one answers already. Prints its state."""
     try:
@@ -524,6 +576,7 @@ def start_blender(args, out):
     except RuntimeError:
         blender = None
     if blender is not None:
+        blender.output_note = lambda text: out(text, sys.stderr)
         try:
             out(state_line(blender.ping()["result"]))
             return 0
@@ -541,6 +594,9 @@ def start_blender(args, out):
     if path is None:
         out(hint, sys.stderr)
         return 1
+    crash = crash_report()
+    if crash:
+        out(crash, sys.stderr)
     try:
         process, output = launch(headless_command(path), session_dir())
     except OSError as ex:
@@ -600,17 +656,19 @@ def end_process(pid):
     return False
 
 
-def forget(pid, key):
+def forget(pid, key, checkpoints=True):
     """Remove the files of a Blender that was ended on purpose.
 
     Not those of one that crashed: its checkpoints are the only copy of the work then, and its
-    output says what happened.
+    output says what happened. Nor the checkpoints of one that was ended by force (`checkpoints`
+    False), for the same reason.
     """
     directory = session_dir()
     for name in ("session-{:d}.json", "blender-{:d}.out"):
         with contextlib.suppress(OSError):
             os.remove(os.path.join(directory, name.format(pid)))
-    shutil.rmtree(os.path.join(directory, "checkpoints-" + key), ignore_errors=True)
+    if checkpoints:
+        shutil.rmtree(os.path.join(directory, "checkpoints-" + key), ignore_errors=True)
     remove_leftovers(directory)
 
 
@@ -623,6 +681,8 @@ def stop_blender(args, out):
         out("No AI-first Blender running")
         return 0
     pid, key = blender.session["pid"], blender.key()
+    # On the step before, which ends with Blender anyway.
+    blender.output_note = lambda text: None
     try:
         answer = blender.request(type="quit")
     except (BlenderError, OSError, ValueError):
@@ -639,7 +699,12 @@ def stop_blender(args, out):
             out("Blender {:d} did not quit within {:.0f} s".format(pid, ANSWER_TIMEOUT),
                 sys.stderr)
             return 1
-        out("Blender {:d} did not quit within {:.0f} s and was ended".format(pid, ANSWER_TIMEOUT))
+        # Its scene is gone: the checkpoints stay, restore finds them in the next Blender.
+        kept = checkpoint_names(os.path.join(session_dir(), "checkpoints-" + key))
+        out("Blender {:d} did not quit within {:.0f} s and was ended{:s}".format(
+            pid, ANSWER_TIMEOUT, ". Its checkpoints stay: " + " ".join(kept) if kept else ""))
+        forget(pid, key, checkpoints=False)
+        return 0
     forget(pid, key)
     return 0
 
@@ -711,18 +776,51 @@ def checkpoint_names(directory):
     return [name[:-len(".blend")] for name in files]
 
 
+def old_checkpoints(key):
+    """{name: path} of the checkpoints of Blenders that are gone, oldest first; of a name the
+    newest. A Blender that crashed, or was ended by force, leaves them: the only copy of its work.
+
+    `key`: of the session that asks, its own checkpoints are not old.
+    """
+    directory = session_dir()
+    live = {"checkpoints-" + session_key(session) for session in sessions()}
+    live.add("checkpoints-" + key)
+    found = []
+    for folder in os.listdir(directory) if os.path.isdir(directory) else []:
+        if not folder.startswith("checkpoints-") or folder in live:
+            continue
+        with contextlib.suppress(OSError):
+            for name in os.listdir(os.path.join(directory, folder)):
+                path = os.path.join(directory, folder, name)
+                if name.endswith(".blend"):
+                    found.append((os.path.getmtime(path), name[:-len(".blend")], path))
+    paths = {}
+    for _time, name, path in sorted(found):
+        paths.pop(name, None)
+        paths[name] = path
+    return paths
+
+
 def checkpoint(args, blender, out):
-    """checkpoint NAME, restore NAME, or the names of the checkpoints. Returns the exit code."""
+    """checkpoint NAME, restore NAME, or the names of the checkpoints. Returns the exit code.
+
+    Those of a Blender that is gone are listed as old:NAME. restore NAME takes one of them when
+    this Blender has no NAME, so the work survives a crash.
+    """
     directory = os.path.join(session_dir(), "checkpoints-" + blender.key())
     names = checkpoint_names(directory)
+    old = old_checkpoints(blender.key())
+    listed = names + ["old:" + name for name in old]
     if args.name is None:
-        out(" ".join(names) or "no checkpoints")
+        out(" ".join(listed) or "no checkpoints")
         return 0
     path = os.path.join(directory, args.name + ".blend")
     if args.command == "restore":
         if args.name not in names:
+            path = old.get(args.name[len("old:"):] if args.name.startswith("old:") else args.name)
+        if path is None:
             out("No checkpoint {:s}, there are{:s}".format(
-                args.name, ": " + " ".join(names) if names else " none"), sys.stderr)
+                args.name, ": " + " ".join(listed) if listed else " none"), sys.stderr)
             return 1
         blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
                     "del _aif_paths, _aif_restore\n".format(args.name, path))
@@ -779,8 +877,8 @@ def build_parser():
 
     run = commands.add_parser("run", help="run Python code in Blender")
     run.add_argument("-c", "--code", help="Python code to run")
-    run.add_argument("--timeout", type=float, default=600.0, metavar="S",
-                     help="stop the code after S seconds, 0 for no limit (600)")
+    run.add_argument("--timeout", type=float, default=RUN_TIMEOUT, metavar="S",
+                     help="stop the code after S seconds, 0 for no limit (%(default)g)")
     run.add_argument("--full", action="store_true", help="do not shorten long output")
     run.add_argument("file", nargs="?", help="file with Python code, '-' or nothing for stdin")
     commands.add_parser("reset", help="forget your variables, keep bpy and the helpers")
@@ -977,6 +1075,7 @@ def main(argv=None, stdin=None):
             return 0
         print(ex, file=sys.stderr)
         return 2
+    blender.output_note = lambda text: out(text, sys.stderr)
     usage = Usage(blender)
     if args.command == "stats":
         print(usage.text())

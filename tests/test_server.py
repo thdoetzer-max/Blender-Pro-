@@ -25,11 +25,11 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from harness import (  # noqa: E402
-    blender_path, check, environment, finish, headless_command, start,
+    blender_path, check, environment, finish, headless_command, spawn, start,
 )
 import client  # noqa: E402
 
-STOPPED = "TimeoutError: the code ran longer than {:s} s and was stopped\n"
+STOPPED = "TimeoutError: stopped after {:s} s; give it more with --timeout S\n"
 PROBE = '''\
 import mathutils
 import numpy as np
@@ -84,17 +84,19 @@ def raw(session, **request):
     return json.loads(line), len(line)
 
 
-def hang_up(session, code):
-    """Send a request and close the connection at once, without reading the answer."""
-    with socket.create_connection(("127.0.0.1", session["port"]), timeout=10) as sock:
+def hang_up(session, code, read=0):
+    """Send a request and close the connection without reading the answer, at once or once
+    the first `read` bytes of it came."""
+    with socket.create_connection(("127.0.0.1", session["port"]), timeout=30) as sock:
         sock.sendall(json.dumps({"token": session["token"], "code": code}).encode("utf-8") + b"\n")
+        if read:
+            sock.recv(read)
 
 
 def launch(command, directory, cwd=None, session_dir=None, timeout=120.0):
     """Like harness.start, with a command and a working directory of its own.
     The session file is looked for in `directory`, Blender is told `session_dir`."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, cwd=cwd, env=environment(session_dir or directory))
+    process = spawn(command, cwd=cwd, env=environment(session_dir or directory))
     path = os.path.join(directory, "session-%d.json" % process.pid)
     end = time.monotonic() + timeout
     while time.monotonic() < end and process.poll() is None:
@@ -286,14 +288,14 @@ def test_ping():
 # How the channel holds up
 
 def test_hang_up(session):
-    hang_up(session, "import time\ntime.sleep(1.5)\nfinished = True")
+    hang_up(session, "import time\nfor step in range(15):\n    time.sleep(0.1)\nfinished = True")
     time_start = time.monotonic()
-    result = cli("run", "-c", "result = finished")
+    result = cli("run", "-c", "result = 'finished' in globals()")
     seconds = time.monotonic() - time_start
-    check("a client that hangs up while its step runs: the step still finishes",
-          result == (0, "true\n", "") and seconds > 1.0,
+    check("a client that hangs up while its step runs: the step is stopped, nobody waits for it",
+          result[:2] == (0, "false\n") and seconds < 1.0,
           "{:s}, {:.2f} s".format(show(result), seconds))
-    hang_up(session, "import time\ntime.sleep(0.3)\nprint('x' * 3000000)")
+    hang_up(session, "print('x' * 3000000)", read=1)
     result = cli("ping")
     check("and the next client gets its answers, also after a big one was dropped",
           result[0] == 0 and '"pid"' in result[1], show(result))
@@ -414,11 +416,11 @@ def test_sigpipe(blender, base, started):
             "sys.argv = [{0!r}]\nrunpy.run_path({0!r}, run_name='__main__')").format(command[1])]
     process, session = launch(command, directory)
     started.append(process)
-    hang_up(session, "import time\ntime.sleep(0.3)\nprint('x' * 5000000)")
+    hang_up(session, "print('x' * 5000000)", read=1)
     time.sleep(1.5)
     alive = process.poll() is None
     answer = raw(session, code="result = 7")[0] if alive else {}
-    check("a client that hangs up before a big answer does not end Blender (SIGPIPE)",
+    check("a client that hangs up during a big answer does not end Blender (SIGPIPE)",
           alive and answer.get("result") == 7, "exit {!r}".format(process.poll()))
     quit_blender(process, session)
 
