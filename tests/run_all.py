@@ -12,7 +12,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = ["test_channel.py", "test_session.py", "test_kit.py", "test_qc.py", "test_qc_more.py"]
+TESTS = ["test_channel.py", "test_server.py", "test_session.py", "test_kit.py", "test_qc.py",
+         "test_qc_more.py"]
 
 
 def main():
