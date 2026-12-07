@@ -384,7 +384,7 @@ def test_kit_missing(session):
     answer, _size = raw(session, type="pong")
     check("an unknown request type: the answer names the known ones",
           answer == {"ok": False, "error": "Unknown request type 'pong', known: exec ping "
-                                           "reset quit"}, answer)
+                                           "reset quit alive"}, answer)
 
 
 def test_latency(session):

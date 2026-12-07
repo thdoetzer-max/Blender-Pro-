@@ -78,9 +78,12 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
 
 ## Grenzen
 
-- Der Kanal ist keine Sicherheitsgrenze. Er hört nur auf `127.0.0.1`, jede Anfrage braucht das
-  Token aus `~/.blender-ai-first/session-<PID>.json` (nur für den eigenen Benutzer lesbar).
-  Wer das Token hat, führt beliebigen Code als dieser Benutzer aus.
+- Der Kanal ist keine Sicherheitsgrenze. Er ist ein Unix-Socket im Sitzungsordner (nur für den
+  eigenen Benutzer, unter Windows `127.0.0.1`), jede Anfrage braucht das Token aus
+  `~/.blender-ai-first/session-<PID>.json` (ebenso nur für ihn lesbar). Wer das Token hat,
+  führt beliebigen Code als dieser Benutzer aus. `start --sandbox` sperrt dem Code der KI
+  Programme, Netz, Signale und `ctypes` (ein Audit-Hook): ein Riegel gegen Versehen, keine
+  Grenze gegen Absicht.
 - Lange C-Aufrufe (Rendern, Backen) lassen sich vom Timeout nicht unterbrechen.
 - Die Qualitätsprüfung findet kaputte Bilder, keine hässlichen.
 - Windows und macOS laufen in der CI (`.github/workflows/tests.yml`, GitHub Actions, bpy 5.3),

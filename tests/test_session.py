@@ -198,8 +198,10 @@ def test_stop(directory, pid):
     blender = client.Blender(pid=pid)
     key = blender.key()
     blender.close()
+    # Next to each: how far the history was then (NAME.steps), for restore.
     check("the checkpoints are kept next to the session",
-          files(os.path.join(directory, "checkpoints-" + key), "") == ["base.blend", "empty.blend"])
+          sorted(name for name in os.listdir(os.path.join(directory, "checkpoints-" + key))
+                 if name.endswith(".blend")) == ["base.blend", "empty.blend"])
     code, text = cli("stop")
     check("stop ends Blender and prints nothing", code == 0 and text == "", text.strip())
     check("its process is gone", not client.pid_alive(pid))

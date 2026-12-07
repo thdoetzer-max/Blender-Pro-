@@ -359,7 +359,8 @@ def test_forced_stop(blender, directory, started):
     check("stop that has to end a stuck Blender keeps its checkpoints and says so",
           result == (0, "Blender %d did not quit within 2 s and was ended. Its checkpoints "
                         "stay: kept\n" % pid, "") and not client.pid_alive(pid) and len(key) == 1
-          and os.listdir(os.path.join(directory, key[0])) == ["kept.blend"],
+          and [name for name in os.listdir(os.path.join(directory, key[0]))
+               if name.endswith(".blend")] == ["kept.blend"],
           show(result) + " " + " ".join(os.listdir(directory)))
     _pid, code, out, err = start_pid(blender, started)
     result = cli("restore", "kept")
