@@ -57,7 +57,7 @@ engine = types.SimpleNamespace(enum_items=[listed])
 settings = types.SimpleNamespace(bl_rna=types.SimpleNamespace(properties={"engine": engine}))
 _aif["bpy"] = Wrap(real, types=Wrap(real.types, RenderSettings=settings))
 try:
-    result = [render_setup(320, 180, engine="WORKBENCH"), render_setup(320, 180)]
+    result = [render_setup(320, 180, engine="WORKBENCH"), render_setup(320, 180, engine="EEVEE")]
 finally:
     _aif["bpy"] = real
 '''

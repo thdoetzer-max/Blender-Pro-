@@ -828,6 +828,17 @@ def qc_scene():
         found.append(["E", "odd-size", "the render size {:d}x{:d} is odd, the H.264 video fails "
                       "after every frame is rendered: use even sizes".format(*picture)])
 
+    if scene.render.engine == 'CYCLES':
+        used = {slot.material for ob in objects for slot in ob.material_slots
+                if slot.material is not None}
+        toon = sorted(mat.name for mat in used if mat.node_tree is not None and any(
+            node.bl_idname == "ShaderNodeShaderToRGB" for node in mat.node_tree.nodes))
+        if toon:
+            found.append(["E", "toon-cycles", "toon materials lose their two tones in Cycles (no "
+                          "Shader to RGB there): {:s}; render_setup(..., engine=\"EEVEE\")".format(
+                              ", ".join(toon[:4]) + (" +{:d} more".format(len(toon) - 4)
+                                                     if len(toon) > 4 else ""))])
+
     seen, sized, inside = set(), set(), set()
     # (camera, object name) -> {frame: in view}, name -> places in the world,
     # name -> [(share outside the picture, width, height)] for the frames that show it

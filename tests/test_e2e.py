@@ -8,11 +8,12 @@ shell. This test never imports client.py. The commands run in a work folder of t
 the port is chosen freely (BLENDER_AI_FIRST_PORT=0): a Blender that runs for real, or one of
 another test, is never touched. --keep leaves the work folder there and prints its path.
 
-The film: 8 frames, a red ball rolls towards a blue box on a green ground, lit by a sun. Built
-with the helpers of `help` only. Rendered with CYCLES at 8 samples: the toon and pbr materials and
-the sun are rendered for real, at about 0.1 s a frame of 320x180 here. WORKBENCH shows display
-colors only, so `look` would be the picture of `look --fast` and a broken material or light would
-go unnoticed; EEVEE costs 3 to 25 s a frame on the machines this runs on.
+The film: 8 frames, a red ball rolls towards a blue box on a green ground, lit by a sun. Built with
+the helpers of `help` only. Rendered with CYCLES at 8 samples: the flat and pbr materials and the
+sun are rendered for real, at about 0.1 s a frame of 320x180 here (toon needs EEVEE: check says
+so). WORKBENCH shows display colors only, so `look` would be the picture of `look --fast` and a
+broken material or light would go unnoticed; EEVEE costs 3 to 25 s a frame on the machines this
+runs on.
 
 `stats` has to agree with what the agent really wrote and read, and stay under limits: a change
 that makes the agent read or look at more fails here. The limits are explained where they are set.
@@ -69,7 +70,7 @@ NEW_SCENE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 SETUP = "render_setup({:d}, {:d}, samples=8, engine='CYCLES')\nworld('#1d2b3a')".format(
     WIDTH, HEIGHT)
 STEP = '''\
-ground = add("plane", toon("Grass", "#6abe5a", "#3f7a3a"), "Ground", size=30)
+ground = add("plane", flat("Grass", "#6abe5a"), "Ground", size=30)
 ball = add("sphere", pbr("Red", "#e8463a", roughness=0.4), "Ball", loc=(-3, 0, 1), smooth=True)
 box = add("cube", flat("Blue", "#3a6ee8"), "Box", loc=(2.5, 0, 0.75), scale=(0.75, 0.75, 0.75))
 key(ball, 1, location=(-3, 0, 1))
@@ -351,7 +352,7 @@ def build(agent):
     with open(os.path.join(agent.work, "out", "step.py"), "w", encoding="utf-8") as fh:
         fh.write(STEP)
     answer = agent("run", "out/step.py")
-    check("build step 2 from a file, run out/step.py: toon, pbr, flat, add, key, camera, exit 0, "
+    check("build step 2 from a file, run out/step.py: pbr, flat, add, key, camera, exit 0, "
           "one line on what it added", answer.code == 0 and not answer.out and answer.err ==
           "+ Ball, Box, Camera, Camera Target +1 more; + material Blue, Grass, Red\n",
           answer.short())

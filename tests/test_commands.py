@@ -158,7 +158,7 @@ def test_scene():
     code, text = cli("scene")
     lines = text.splitlines()
     check("scene says the frames and the frame rate once",
-          code == 0 and lines[0].startswith("frames 1-8 at 24 fps, now 1; render 320x180 eevee") and
+          code == 0 and lines[0].startswith("frames 1-8 at 24 fps, now 1; render 320x180 ") and
           text.count("fps") == 1, lines[0] if lines else text)
     check("and which objects are animated, with the frames of their keys, where they are now",
           "Ball mesh at (2.5, 0, 1) animated 1-8\n" in text and

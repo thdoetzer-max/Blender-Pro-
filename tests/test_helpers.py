@@ -353,9 +353,11 @@ def test_render_setup():
         os.path.abspath("cycles.jpg")))
     check("and look renders with it", code == 0 and text == "cycles.jpg 160x90\n" and
           isinstance(lit, float) and lit > 0.1, "%s, mean %s" % (text.strip(), lit))
-    engines = get('result = [render_setup(320, 180, engine="workbench"), render_setup(320, 180)]')
-    check("WORKBENCH works too, EEVEE stays the default",
-          engines == ["BLENDER_WORKBENCH", "BLENDER_EEVEE"], str(engines))
+    engines = get('result = [render_setup(320, 180, engine="workbench"), render_setup(320, 180, '
+                  'engine="EEVEE"), render_setup(320, 180), render_setup(320, 180, engine="AUTO")]')
+    check("WORKBENCH and EEVEE work too; the default is AUTO (Cycles without a real GPU)",
+          engines[:2] == ["BLENDER_WORKBENCH", "BLENDER_EEVEE"] and engines[2] == engines[3] and
+          engines[2] in ("CYCLES", "BLENDER_EEVEE"), str(engines))
     code, text = error('render_setup(320, 180, engine="luxcore")')
     check("an unknown engine is one short line", code == 1 and text.splitlines()[-1] ==
           "ValueError: no engine 'luxcore', use EEVEE, CYCLES, WORKBENCH or AUTO",

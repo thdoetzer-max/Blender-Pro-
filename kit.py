@@ -35,7 +35,7 @@ is yours (back: key = _aif["key"]).
   world(color, strength=1)   background color
   camera(loc, target, lens=35)   scene camera, looks at target; frame() moves it to fit all
   key(ob, frame, location=(0,0,2), rot_z=90, interp="LINEAR")   set values, keyframe them
-  render_setup(width, height, samples=32, engine="EEVEE")   or CYCLES, WORKBENCH, AUTO (by GPU)
+  render_setup(width, height, samples=32, engine="AUTO")   AUTO: EEVEE on a GPU, else CYCLES
 `check` prints problems only: fix every E, W is a hint.
 ## session: the Blender, your code, files
   start [--blender PATH]   a headless Blender, unless one runs; prints its state
@@ -220,10 +220,10 @@ A texture again into the same input replaces the one before.
   bake()   compute every simulation over the frames and keep it; run again after changes
 Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake() first.
 ## render: settings and output
-  render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
-      engine: EEVEE, CYCLES (CPU, denoised), WORKBENCH or AUTO (EEVEE on a real GPU, else
-    Cycles); sizes rounded up to even (video);
-      flat_colors: no tone mapping, the colors as chosen
+  render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO")
+      engine: AUTO (EEVEE on a real GPU, else Cycles: EEVEE on a software GPU takes 3 to 30
+      s a frame), EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even
+      (video); flat_colors: no tone mapping, the colors as chosen
   render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]]   the
       frames as DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the
       frames without a file; --estimate: how long it would take, from one small frame;
@@ -349,7 +349,13 @@ def material(name):
 
 
 def toon(name, base, shadow, split=0.35):
-    """Two flat colors: lit and shadow. Diffuse light is turned into a hard step."""
+    """Two flat colors: lit and shadow. Diffuse light is turned into a hard step. EEVEE only
+    (Shader to RGB): a scene whose engine AUTO set to Cycles moves to EEVEE."""
+    scene = bpy.context.scene
+    if scene.render.engine == 'CYCLES' and scene.get("aif_engine_auto"):
+        _engine(scene, "EEVEE", scene.eevee.taa_render_samples)
+        scene["aif_engine_auto"] = True
+        print("toon(): the scene renders with EEVEE now, Cycles has no toon shading")
     mat, tree = material(name)
     diffuse = tree.nodes.new("ShaderNodeBsdfDiffuse")
     diffuse.inputs["Color"].default_value = (1, 1, 1, 1)
@@ -1075,6 +1081,8 @@ def _engine(scene, engine, samples):
     """Set the render engine: EEVEE, CYCLES or WORKBENCH (BLENDER_EEVEE and the like work too);
     AUTO: EEVEE on a real GPU, else Cycles."""
     name = engine.upper().replace("BLENDER_", "").replace("_NEXT", "")
+    # Kept: toon() moves a scene whose engine AUTO chose to EEVEE, one chosen by name it leaves.
+    scene["aif_engine_auto"] = name == "AUTO"
     if name == "AUTO":
         name = _auto_engine()
     # The engines are tried by name. The list of the property is no help: Blender fills it by a
@@ -1098,7 +1106,7 @@ def _engine(scene, engine, samples):
         scene.cycles.use_denoising = bool(getattr(_cycles, "with_openimagedenoise", False))
 
 
-def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE"):
+def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO"):
     scene = bpy.context.scene
     _engine(scene, engine, samples)
     # Even: H.264 takes no odd width or height, and the frames are rendered before the video.
@@ -3693,8 +3701,19 @@ def _gpu_device():
 
 def _auto_engine():
     """EEVEE where a real GPU draws; Cycles on the CPU where only a software one (llvmpipe) or
-    none does: EEVEE takes 3 to 30 s a frame there, Cycles at low samples well under one."""
+    none does: EEVEE takes 3 to 30 s a frame there, Cycles at low samples well under one. EEVEE
+    too where toon materials are: Cycles has no Shader to RGB, they would lose their two tones."""
+    if _toon_materials():
+        return "EEVEE"
     return "CYCLES" if _gpu_device() in (None, "SOFTWARE") else "EEVEE"
+
+
+def _toon_materials():
+    """Names of the materials objects use that need EEVEE (Shader to RGB: toon())."""
+    used = {slot.material for ob in bpy.data.objects for slot in ob.material_slots
+            if slot.material is not None}
+    return sorted(mat.name for mat in used if mat.node_tree is not None and any(
+        node.bl_idname == "ShaderNodeShaderToRGB" for node in mat.node_tree.nodes))
 
 
 def aif_pick(x, y, width=480, frame=None):

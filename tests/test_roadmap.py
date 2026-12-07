@@ -135,6 +135,28 @@ def test_auto_engine():
     code, text = cli("run", "--quiet", "-c", 'render_setup(64, 36, engine="fast")')
     check("an unknown engine names AUTO among them", code == 1 and
           "use EEVEE, CYCLES, WORKBENCH or AUTO" in text, text.strip()[-120:])
+    soft = ('real = _aif["_gpu_device"]\n_aif["_gpu_device"] = lambda: "SOFTWARE"\ntry:\n'
+            '{}\nfinally:\n    _aif["_gpu_device"] = real')
+    new_scene(1)
+    code, text = cli("run", "-c", soft.format(
+        '    result = [render_setup(64, 36)]\n'
+        '    add("sphere", toon("Toon", "#e63946", "#7b1e26"), "Ball")\n'
+        '    result.append(bpy.context.scene.render.engine)'))
+    check("AUTO is the default; toon() moves a scene AUTO set to Cycles to EEVEE (Cycles has no "
+          "Shader to RGB, toon would lose its two tones), and says so",
+          code == 0 and text.startswith("toon(): the scene renders with EEVEE now, Cycles has no "
+                                        "toon shading\n[\"CYCLES\",\"BLENDER_EEVEE\"]"), text)
+    found = get(soft.format('    result = render_setup(64, 36)'))
+    check("AUTO takes EEVEE where toon materials are in use already", found == "BLENDER_EEVEE",
+          str(found))
+    found = get('render_setup(64, 36, engine="CYCLES")\ntoon("Toon", "#e63946", "#7b1e26")\n'
+                'result = bpy.context.scene.render.engine')
+    code, text = cli("check")
+    check("an engine chosen by name stays; check says toon loses its tones in Cycles: E",
+          found == "CYCLES" and code == 1 and "E toon-cycles: toon materials lose their two "
+          "tones in Cycles (no Shader to RGB there): Toon; render_setup(..., engine=\"EEVEE\")"
+          in text, text)
+    new_scene(8)
     get(SCENE)
 
 
