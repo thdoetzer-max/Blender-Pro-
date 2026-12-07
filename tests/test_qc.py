@@ -151,10 +151,10 @@ def test_client(directory):
     text = client.cap("a" * 5000)
     check("long output is cut to its start and end", len(text) < 1700 and "3500 characters" in text)
 
-    code, text = cli("run", "-c", "x = 1\nadd('torus', None)")
+    code, text = cli("run", "-c", "x = 1\nadd('teapot', None)")
     check("a mistake in the code comes back short, with the line of the agent",
-          code == 1 and re.fullmatch(
-              r"line 2 of your code\nline \d+ of kit\.py in add\nKeyError: 'torus'\n", text),
+          code == 1 and re.fullmatch(r"line 2 of your code\nline \d+ of kit\.py in add\n"
+                                     r"ValueError: no kind 'teapot', kinds: [a-z ]+\n", text),
           text.strip().replace("\n", " | "))
     run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_scene = 7")
     code, text = cli("run", "-c",

@@ -5,27 +5,47 @@ in. So a variable of the agent with the name of a helper (`col`, `key`, `camera`
 one helper and breaks nothing else. REFERENCE below is what the
 agent has to read to use them (`client.py help`). Keep it short: it is the price of the kit in
 every session. Only general helpers belong here, nothing that is made for one scene.
+
+An agent often runs a step again after an error. So a helper that is given a name that exists
+replaces or rebuilds what has it, and the scene does not fill up with copies (Box.001).
 """
 
 REFERENCE = """\
 Code sent with `client.py run` already has bpy, math, random, Vector and these helpers.
-Colors are sRGB hex strings. rot= is in degrees, all else is as in bpy (radians).
+Colors: "#rrggbb", "#rgb" or (r, g, b) 0-1, all sRGB. rot= is in degrees, all else as in bpy.
 A helper name you assign to is your variable from then on (back with name = _aif["name"]),
-the other helpers keep working.
-  clear(frames=1, fps=24)      remove all objects, set the frame range
+the other helpers keep working. A name that exists is replaced, a material rebuilt in
+place: steps can run again.
+  clear(frames=1, fps=24)      remove all objects and unused data, set the frame range
+  col(color)                   linear (r, g, b) for bpy
   toon(name, base, shadow, split=0.35)   material with two flat colors, needs a light
   flat(name, color, strength=1)          material with one unlit color
   gradient(name, [(pos, color), ...], axis="Y")   unlit gradient across the object
+  pbr(name, color, roughness=0.5, metallic=0, emission=None, strength=1)   lit material
   ink(ob, width=0.03)          dark outline around a mesh object
   add(kind, mat, name=None, loc=(0,0,0), rot=(0,0,0), scale=None, smooth=None,
       ink_width=None, shadow=None, **op)   new mesh object; kind: plane cube circle sphere
-      ico cylinder cone; **op goes to the mesh operator (size=, radius=, vertices=, depth=)
-  light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), **data)   kind: SUN POINT SPOT AREA
+      ico cylinder cone torus monkey grid; smooth: True, False or degrees, sharper edges stay
+      (cylinder, cone: 30); **op goes to the mesh operator (size=, radius=, vertices=, depth=)
+  text(body, mat, name=None, loc=(0,0,0), rot=(90,0,0), size=1, extrude=0.05,
+      align="CENTER")          3D text centered on loc, read from -Y
+  light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), color=None, target=None, **data)
+      kind: SUN POINT SPOT AREA; target=(x,y,z) aims it
   world(color, strength=1)     background color
-  key(ob, frame, *paths, **values)   set values and keyframe them: key(ob, 24, location=(0,0,2))
-  camera(loc, target, lens=35) camera that keeps looking at the point target
-  render_setup(width, height, fps=24, samples=32, flat_colors=True)
+  key(ob, frame, *paths, interp="LINEAR", **values)   set values and keyframe them:
+      key(ob, 24, location=(0,0,2)); also energy=, lens= of ob.data, strength=, color= of
+      a material or world; interp until the next key: BEZIER EASE_IN EASE_OUT CONSTANT ...
+  camera(loc, target, lens=35, ortho=None, name="Camera")  looks at target; ortho: scale
+  cut(frame, cam)              cam is the scene camera from frame on
+  render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
+      engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH
   frame(objects=None, cam=None, margin=0.1)  dolly camera to fit them; None: all but big planes
+  parent(child, parent)        child keeps its place; parent None: unparent
+  delete(pattern)              remove objects matching ("Tree*") and their unused data; count
+  scatter(ob, count, area=(-5,5,-5,5), seed=0, scale=(0.8,1.2), rot_z=True, z=None)
+      ob and count-1 linked copies at random in area (x0, x1, y0, y1); returns them
+  ring(ob, count, radius, center=(0,0), face=True)   the same on a circle, turned along it
+  modifier(ob, kind, name=None, **settings)   add or set: modifier(ob, "BEVEL", width=0.1)
 Set `result = ...` to get a value back, print() works too.
 Other commands: start | stop | scene | inspect NAME | look FILE [--frame N] [--fast] |
 render DIR | video DIR FILE | sheet DIR FILE | check [DIR] [--video FILE] | save FILE |
@@ -36,18 +56,33 @@ check prints only problems: E must be fixed, W is a hint.
 import contextlib
 import math
 import os
-import random  # noqa: F401, for the code of the agent
+import random
+import re
 
 import bpy
-from mathutils import Vector  # noqa: F401, for the code of the agent
+from mathutils import Matrix, Vector
 
 
-def col(text):
-    """sRGB hex color to linear RGB."""
+def col(color):
+    """sRGB color to linear RGB: "#rrggbb", "#rgb" (# may be left out) or (r, g, b) from 0 to 1."""
     def lin(c):
         return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-    text = text.lstrip("#")
-    return tuple(lin(int(text[i:i + 2], 16) / 255.0) for i in (0, 2, 4))
+    if isinstance(color, str):
+        match = re.fullmatch(r"#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})", color.strip())
+        if not match:
+            raise ValueError("bad color {!r}, use '#rrggbb'".format(color))
+        text = match.group(1)
+        if len(text) == 3:
+            text = "".join(c * 2 for c in text)
+        return tuple(lin(int(text[i:i + 2], 16) / 255.0) for i in (0, 2, 4))
+    try:
+        rgb = [float(c) for c in color][:3]
+    except (TypeError, ValueError):
+        rgb = []
+    # Colors from 0 to 255 are a common slip, they would all come out white.
+    if len(rgb) != 3 or not all(0.0 <= c <= 1.0 for c in rgb):
+        raise ValueError("bad color {!r}, use (r, g, b) from 0 to 1 or '#rrggbb'".format(color))
+    return tuple(lin(c) for c in rgb)
 
 
 def _nodes(owner):
@@ -58,7 +93,9 @@ def _nodes(owner):
 
 
 def material(name):
-    mat = bpy.data.materials.new(name)
+    """A material with an empty node tree. The material of that name is reused if there is one:
+    the objects that have it keep it, and a step that runs again makes no Name.001."""
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     tree = _nodes(mat)
     tree.nodes.clear()
     return mat, tree
@@ -121,12 +158,31 @@ def gradient(name, stops, axis="Y"):
     return mat
 
 
+def pbr(name, color, roughness=0.5, metallic=0.0, emission=None, strength=1.0):
+    """A lit material (Principled BSDF), optionally glowing in the color `emission`."""
+    mat, tree = material(name)
+    bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (*col(color), 1)
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = metallic
+    if emission is not None:
+        bsdf.inputs["Emission Color"].default_value = (*col(emission), 1)
+        bsdf.inputs["Emission Strength"].default_value = strength
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(bsdf.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(color), 1)
+    mat.roughness = roughness
+    mat.metallic = metallic
+    return mat
+
+
 def _radians(angles):
     return tuple(math.radians(a) for a in angles)
 
 
 def ink(ob, width=0.03):
-    """Ink outline: a second, slightly larger hull that is only visible from the inside."""
+    """Ink outline: a second, slightly larger hull that is only visible from the inside. An
+    outline the object has already gets the new width, a second one would only cost time."""
     mat = bpy.data.materials.get("Ink")
     if mat is None:
         mat = flat("Ink", "#1c1626")
@@ -134,41 +190,98 @@ def ink(ob, width=0.03):
         # For shadows too. Otherwise the hull shades the object it surrounds, and the object
         # shows nothing but its shadow color.
         mat.use_backface_culling_shadow = True
-    ob.data.materials.append(mat)
-    mod = ob.modifiers.new("Ink", 'SOLIDIFY')
+    materials = ob.data.materials
+    if mat.name not in [m.name for m in materials if m]:
+        materials.append(mat)
+    mod = ob.modifiers.get("Ink") or ob.modifiers.new("Ink", 'SOLIDIFY')
     mod.thickness = width
     mod.offset = 1.0
     mod.use_flip_normals = True
     mod.use_rim = False
-    mod.material_offset = len(ob.data.materials) - 1
+    mod.material_offset = [m.name if m else "" for m in materials].index(mat.name)
     ob.visible_shadow = True
     return ob
+
+
+def _remove(objects):
+    """Remove the objects, then their data (mesh, curve, light, camera) that no object uses now."""
+    data = list(dict.fromkeys(ob.data for ob in objects if ob.data is not None))
+    # In one go: one by one, every removal looks through the whole file (1 s for 2000).
+    bpy.data.batch_remove(objects)
+    bpy.data.batch_remove([d for d in data if d.users == 0])
+
+
+def _replace(name, ob):
+    """Give the new object `ob` the name. An object that has the name already is removed, and
+    what pointed to it (a child, a constraint, the scene camera) points to `ob` instead."""
+    old = bpy.data.objects.get(name)
+    if old is not None and old != ob:
+        # `ob` takes the place of the old object in its collections, not a second one there.
+        homes = list(ob.users_collection)
+        for collection in homes:
+            collection.objects.unlink(ob)
+        old.user_remap(ob)
+        if not ob.users_collection:
+            for collection in homes:
+                collection.objects.link(ob)
+        _remove([old])
+    ob.name = name
+    _name_data(ob)
+    return ob
+
+
+def _name_data(ob):
+    """Name the data after the object, unless other objects share it."""
+    if ob.data is not None and ob.data.users == 1:
+        ob.data.name = ob.name
+
+
+def _smooth(mesh, smooth):
+    """True: smooth faces, False: flat ones, a number: smooth, but edges between faces at a
+    larger angle (degrees) stay sharp, like the rims of a cylinder."""
+    if smooth is False or smooth is None:
+        mesh.shade_flat()
+        return
+    mesh.shade_smooth()
+    if smooth is True:
+        return
+    if hasattr(mesh, "set_sharp_from_angle"):
+        mesh.set_sharp_from_angle(angle=math.radians(smooth))
+    else:
+        # Blender 4.0 and older.
+        mesh.use_auto_smooth = True
+        mesh.auto_smooth_angle = math.radians(smooth)
 
 
 def finish(mat, smooth=True, name=None):
     """Give the object that an operator just added its material and name."""
     ob = bpy.context.active_object
     ob.data.materials.append(mat)
-    if smooth:
-        ob.data.shade_smooth()
+    _smooth(ob.data, smooth)
     if name:
-        ob.name = name
+        _replace(name, ob)
     return ob
 
 
+# Kind: mesh operator, smooth by default (an angle: edges sharper than that stay sharp).
 _ADD = {
     "plane": ("primitive_plane_add", False),
     "cube": ("primitive_cube_add", False),
     "circle": ("primitive_circle_add", False),
     "sphere": ("primitive_uv_sphere_add", True),
     "ico": ("primitive_ico_sphere_add", True),
-    "cylinder": ("primitive_cylinder_add", True),
-    "cone": ("primitive_cone_add", True),
+    "cylinder": ("primitive_cylinder_add", 30),
+    "cone": ("primitive_cone_add", 30),
+    "torus": ("primitive_torus_add", True),
+    "monkey": ("primitive_monkey_add", True),
+    "grid": ("primitive_grid_add", False),
 }
 
 
 def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=None,
         ink_width=None, shadow=None, **op):
+    if kind not in _ADD:
+        raise ValueError("no kind {!r}, kinds: {:s}".format(kind, " ".join(_ADD)))
     operator, smooth_default = _ADD[kind]
     getattr(bpy.ops.mesh, operator)(location=loc, rotation=_radians(rot), **op)
     ob = finish(mat, smooth_default if smooth is None else smooth, name)
@@ -181,21 +294,119 @@ def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=N
     return ob
 
 
-def key(ob, frame, *paths, **values):
-    """Keyframe the given paths as they are, and the given values after setting them."""
-    for path in paths:
-        ob.keyframe_insert(path, frame=frame)
-    for path, value in values.items():
-        setattr(ob, path, value)
-        ob.keyframe_insert(path, frame=frame)
+def text(body, mat, name=None, loc=(0, 0, 0), rot=(90, 0, 0), size=1.0, extrude=0.05,
+         align="CENTER"):
+    """3D text. Standing up by default, so that a camera on the -Y side can read it."""
+    data = bpy.data.curves.new(name or "Text", 'FONT')
+    data.body = body
+    data.size = size
+    data.extrude = extrude
+    data.align_x = align.upper()
+    data.align_y = 'CENTER'
+    data.materials.append(mat)
+    ob = bpy.data.objects.new(name or "Text", data)
+    bpy.context.collection.objects.link(ob)
+    if name:
+        _replace(name, ob)
+    ob.location = loc
+    ob.rotation_euler = _radians(rot)
     return ob
 
 
-def light(kind, name, energy, loc=(0, 0, 0), rot=(0, 0, 0), **data):
-    bpy.ops.object.light_add(type=kind, location=loc, rotation=_radians(rot))
-    ob = bpy.context.active_object
-    ob.name = name
+def _fcurves(data):
+    """The F-curves of the action of an ID. Blender 4.4 and newer keep them per slot."""
+    anim = data.animation_data
+    if not anim or not anim.action:
+        return ()
+    if not hasattr(anim, "action_slot"):
+        return anim.action.fcurves
+    from bpy_extras import anim_utils
+    bag = anim_utils.action_get_channelbag_for_slot(anim.action, anim.action_slot)
+    return bag.fcurves if bag else ()
+
+
+def _socket(tree, name):
+    """The open input `name` of the shader of a material or world: "strength" is the Strength
+    of an Emission or the Emission Strength of a Principled BSDF, "color" its (Base) Color."""
+    label = name.replace("_", " ").lower()
+    for node in tree.nodes:
+        if node.type in {'EMISSION', 'BSDF_PRINCIPLED', 'BACKGROUND'}:
+            for socket in node.inputs:
+                if not socket.is_linked and socket.name.lower() in (
+                        label, "base " + label, "emission " + label):
+                    return socket
+    return None
+
+
+def _property(owner, name):
+    """(owner, name) of what key() sets: an input of a material or world, a property of the
+    data of an object (energy of a light, lens of a camera), or else of the owner itself."""
+    tree = getattr(owner, "node_tree", None)
+    if tree is not None and isinstance(owner, (bpy.types.Material, bpy.types.World)):
+        socket = _socket(tree, name)
+        if socket is not None:
+            return socket, "default_value"
+    data = owner.data if isinstance(owner, bpy.types.Object) else None
+    if data is not None and name in data.bl_rna.properties:
+        return data, name
+    return owner, name
+
+
+# Easing of the interpolation, for the names that are not one of Blender.
+_EASE = {"EASE_IN": ("SINE", 'EASE_IN'), "EASE_OUT": ("SINE", 'EASE_OUT')}
+
+
+def _interpolate(owner, name, frame, interp):
+    """Set the interpolation of the keys at that frame, from them to the next key."""
+    kind, easing = _EASE.get(interp, (interp, 'AUTO'))
+    path = owner.path_from_id(name)
+    for curve in _fcurves(owner.id_data):
+        if curve.data_path != path:
+            continue
+        # Keys are sorted by frame and mostly made in order: from the end it is a short way.
+        for point in reversed(curve.keyframe_points):
+            if point.co.x < frame - 0.01:
+                break
+            if point.co.x < frame + 0.01:
+                point.interpolation = kind
+                point.easing = easing
+
+
+def key(ob, frame, *paths, interp="LINEAR", **values):
+    """Keyframe the given paths as they are, and the given values after setting them.
+
+    Blender 5 gives keys made from Python a Bezier curve, whatever the preferences say, so the
+    interpolation is always set here."""
+    interp = (interp or "LINEAR").upper()
+    kinds = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items.keys()
+    if interp not in kinds and interp not in _EASE:
+        raise ValueError("no interp {!r}, use LINEAR, BEZIER, EASE_IN, EASE_OUT, CONSTANT, "
+                         "BOUNCE ...".format(interp))
+    targets = [_property(ob, path) for path in paths]
+    for path, value in values.items():
+        owner, name = _property(ob, path)
+        current = getattr(owner, name)
+        if isinstance(value, str) and not isinstance(current, str):
+            # A color, for a property of 3 values (light) or 4 (node input).
+            value = (*col(value), 1.0)[:len(current)]
+        setattr(owner, name, value)
+        targets.append((owner, name))
+    for owner, name in targets:
+        owner.keyframe_insert(name, frame=frame)
+        _interpolate(owner, name, frame, interp)
+    return ob
+
+
+def light(kind, name, energy, loc=(0, 0, 0), rot=(0, 0, 0), color=None, target=None, **data):
+    bpy.ops.object.light_add(type=kind.upper(), location=loc, rotation=_radians(rot))
+    ob = _replace(name, bpy.context.active_object)
     ob.data.energy = energy
+    if color is not None:
+        ob.data.color = col(color)
+    if target is not None:
+        # A light shines along its -Z axis.
+        direction = Vector(target) - Vector(loc)
+        ob.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
     for path, value in data.items():
         setattr(ob.data, path, value)
     return ob
@@ -212,24 +423,46 @@ def world(color, strength=1.0):
     scene.world.color = col(color)
 
 
+# Data that is removed with the objects once nothing uses it. Materials before images, which
+# they use.
+_UNUSED = ("meshes", "curves", "cameras", "lights", "materials", "node_groups", "textures",
+           "images", "actions")
+
+
+def _purge():
+    """Remove the data that nothing uses, so that names start clean. Removing a material can
+    leave its image unused, so again a few times."""
+    for _round in range(8):
+        unused = [d for kind in _UNUSED for d in getattr(bpy.data, kind) if d.users == 0]
+        if not unused:
+            return
+        bpy.data.batch_remove(unused)
+
+
 def clear(frames=1, fps=24):
-    for ob in list(bpy.data.objects):
-        bpy.data.objects.remove(ob)
+    _remove(list(bpy.data.objects))
+    _purge()
     scene = bpy.context.scene
+    scene.timeline_markers.clear()
     scene.frame_start = 1
     scene.frame_end = frames
     scene.render.fps = fps
-    # Straight moves between keyframes unless the agent asks for something else.
+    # Straight moves between keyframes unless the agent asks for something else, also for the
+    # keyframe operators.
     bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
 
 
-def camera(loc, target, lens=35):
-    aim = bpy.data.objects.new("Camera Target", None)
+def camera(loc, target, lens=35, ortho=None, name="Camera"):
+    aim = bpy.data.objects.new(name + " Target", None)
     bpy.context.collection.objects.link(aim)
+    aim = _replace(name + " Target", aim)
     aim.location = target
     bpy.ops.object.camera_add(location=loc)
-    cam = bpy.context.active_object
+    cam = _replace(name, bpy.context.active_object)
     cam.data.lens = lens
+    if ortho:
+        cam.data.type = 'ORTHO'
+        cam.data.ortho_scale = ortho
     track = cam.constraints.new('TRACK_TO')
     track.target = aim
     track.track_axis = 'TRACK_NEGATIVE_Z'
@@ -238,8 +471,113 @@ def camera(loc, target, lens=35):
     return cam
 
 
-_GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
+def cut(frame, cam):
+    """From `frame` on the scene is seen through `cam`: a marker bound to the camera. Before the
+    first cut the camera of the first cut is used."""
+    markers = bpy.context.scene.timeline_markers
+    marker = next((m for m in markers if m.frame == frame), None) or markers.new(
+        cam.name, frame=frame)
+    marker.name = cam.name
+    marker.camera = cam
+    return marker
 
+
+def delete(pattern):
+    """Remove the objects whose names match the pattern (* ? [ ] work), or the objects given,
+    and their data that no object uses now. Returns how many objects were removed."""
+    import fnmatch
+    if isinstance(pattern, str):
+        objects = [ob for ob in bpy.data.objects if fnmatch.fnmatchcase(ob.name, pattern)]
+    elif isinstance(pattern, bpy.types.Object):
+        objects = [pattern]
+    else:
+        objects = list(pattern)
+    _remove(objects)
+    return len(objects)
+
+
+def parent(child, parent):
+    """Parent the child, or unparent it with None. It stays where it is in the world."""
+    bpy.context.view_layer.update()
+    world = child.matrix_world.copy()
+    child.parent = parent
+    # So the location of the child keeps the numbers it has in the world.
+    child.matrix_parent_inverse = parent.matrix_world.inverted() if parent else Matrix()
+    child.matrix_world = world
+    return child
+
+
+def _copies(ob, count):
+    """[ob] and count - 1 linked copies of it in its collections. Copies that were made of ob
+    before are removed first, so that a step that runs again does not double them."""
+    _remove([o for o in bpy.data.objects if o.get("aif_copy_of") == ob.name and o != ob])
+    # The name of the data may have been taken by the data of the old copies.
+    _name_data(ob)
+    copies = [ob]
+    for i in range(1, count):
+        copy = ob.copy()
+        copy["aif_copy_of"] = ob.name
+        for collection in ob.users_collection:
+            collection.objects.link(copy)
+        copies.append(copy)
+    return copies
+
+
+def scatter(ob, count, area=(-5, 5, -5, 5), seed=0, scale=(0.8, 1.2), rot_z=True, z=None):
+    """ob and count - 1 linked copies at random places in area (x from, x to, y from, y to),
+    the same places for the same seed. ob keeps its own size and turn, so that running the step
+    again changes nothing."""
+    rng = random.Random(seed)
+    size, turn = ob.scale.copy(), ob.rotation_euler.z
+    height = ob.location.z if z is None else z
+    copies = _copies(ob, count)
+    for i, item in enumerate(copies):
+        item.location = (rng.uniform(area[0], area[1]), rng.uniform(area[2], area[3]), height)
+        factor, angle = rng.uniform(*scale), rng.uniform(0.0, 2.0 * math.pi)
+        if i:
+            item.scale = size * factor
+            if rot_z:
+                item.rotation_euler.z = turn + angle
+    return copies
+
+
+def ring(ob, count, radius, center=(0, 0), face=True):
+    """ob and count - 1 linked copies on a circle around center, at the height of ob unless
+    center has a z. With face, each is turned by its angle on the circle (+X points out)."""
+    turn = ob.rotation_euler.z
+    height = center[2] if len(center) > 2 else ob.location.z
+    copies = _copies(ob, count)
+    for i, item in enumerate(copies):
+        angle = 2.0 * math.pi * i / count
+        item.location = (center[0] + radius * math.cos(angle),
+                         center[1] + radius * math.sin(angle), height)
+        if face:
+            item.rotation_euler.z = turn + angle
+    return copies
+
+
+def modifier(ob, kind, name=None, **settings):
+    """Add a modifier and set its settings. The one of that name is set again instead, so that
+    running a step again does not stack a second one."""
+    kind = kind.upper()
+    kinds = bpy.types.Modifier.bl_rna.properties["type"].enum_items
+    if kind not in kinds:
+        import difflib
+        close = difflib.get_close_matches(kind, kinds.keys(), 3)
+        raise ValueError("no modifier kind {!r}{:s}".format(
+            kind, ", close: " + " ".join(close) if close else ""))
+    name = name or kinds[kind].name
+    mod = ob.modifiers.get(name)
+    if mod is not None and mod.type != kind:
+        ob.modifiers.remove(mod)
+        mod = None
+    mod = mod or ob.modifiers.new(name, kind)
+    for path, value in settings.items():
+        setattr(mod, path, value)
+    return mod
+
+
+_GEOMETRY_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 
 def _has_surface(ob):
     if ob.hide_render or ob.type not in _GEOMETRY_TYPES:
@@ -320,10 +658,33 @@ def frame(objects=None, cam=None, margin=0.1):
     return cam
 
 
-def render_setup(width, height, fps=24, samples=32, flat_colors=True):
+def _engine(scene, engine, samples):
+    """Set the render engine: EEVEE, CYCLES or WORKBENCH (BLENDER_EEVEE and the like work too)."""
+    name = engine.upper().replace("BLENDER_", "").replace("_NEXT", "")
+    if name == "EEVEE":
+        engines = [e.identifier for e in
+                   bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+        scene.render.engine = 'BLENDER_EEVEE' if 'BLENDER_EEVEE' in engines else \
+            'BLENDER_EEVEE_NEXT'
+    elif name == "CYCLES":
+        try:
+            scene.render.engine = 'CYCLES'
+        except TypeError:
+            raise RuntimeError("this Blender has no Cycles") from None
+        # A GPU can not be counted on in a headless Blender.
+        scene.cycles.device = 'CPU'
+        scene.cycles.samples = samples
+        import _cycles
+        scene.cycles.use_denoising = bool(getattr(_cycles, "with_openimagedenoise", False))
+    elif name == "WORKBENCH":
+        scene.render.engine = 'BLENDER_WORKBENCH'
+    else:
+        raise ValueError("no engine {!r}, use EEVEE, CYCLES or WORKBENCH".format(engine))
+
+
+def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE"):
     scene = bpy.context.scene
-    engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
-    scene.render.engine = 'BLENDER_EEVEE' if 'BLENDER_EEVEE' in engines else 'BLENDER_EEVEE_NEXT'
+    _engine(scene, engine, samples)
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
