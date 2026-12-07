@@ -53,7 +53,8 @@ Other commands: start | stop | scene | inspect NAME | look FILE [--frame N] [--f
 preview FILE [--count 8] (frames of the animation in one fast picture) |
 render DIR [--every N] [--missing] | video DIR FILE | sheet DIR FILE |
 check [DIR] [--video FILE] | save FILE | checkpoint [NAME] | restore NAME |
-reset (forget your variables) | stats [--reset]. run stops code after --timeout S (600, 0: never).
+reset (forget your variables) | stats [--reset].
+run stops code after --timeout S (600, 0: never).
 check prints only problems: E must be fixed, W is a hint.
 """
 

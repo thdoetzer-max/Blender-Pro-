@@ -150,7 +150,9 @@ def test_pbr():
         'add("cylinder", pbr("Clay", "#c8683c", 0.6), "Vase", loc=(0, 0, 1), radius=0.7)\n'
         'light("AREA", "Soft Box", 1500, loc=(-3, -4, 6), target=(0, 0, 1), size=5)\n'
         'world("#30343c")\ncamera((0, -8, 2.5), (0, 0, 1), lens=50)\n'
-        'render_setup(320, 180, samples=8, flat_colors=False)')
+        'render_setup(320, 180, samples=8, flat_colors=False)\n'
+        # A still: 8 frames with nothing animated would be the hint no-animation.
+        'bpy.context.scene.frame_end = 1')
     code, text = cli("check")
     check("a studio scene of pbr() materials passes the gate",
           code == 0 and text == "", text.strip().replace("\n", " | "))

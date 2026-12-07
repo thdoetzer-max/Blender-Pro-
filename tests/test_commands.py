@@ -104,8 +104,11 @@ def test_syntax():
     check("the same line number as an error while the code runs",
           code == 1 and text.startswith("line 3 of your code\nNameError"), short(text))
     code, text = cli("run", "-c", "s = '\\d'\nresult = len(s)")
-    check("valid code that Python warns about runs, no warning reaches the agent",
-          code == 0 and text == "2\n", short(text))
+    # The server tells the agent about warnings in its own code, once, on stderr.
+    check("valid code that Python warns about runs, the warning comes once, with its line",
+          code == 0 and text.startswith("2\n") and
+          text.count("SyntaxWarning: invalid escape sequence") == 1 and "line 1 of your code" in text,
+          short(text))
     code, text = cli("run", "-c", "y = (1,\n" + "2,\n" * 60 + "'" + "z" * 150)
     check("a long line of code is left out, the caret would cost more than it says",
           code == 1 and text.count("\n") == 1 and text.startswith("line 62 of your code: "),
