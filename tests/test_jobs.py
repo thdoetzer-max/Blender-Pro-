@@ -6,6 +6,7 @@ Starts one headless Blender and drives it through client.py, the way an agent do
 Blender renders in the background; the first stays free meanwhile.
 """
 import os
+import re
 import sys
 import tempfile
 import time
@@ -94,6 +95,34 @@ def test_timeout():
     cli("jobs", "--cancel", job)
 
 
+def test_budget():
+    """A render that would take longer than the step should: the frames so far, the rest in
+    the background (BLENDER_AI_FIRST_RENDER_BUDGET, 80 s; here 0.05 s)."""
+    new_scene(12)
+    get(SCENE + 'render_setup(64, 36, samples=4, engine="CYCLES")')
+    os.environ["BLENDER_AI_FIRST_RENDER_BUDGET"] = "0.05"
+    try:
+        code, text = cli("render", "out/budget")
+        match = re.match(r"(\d+) of 12 frames in out/budget, \S+ s a frame: all would take about "
+                         r"\S+ s, the other (\d+) render in the background: (render-\d+): \2 "
+                         r"frames to out/budget in the background; jobs, wait \(render --wait: "
+                         r"all in the step\)\n$", text)
+        here = len(os.listdir("out/budget"))
+        check("render longer than it may take in a step: the first frames, the rest in the "
+              "background, in one line", code == 0 and match and int(match.group(1)) == here and
+              0 < here < 12, text)
+        if match:
+            cli("wait", match.group(3), "--timeout", "90")
+        check("and then all 12 frames are there", len(os.listdir("out/budget")) == 12,
+              str(sorted(os.listdir("out/budget"))))
+        code, text = cli("render", "out/whole", "--wait")
+        check("render --wait: all in the step, however long", code == 0 and
+              text.startswith("12 frames in out/whole, ") and
+              len(os.listdir("out/whole")) == 12, text)
+    finally:
+        del os.environ["BLENDER_AI_FIRST_RENDER_BUDGET"]
+
+
 def test_help():
     code, text = cli("help", "render")
     check("help render: --detach, jobs, wait",
@@ -111,7 +140,7 @@ def main():
         os.makedirs(work)
         os.chdir(work)
         try:
-            for test in (test_detach, test_cancel, test_timeout, test_help):
+            for test in (test_detach, test_cancel, test_timeout, test_budget, test_help):
                 test()
         finally:
             os.chdir(HERE)

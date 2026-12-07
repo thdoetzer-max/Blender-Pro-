@@ -70,6 +70,8 @@ ANSWER_TIMEOUT = 30.0
 RUN_TIMEOUT = 100.0
 NEW_SCENE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# Steps of the agent between two automatic checkpoints ("auto"); BLENDER_AI_FIRST_AUTOSAVE.
+AUTOSAVE_EVERY = 10
 # The Python of Blender 5.1 and newer, older ones run 3.11. Python syntax only grows: a client on
 # this Python or a newer one rejects no code that Blender would run.
 BLENDER_PYTHON = (3, 13)
@@ -115,12 +117,14 @@ def _pid_alive_windows(pid):
     return bool(ok) and code.value == 259  # STILL_ACTIVE
 
 
-def sessions(pid=None):
-    """Sessions of the Blenders whose process runs, newest first.
+def sessions(pid=None, named=True):
+    """Sessions of the Blenders whose process runs, newest first; `named`: only the one of the
+    name in BLENDER_AI_FIRST_NAME (--name), when it is set.
 
     A Blender that crashed leaves its session file behind, such files are removed. The process
     ID of one can belong to another program by now, connect() skips those.
     """
+    wanted = os.environ.get("BLENDER_AI_FIRST_NAME") if named else None
     directory = session_dir()
     found = []
     for name in os.listdir(directory) if os.path.isdir(directory) else []:
@@ -129,8 +133,10 @@ def sessions(pid=None):
             continue
         path = os.path.join(directory, name)
         if not pid_alive(int(match.group(1))):
-            with contextlib.suppress(OSError):
-                os.remove(path)
+            for gone in (path, os.path.join(directory, "channel-{:s}.sock".format(
+                    match.group(1)))):
+                with contextlib.suppress(OSError):
+                    os.remove(gone)
             continue
         if pid is not None and int(match.group(1)) != pid:
             continue
@@ -141,7 +147,8 @@ def sessions(pid=None):
         except (OSError, ValueError):
             continue
     found.sort(key=lambda item: item[0], reverse=True)
-    return [session for _time, session in found if isinstance(session, dict)]
+    return [session for _time, session in found if isinstance(session, dict) and
+            (not wanted or session.get("name") == wanted)]
 
 
 def session_key(session):
@@ -150,12 +157,26 @@ def session_key(session):
     return hashlib.sha1(str(session.get("token")).encode("utf-8")).hexdigest()[:12]
 
 
+def channel(session, timeout):
+    """A connection to the channel of a session: its Unix socket, or its port on 127.0.0.1."""
+    if session.get("socket"):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(session["socket"])
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+    return socket.create_connection(("127.0.0.1", session["port"]), timeout=timeout)
+
+
 def connect(pid=None, timeout=3600.0):
     """(session, socket) of the newest Blender that takes a connection."""
     for session in sessions(pid):
         try:
-            sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=5.0)
-        except (OSError, KeyError, TypeError):
+            sock = channel(session, 5.0)
+        except (OSError, KeyError, TypeError, AttributeError):
             # Nothing listens there: its process ID was given to another program.
             continue
         sock.settimeout(timeout)
@@ -850,7 +871,7 @@ class Blender:
             self.session, self.sock = connect(pid, timeout)
         else:
             self.session = session
-            self.sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=timeout)
+            self.sock = channel(session, timeout)
         self.stream = self.sock.makefile("rwb")
         self.requests = 0
         # The whole answer of the last `run`.
@@ -903,6 +924,8 @@ class Blender:
             break
         if isinstance(response, dict) and response.get("note"):
             self.output_note(response["note"])
+        if isinstance(response, dict) and response.get("memory"):
+            self.output_note(response["memory"])
         return response
 
     def ping(self):
@@ -1286,22 +1309,36 @@ def start_blender(args, out):
     crash = crash_report()
     if crash:
         out(crash, sys.stderr)
-    environ = None
-    why = "start --no-gpu" if args.no_gpu else gpu_remembered(path)
+    state = bring_up(path, args.no_gpu, out, args.sandbox)
+    if state is None:
+        return 1
+    out(state_line(state))
+    if args.watch:
+        watcher(state["pid"])
+    return 0
+
+
+def bring_up(path, no_gpu, out, sandbox=False):
+    """Start the Blender at `path` and wait until it answers. Returns its state; None when it
+    did not come up, said in lines on stderr."""
+    environ = dict(os.environ)
+    environ.pop("BLENDER_AI_FIRST_SANDBOX", None)
+    if sandbox:
+        environ["BLENDER_AI_FIRST_SANDBOX"] = "1"
+    why = "start --no-gpu" if no_gpu else gpu_remembered(path)
     if why:
-        environ = dict(os.environ, BLENDER_AI_FIRST_GPU="off")
-        if not args.no_gpu:
+        environ["BLENDER_AI_FIRST_GPU"] = "off"
+        if not no_gpu:
             out("no GPU drawing ({:s}, doctor --fix found it): Cycles on the CPU renders in place "
                 "of EEVEE and Workbench".format(why), sys.stderr)
     try:
         process, output = launch(headless_command(path), session_dir(), environ)
     except OSError as ex:
         out("{:s} could not be started: {:s}".format(path, ex.strerror or str(ex)), sys.stderr)
-        return 1
+        return None
     state = wait_answer(process)
     if state is not None:
-        out(state_line(state))
-        return 0
+        return state
     if process.poll() is None:
         # Of no use to the agent, and the next start would add one more.
         process.kill()
@@ -1310,7 +1347,7 @@ def start_blender(args, out):
     else:
         text = "Blender ended while starting, exit code {:d}".format(process.returncode)
     out("{:s}. Its last output:\n{:s}".format(text, last_lines(output)), sys.stderr)
-    return 1
+    return None
 
 
 def wait_gone(pid, timeout):
@@ -1433,6 +1470,243 @@ def forget(pid, key, checkpoints=True):
     remove_leftovers(directory)
 
 
+# -----------------------------------------------------------------------------
+# restart and the watchdog of start --watch
+
+# Seconds between two looks of the watchdog.
+WATCH_EVERY = 15.0
+# Seconds a step may run past its time limit before it counts as stuck: the limit stops Python
+# code, a long C call (a render, a bake) runs on to its end.
+WATCH_GRACE = 120.0
+# A step without a time limit (render, --timeout 0), or a Blender that does not answer whether
+# a step runs (4.x while one runs): stuck after so many seconds.
+WATCH_STUCK = 1800.0
+# The line the watchdog leaves for the agent's next command.
+WATCH_NOTE = "watch-note.txt"
+# The process ID of the watchdog of a Blender, in the session directory.
+WATCHER = "watch-{:d}.pid"
+
+
+def _setting(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def newest_checkpoint(key):
+    """(name, path) of the newest checkpoint of a session, (None, None) when it has none."""
+    directory = os.path.join(session_dir(), "checkpoints-" + key)
+    names = checkpoint_names(directory)
+    if not names:
+        return None, None
+    return names[-1], os.path.join(directory, names[-1] + ".blend")
+
+
+def restart(session, why, out):
+    """End the Blender of `session` (if it still runs), start one like it and restore its
+    newest checkpoint. Returns the line that says so, None when no Blender came up."""
+    pid, key = session["pid"], session_key(session)
+    if pid_alive(pid):
+        try:
+            blender = Blender(session=session, timeout=5.0)
+            blender.output_note = lambda text: None
+            blender.request(type="quit")
+            blender.close()
+        except (BlenderError, OSError, ValueError):
+            pass
+        if not wait_gone(pid, 10.0) and runs_channel(pid):
+            end_process(pid)
+            wait_gone(pid, 10.0)
+    # Its checkpoints stay: they are what the new one restores.
+    forget(pid, key, checkpoints=False)
+    for name in ("crash-{:d}.out".format(pid),):
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(session_dir(), name))
+    if session.get("name"):
+        os.environ["BLENDER_AI_FIRST_NAME"] = session["name"]
+    state = bring_up(session["executable"], session.get("gpu") == "off", out,
+                     session.get("sandbox", False))
+    if state is None:
+        return None
+    restored = ", nothing to restore: no checkpoint"
+    blender = Blender(pid=state["pid"], timeout=ANSWER_TIMEOUT)
+    # The new one carries on the work: its checkpoints are those of the old one (restore NAME).
+    with contextlib.suppress(OSError):
+        if not os.path.exists(os.path.join(session_dir(), "checkpoints-" + blender.key())):
+            os.replace(os.path.join(session_dir(), "checkpoints-" + key),
+                       os.path.join(session_dir(), "checkpoints-" + blender.key()))
+    name, path = newest_checkpoint(blender.key())
+    if not path:
+        blender.close()
+    else:
+        try:
+            blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
+                        "del _aif_paths, _aif_restore\n".format(name, path))
+            restored = ", checkpoint {:s} of {:s} restored".format(
+                name, time.strftime("%H:%M:%S", time.localtime(os.path.getmtime(path))))
+            history_to(blender.key(), name)
+        except BlenderError as ex:
+            restored = ", checkpoint {:s} not restored: {!s}".format(name, ex)
+        finally:
+            blender.close()
+    return "restarted ({:s}): Blender {:d} ended, Blender {:d} runs{:s}; your variables are " \
+        "gone".format(why, pid, state["pid"], restored)
+
+
+def restart_blender(args, out):
+    """`restart`: a fresh Blender with the scene of the newest checkpoint."""
+    found = sessions(args.pid)
+    if not found:
+        out("No AI-first Blender running: start, then restore old:NAME", sys.stderr)
+        return 1
+    # Its watchdog would take the end of the old one for a crash: the new one gets its own.
+    watched = unwatch(found[0]["pid"])
+    line = restart(found[0], "asked", out)
+    if line is None:
+        return 1
+    if watched:
+        watcher(int(re.search(r"Blender (\d+) runs", line).group(1)))
+    out(line)
+    return 0
+
+
+def watcher_of(pid):
+    """The process ID of the watchdog of the Blender `pid`, None when it has none."""
+    try:
+        with open(os.path.join(session_dir(), WATCHER.format(pid)), encoding="utf-8") as fh:
+            found = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    if not pid_alive(found):
+        return None
+    try:
+        # Not another program that got the process ID of a watchdog that is gone.
+        with open("/proc/{:d}/cmdline".format(found), "rb") as fh:
+            if b"watch_loop" not in fh.read():
+                return None
+    except OSError:
+        pass
+    return found
+
+
+def unwatch(pid):
+    """End the watchdog of the Blender `pid` (before it is stopped or restarted on purpose).
+    True when it had one."""
+    found = watcher_of(pid)
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(session_dir(), WATCHER.format(pid)))
+    if found is None:
+        return False
+    with contextlib.suppress(OSError):
+        os.kill(found, signal.SIGTERM)
+    wait_gone(found, 5.0)
+    return True
+
+
+def watcher(pid):
+    """Start the watchdog of the Blender `pid`: a process of its own that outlives the client
+    (watch_loop)."""
+    import subprocess
+    if __package__:
+        importing = "from {:s} import clientlib".format(__package__)
+    else:
+        importing = "sys.path.insert(0, {!r}); import clientlib".format(HERE)
+    code = "import sys; {:s}; sys.exit(clientlib.watch_loop({:d}))".format(importing, pid)
+    if os.name == "nt":
+        detach = dict(creationflags=subprocess.DETACHED_PROCESS |
+                      subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        detach = dict(start_new_session=True)
+    subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+
+
+def watch_loop(pid):
+    """Watch the Blender `pid` until it is stopped: one that crashed, or is stuck in a step
+    past its time limit, is restarted with its newest checkpoint. Its line waits in WATCH_NOTE
+    for the agent's next command."""
+    every = _setting("BLENDER_AI_FIRST_WATCH_EVERY", WATCH_EVERY)
+    grace = _setting("BLENDER_AI_FIRST_WATCH_GRACE", WATCH_GRACE)
+    stuck = _setting("BLENDER_AI_FIRST_WATCH_STUCK", WATCH_STUCK)
+    directory = session_dir()
+
+    def load(pid):
+        try:
+            with open(os.path.join(directory, "session-{:d}.json".format(pid)),
+                      encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+    session = load(pid)
+    silent = None
+    with open(os.path.join(directory, WATCHER.format(pid)), "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    try:
+        while session is not None:
+            time.sleep(every)
+            why = None
+            if not pid_alive(pid):
+                # stop removes its output; a crash leaves it (crash-PID.out once start saw it).
+                if not any(os.path.exists(os.path.join(directory, name.format(pid)))
+                           for name in ("blender-{:d}.out", "crash-{:d}.out")):
+                    return 0
+                why = "it crashed"
+            else:
+                try:
+                    blender = Blender(session=session, timeout=5.0)
+                    try:
+                        state = blender.request(type="alive").get("result") or {}
+                    finally:
+                        blender.close()
+                    silent = None
+                except (OSError, ValueError, BlenderError):
+                    state = {}
+                    silent = silent or time.monotonic()
+                busy, limit = state.get("busy"), state.get("limit")
+                if busy is not None and (busy > limit + grace if limit else busy > stuck):
+                    why = "stuck {:.0f} s in a step".format(busy)
+                elif silent is not None and time.monotonic() - silent > stuck:
+                    why = "no answer for {:.0f} s".format(time.monotonic() - silent)
+            if why is None:
+                continue
+            line = restart(session, why, lambda text, stream=None: None)
+            with open(os.path.join(directory, WATCH_NOTE), "a", encoding="utf-8") as fh:
+                fh.write("the watchdog " + (line or "found Blender {:d} {:s} and could not "
+                                            "start another".format(pid, why)) + "\n")
+            if line is None:
+                return 1
+            old, pid = pid, int(re.search(r"Blender (\d+) runs", line).group(1))
+            with contextlib.suppress(OSError):
+                os.replace(os.path.join(directory, WATCHER.format(old)),
+                           os.path.join(directory, WATCHER.format(pid)))
+            session, silent = load(pid), None
+        return 0
+    finally:
+        path = os.path.join(directory, WATCHER.format(pid))
+        try:
+            with open(path, encoding="utf-8") as fh:
+                ours = fh.read().strip() == str(os.getpid())
+        except OSError:
+            ours = False
+        if ours:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+
+def watch_note():
+    """What the watchdog did since the last command, once; "" when nothing."""
+    path = os.path.join(session_dir(), WATCH_NOTE)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read().strip()
+        os.remove(path)
+    except OSError:
+        return ""
+    return text
+
+
 def stop_blender(args, out):
     """Quit Blender and wait until its process is gone. Prints nothing when that worked."""
     end = time.monotonic() + ANSWER_TIMEOUT
@@ -1442,6 +1716,8 @@ def stop_blender(args, out):
         out("No AI-first Blender running")
         return 0
     pid, key = blender.session["pid"], blender.key()
+    # Its watchdog would take the end for a crash.
+    unwatch(pid)
     # On the step before, which ends with Blender anyway.
     blender.output_note = lambda text: None
     try:
@@ -1544,7 +1820,7 @@ def old_checkpoints(key):
     `key`: of the session that asks, its own checkpoints are not old.
     """
     directory = session_dir()
-    live = {"checkpoints-" + session_key(session) for session in sessions()}
+    live = {"checkpoints-" + session_key(session) for session in sessions(named=False)}
     live.add("checkpoints-" + key)
     found = []
     for folder in os.listdir(directory) if os.path.isdir(directory) else []:
@@ -1585,20 +1861,160 @@ def checkpoint(args, blender, out):
             return 1
         blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
                     "del _aif_paths, _aif_restore\n".format(args.name, path))
+        if args.name in names:
+            history_to(blender.key(), args.name)
         return 0
     if not CHECKPOINT_NAME.fullmatch(args.name):
         out("A checkpoint name has only A-Z a-z 0-9 _ -", sys.stderr)
         return 1
+    save_checkpoint(blender, args.name)
+    return 0
+
+
+def save_checkpoint(blender, name):
+    """Keep the scene as checkpoint `name` of this Blender (a copy: its open file stays)."""
+    directory = os.path.join(session_dir(), "checkpoints-" + blender.key())
+    path = os.path.join(directory, name + ".blend")
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    # A copy: the file that is open in Blender stays the same.
     blender.run(PATHS + "bpy.ops.wm.save_as_mainfile(filepath={!r}, copy=True)\n"
                 "_aif_points = globals().get('_aif_points', {{}})\n"
                 "_aif_points[{!r}] = _aif_paths(globals())\n"
-                "del _aif_paths\n".format(path, args.name))
+                "del _aif_paths\n".format(path, name))
     # Blender keeps a file it replaces as NAME.blend1, a checkpoint needs no history.
     with contextlib.suppress(OSError):
         os.remove(path + "1")
-    return 0
+    # How far the history was: restore NAME takes the steps after it out.
+    with contextlib.suppress(OSError):
+        with open(os.path.join(directory, name + ".steps"), "w", encoding="utf-8") as fh:
+            fh.write(str(len(history_steps(blender.key()))))
+
+
+def autosave_every():
+    """Steps between two automatic checkpoints: BLENDER_AI_FIRST_AUTOSAVE, 0 for none."""
+    try:
+        return max(0, int(os.environ.get("BLENDER_AI_FIRST_AUTOSAVE", AUTOSAVE_EVERY)))
+    except ValueError:
+        return AUTOSAVE_EVERY
+
+
+def autosave(blender):
+    """Count a step that worked; every autosave_every() steps keep the scene as checkpoint
+    "auto", replaced each time: after a crash, restore old:auto. Never a reason to fail."""
+    every = autosave_every()
+    if not every:
+        return
+    directory = os.path.join(session_dir(), "checkpoints-" + blender.key())
+    counter = os.path.join(directory, "steps")
+    try:
+        with open(counter, encoding="utf-8") as fh:
+            steps = int(fh.read().strip() or 0) + 1
+    except (OSError, ValueError):
+        steps = 1
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with open(counter, "w", encoding="utf-8") as fh:
+            fh.write(str(steps))
+        if steps % every == 0:
+            save_checkpoint(blender, "auto")
+    except (OSError, BlenderError) as ex:
+        blender.output_note("no automatic checkpoint: {!s}".format(ex))
+
+
+# -----------------------------------------------------------------------------
+# history and replay
+
+# Every step that worked (run, build), in the checkpoint folder of its Blender: one JSON line
+# each, {"code", "time", "changed"}. undo and restore take steps out again, restart carries it on.
+HISTORY = "history.jsonl"
+# Where a step starts in a file that replay runs, as history --save writes it.
+STEP_MARK = re.compile(r"^# step \d+\b.*$", re.M)
+
+
+def history_path(key):
+    return os.path.join(session_dir(), "checkpoints-" + key, HISTORY)
+
+
+def history_steps(key):
+    """The steps of the history of a Blender, oldest first."""
+    try:
+        with open(history_path(key), encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def history_keep(key, count):
+    """Keep the first `count` steps of the history."""
+    steps = history_steps(key)
+    if count >= len(steps):
+        return
+    with contextlib.suppress(OSError):
+        with open(history_path(key), "w", encoding="utf-8") as fh:
+            fh.writelines(json.dumps(step) + "\n" for step in steps[:count])
+
+
+def history_add(blender, code, changed):
+    """A step that worked goes into the history. Never a reason to fail."""
+    path = history_path(blender.key())
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"code": code, "time": time.strftime("%H:%M:%S"),
+                                 "changed": bool(changed)}) + "\n")
+
+
+def history_undo(key, count):
+    """undo took the last `count` steps that changed the scene back: out of the history with
+    them, and the steps after them."""
+    steps = history_steps(key)
+    keep = len(steps)
+    while count and keep:
+        keep -= 1
+        count -= bool(steps[keep].get("changed"))
+    history_keep(key, keep)
+
+
+def history_to(key, name):
+    """The scene is checkpoint `name` again: the history as it was then."""
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(session_dir(), "checkpoints-" + key, name + ".steps"),
+                  encoding="utf-8") as fh:
+            history_keep(key, int(fh.read().strip()))
+
+
+def first_line(code, width=72):
+    """The first line of code that is not a comment, shortened; and how many lines follow."""
+    lines = [line for line in code.splitlines() if line.strip()]
+    shown = next((line for line in lines if not line.lstrip().startswith("#")), "")
+    more = len(lines) - 1
+    if len(shown) > width:
+        shown = shown[:width - 3] + "..."
+    return shown + (" (+{:d} lines)".format(more) if more > 0 else "")
+
+
+def history_text(steps, pid):
+    """A file replay runs: a "# step N" line before the code of each step."""
+    parts = ["# {:d} steps of Blender {:d}; python3 client.py replay FILE runs them again\n"
+             .format(len(steps), pid)]
+    for number, step in enumerate(steps, 1):
+        parts.append("# step {:d} ({:s})\n{:s}\n".format(number, step.get("time", ""),
+                                                        step["code"].rstrip("\n")))
+    return "\n".join(parts)
+
+
+def replay_steps(text):
+    """The steps of a file for replay: the code between its "# step" lines; a file without
+    them is one step. Comments before the first one are no step."""
+    marks = list(STEP_MARK.finditer(text))
+    if not marks:
+        return [text] if text.strip() else []
+    head = text[:marks[0].start()]
+    steps = [head] if any(line.strip() and not line.lstrip().startswith("#")
+                          for line in head.splitlines()) else []
+    for number, mark in enumerate(marks):
+        end = marks[number + 1].start() if number + 1 < len(marks) else len(text)
+        steps.append(text[mark.end():end].strip("\n"))
+    return steps
 
 
 class Parser(argparse.ArgumentParser):
@@ -1627,11 +2043,19 @@ def positive(text):
 def build_parser():
     parser = Parser(prog="client.py", description=__doc__.split("\n")[0])
     parser.add_argument("--pid", type=int, help="process ID of the Blender to talk to")
+    parser.add_argument("--name", dest="blender_name", metavar="NAME",
+                        help="the Blender of that name, start --name starts it: several at once")
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="start a headless Blender, unless one runs")
     start.add_argument("--blender", help="the Blender to start, or a Python with bpy")
     start.add_argument("--no-gpu", action="store_true", help="never draw: Cycles on the CPU in "
                        "place of EEVEE and Workbench")
+    start.add_argument("--watch", action="store_true", help="a watchdog restarts it after a "
+                       "crash or when stuck, with its newest checkpoint")
+    start.add_argument("--sandbox", action="store_true", help="your code may not start "
+                       "programs, use the network or ctypes")
+    commands.add_parser("restart", help="end Blender, start a fresh one with the scene of its "
+                        "newest checkpoint")
     commands.add_parser("stop", help="quit Blender")
     commands.add_parser("ping", help="state of Blender")
     doctor_parser = commands.add_parser("doctor", help="what this machine and Blender can do")
@@ -1656,6 +2080,17 @@ def build_parser():
     recipe.add_argument("name", nargs="?", help="no name: the list")
     recipe.add_argument("--to", metavar="FILE", help="write the code to FILE too")
     commands.add_parser("scene", help="short summary of the scene")
+    commands.add_parser("gc", help="remove data nothing uses, memory comes back")
+    history = commands.add_parser("history", help="the steps that worked, as replay runs them")
+    history.add_argument("count", nargs="?", type=int, default=20, metavar="N",
+                         help="the last N (%(default)s)")
+    history.add_argument("--save", metavar="FILE", help="all of them as a file for replay")
+    replay = commands.add_parser("replay", help="run the steps of a file again, one by one")
+    replay.add_argument("file", help="history --save wrote it, or code with \"# step\" lines")
+    replay.add_argument("--from", dest="start", type=int, default=1, metavar="N",
+                        help="from step N on")
+    replay.add_argument("--timeout", type=float, default=RUN_TIMEOUT, metavar="S",
+                        help="for each step, 0 for no limit (%(default)g)")
     stats = commands.add_parser("stats", help="what the session cost the agent so far")
     stats.add_argument("--reset", action="store_true", help="then count from zero")
     stats.add_argument("--by-command", action="store_true", help="which commands cost what")
@@ -1762,6 +2197,8 @@ def build_parser():
                         help="how long it would take, from one small frame; renders nothing")
     render.add_argument("--detach", nargs="?", const=1, type=positive, metavar="N",
                         help="in N Blenders in the background (1), each every Nth frame")
+    render.add_argument("--wait", action="store_true",
+                        help="all frames in this step, however long they take")
 
     jobs = commands.add_parser("jobs", help="renders in the background")
     jobs.add_argument("--cancel", metavar="ID")
@@ -1889,8 +2326,13 @@ def command(args, blender, out, stdin):
             text += json.dumps(result, separators=(",", ":"))
         out(short(text))
         # One line on what the step changed in the scene, none when it changed nothing.
-        if blender.response.get("changes"):
-            out(blender.response["changes"], sys.stderr)
+        changes = blender.response.get("changes")
+        if changes:
+            out(changes, sys.stderr)
+        history_add(blender, code, changes or args.quiet)
+        if changes or args.quiet:
+            # A step that changed the scene (--quiet: not told, so any).
+            autosave(blender)
         return 0, extra
     elif name == "build":
         try:
@@ -1909,8 +2351,10 @@ def command(args, blender, out, stdin):
             if not args.add:
                 # A new scene as a step of its own, as CLAUDE.md does it.
                 blender.run(NEW_SCENE, kit=True, step=True)
-            code = blender.run("result = build_scene({!r})".format(spec), kit=True,
-                               timeout=args.timeout, step=True, atomic=True)
+                history_add(blender, NEW_SCENE, True)
+            built = "result = build_scene({!r})".format(spec)
+            code = blender.run(built, kit=True, timeout=args.timeout, step=True, atomic=True)
+            history_add(blender, built, True)
         except BlenderError as ex:
             out(cap("".join(warned)), sys.stderr)
             out(cap(trim_error(str(ex))), sys.stderr)
@@ -1927,15 +2371,82 @@ def command(args, blender, out, stdin):
             ("\n" + code if args.code else ""))
         if blender.response.get("changes"):
             out(blender.response["changes"], sys.stderr)
+        autosave(blender)
         return 0, len(text)
     elif name == "undo":
         undone, line = blender.run("result = _aif['_undo']({:d})".format(args.steps), kit=True)
+        history_undo(blender.key(), undone)
         out(line, None if undone else sys.stderr)
         return (0 if undone else 1), 0
     elif name == "reset":
         response = blender.request(type="reset")
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
+    elif name == "history":
+        steps = history_steps(blender.key())
+        if not steps:
+            out("No steps yet: the history keeps every run and build step that worked",
+                sys.stderr)
+            return 1, 0
+        if args.save:
+            with open(target(args.save), "w", encoding="utf-8") as fh:
+                fh.write(history_text(steps, blender.session["pid"]))
+            out("saved {:d} steps to {:s}: replay {:s} runs them again".format(
+                len(steps), args.save, args.save))
+            return 0, 0
+        shown = list(enumerate(steps, 1))[-max(1, args.count):]
+        lines = ["{:3d} {:s} {:s} {:s}".format(number, step.get("time", ""),
+                                               "~" if step.get("changed") else " ",
+                                               first_line(step["code"]))
+                 for number, step in shown]
+        if len(shown) < len(steps):
+            lines.append("{:d} steps before; history --save FILE has all".format(
+                len(steps) - len(shown)))
+        out("\n".join(lines))
+    elif name == "replay":
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError) as ex:
+            out("{:s}: {:s}".format(args.file, getattr(ex, "strerror", None) or str(ex)),
+                sys.stderr)
+            return 1, 0
+        steps = replay_steps(text)
+        if not steps or not 1 <= args.start <= len(steps):
+            out("No step {:d} in {:s}, it has {:d}".format(args.start, args.file, len(steps)),
+                sys.stderr)
+            return 1, len(text)
+        began, python = time.monotonic(), blender_python(blender.session.get("blender"))
+        printed, warned = [], []
+        blender.output, blender.output_error = printed.append, warned.append
+        for number, code in enumerate(steps[args.start - 1:], args.start):
+            problem = syntax_error(code, python)
+            try:
+                if problem:
+                    raise BlenderError(problem)
+                blender.run(code, kit=True, timeout=args.timeout, step=True)
+            except BlenderError as ex:
+                out(cap("".join(warned)), sys.stderr)
+                out(cap(trim_error(str(ex))), sys.stderr)
+                out("replay stopped at step {:d} of {:d} ({:s}): the scene as far as it got; "
+                    "replay {:s} --from {:d} once it is fixed".format(
+                        number, len(steps), first_line(code, 40), args.file, number),
+                    sys.stderr)
+                return 1, len(text)
+            changes = blender.response.get("changes")
+            history_add(blender, code, changes)
+            if changes:
+                autosave(blender)
+        out(cap("".join(warned)), sys.stderr)
+        count = len(steps) - args.start + 1
+        out("replayed {:d} step{:s} of {:s} in {:s}".format(
+            count, "" if count == 1 else "s", args.file, duration(time.monotonic() - began)))
+        return 0, len(text)
+    elif name == "gc":
+        before = blender.ping()["result"].get("rss_mb")
+        line = blender.run("result = _aif['aif_gc']()", kit=True)
+        after = blender.ping()["result"].get("rss_mb")
+        out("{:s}; Blender {} -> {} MB".format(line, before, after))
     elif name == "scene":
         out(blender.run("result = _aif['aif_summary']()", kit=True))
     elif name == "look":
@@ -2037,11 +2548,30 @@ def command(args, blender, out, stdin):
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)
         time_start = time.monotonic()
-        # All frames in one request, without a time limit: a render takes as long as it takes.
-        count = blender.run("result = _aif['aif_render']({!r}, {!r}, {!r}, {:d}, {!r})".format(
-            directory, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
-        out("{:d} frames in {:s}, {:.0f} s".format(count, args.directory,
-                                                   time.monotonic() - time_start))
+        # All frames in one request, without a time limit; unless they would take longer than
+        # the agent's tool waits: then the frames so far, and the rest in the background.
+        budget = 0.0 if args.wait else render_budget()
+        found = blender.run("result = _aif['aif_render']({!r}, {!r}, {!r}, {:d}, {!r}, {!r})"
+                            .format(directory, args.start, args.end, args.every, args.missing,
+                                    budget or None), kit=True, timeout=0)
+        count, total = found if budget else (found, found)
+        seconds = time.monotonic() - time_start
+        if count == total:
+            out("{:d} frames in {:s}, {:.0f} s".format(count, args.directory, seconds))
+            return 0, 0
+        rest = argparse.Namespace(**vars(args))
+        rest.missing, rest.detach = True, 1
+        said = []
+        code = detach_render(rest, blender, lambda text, stream=None: said.append(text))
+        each = seconds / max(1, count)
+        out("{:d} of {:d} frames in {:s}, {:s} a frame: all would take about {:s}, the other "
+            "{:d} render in the background{:s} (render --wait: all in the step)".format(
+                count, total, args.directory, duration(each), duration(each * total),
+                total - count, ": " + said[0] if code == 0 and said else ""),
+            None if code == 0 else sys.stderr)
+        if code:
+            out(" ".join(said), sys.stderr)
+        return code, 0
     elif name == "video":
         if no_folder(args.directory, out):
             return 1, 0
@@ -2125,6 +2655,19 @@ finally:
 
 def jobs_dir(blender):
     return os.path.join(session_dir(), "jobs-" + blender.key())
+
+
+# Seconds a render may take in the step: once its frames say it would take longer, the rest
+# goes on in the background (render --detach --missing). Below the 120 s a tool waits.
+RENDER_BUDGET = 80.0
+
+
+def render_budget():
+    """RENDER_BUDGET, or BLENDER_AI_FIRST_RENDER_BUDGET; 0: no limit."""
+    try:
+        return max(0.0, float(os.environ.get("BLENDER_AI_FIRST_RENDER_BUDGET", RENDER_BUDGET)))
+    except ValueError:
+        return RENDER_BUDGET
 
 
 def detach_render(args, blender, out):
@@ -2775,7 +3318,7 @@ def run_batch(args, blender, out, stdin):
     parser = build_parser()
     extra = 0
     for words in batch_parts(args.commands):
-        if words[0] in ("start", "stop", "do", "stats"):
+        if words[0] in ("start", "stop", "restart", "do", "stats"):
             out("do runs commands on the Blender that runs, not {:s}".format(words[0]),
                 sys.stderr)
             return 1, extra
@@ -2804,10 +3347,21 @@ def run_batch(args, blender, out, stdin):
 def main(argv=None, stdin=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
+    if args.blender_name is not None:
+        if not CHECKPOINT_NAME.fullmatch(args.blender_name):
+            print("A name of a Blender has only A-Z a-z 0-9 _ -", file=sys.stderr)
+            return 2
+        # Read by sessions(), and passed on to the Blender that start brings up.
+        os.environ["BLENDER_AI_FIRST_NAME"] = args.blender_name
     out = Output(getattr(args, "full", None))
-    # These two bring a Blender up and end it, they work without one.
+    note = watch_note()
+    if note:
+        out(note, sys.stderr)
+    # These bring a Blender up and end it, they work without one.
     if args.command == "start":
         return start_blender(args, out)
+    if args.command == "restart":
+        return restart_blender(args, out)
     if args.command == "stop":
         return stop_blender(args, out)
     if args.command == "doctor":

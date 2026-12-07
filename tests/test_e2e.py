@@ -4,9 +4,10 @@
 
 Every step is `python3 client.py ...` as a process of its own, the way an agent types it in a
 shell. This test never imports client.py. The commands run in a work folder of their own, so
-`out/` lands there; the session lives in another temporary directory (BLENDER_AI_FIRST_DIR) and
-the port is chosen freely (BLENDER_AI_FIRST_PORT=0): a Blender that runs for real, or one of
-another test, is never touched. --keep leaves the work folder there and prints its path.
+`out/` lands there; the session lives in another temporary directory (BLENDER_AI_FIRST_DIR), and
+so does the channel: a Unix socket in it as an agent gets it on Linux and macOS (a free port on
+Windows). A Blender that runs for real, or one of another test, is never touched. --keep leaves
+the work folder there and prints its path.
 
 The film: 8 frames, a red ball rolls towards a blue box on a green ground, lit by a sun. Built with
 the helpers of `help` only. Rendered with CYCLES at 8 samples: the flat and pbr materials and the
@@ -24,6 +25,7 @@ import re
 import shlex
 import shutil
 import struct
+import stat
 import subprocess
 import sys
 import tempfile
@@ -315,6 +317,20 @@ def begin(agent, blender):
     running = processes_of(agent.env["BLENDER_AI_FIRST_DIR"])
     check("one process runs for this session, the Blender that start reported",
           running is None or running == [pid], "{} for {:d}".format(running, pid))
+    if os.name != "nt" and pid:
+        directory = agent.env["BLENDER_AI_FIRST_DIR"]
+        try:
+            with open(os.path.join(directory, "session-{:d}.json".format(pid)),
+                      encoding="utf-8") as fh:
+                session = json.load(fh)
+        except (OSError, ValueError):
+            session = {}
+        path = session.get("socket", "")
+        mode = stat.S_IMODE(os.stat(path).st_mode) if path and os.path.exists(path) else None
+        check("its channel: a Unix socket in the session directory, only for this user, no port",
+              path == os.path.join(directory, "channel-{:d}.sock".format(pid)) and
+              mode == 0o600 and "port" not in session, "{} {}".format(session.get("socket"),
+                                                                       oct(mode or 0)))
     return pid if agent.up else 0
 
 
@@ -617,8 +633,14 @@ def main():
     work = tempfile.mkdtemp(prefix="aif-e2e-work-")
     session = tempfile.mkdtemp(prefix="aif-e2e-session-")
     os.chmod(session, 0o700)
-    env = dict(os.environ, BLENDER_AI_FIRST_DIR=session, BLENDER_AI_FIRST_PORT="0")
+    env = dict(os.environ, BLENDER_AI_FIRST_DIR=session)
     env.pop("BLENDER_AI_FIRST_BLENDER", None)
+    # The channel as an agent gets it: a Unix socket in the session directory, where there is
+    # one; Windows has none, 0 takes any free port there, not the one of another Blender.
+    if os.name == "nt":
+        env["BLENDER_AI_FIRST_PORT"] = "0"
+    else:
+        env.pop("BLENDER_AI_FIRST_PORT", None)
     agent = Agent(work, env)
     pid, got = 0, {}
     try:

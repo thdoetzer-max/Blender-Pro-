@@ -38,10 +38,6 @@ is yours (back: key = _aif["key"]).
   render_setup(width, height, samples=32, engine="AUTO")   AUTO: EEVEE on a GPU, else CYCLES
 `check` prints problems only: fix every E, W is a hint.
 ## session: the Blender, your code, files
-  start [--blender PATH] [--no-gpu]   a headless Blender, unless one runs; its state;
-      --no-gpu: Cycles in place of EEVEE, Workbench
-  stop   quit Blender, only when the user asks
-  ping   state of Blender: version, open file, pid, rss_mb (memory), up_s
   help [TOPIC|NAME ...]   the core; a topic; the entry of a helper or command
   run [FILE|-c CODE] [--timeout S] [--full] [--atomic] [--quiet]   your Python code in
       Blender, from FILE, CODE or stdin (FILE - or none); stopped after S seconds (100, 0:
@@ -56,7 +52,7 @@ is yours (back: key = _aif["key"]).
   api NAME [--grep TEXT] [--full] | api op ID | api find TEXT   the bpy API of this Blender,
       not as remembered: TYPE[.PROP] (Scene.eevee), a node type's inputs, an op's parameters;
       find: where a name is (properties, sockets, ops); enum items that really work
---pid N before a command talks to the Blender of that process, else to the newest.
+--pid N or --name NAME before a command talks to that Blender (start --name NAME: several).
 Warnings about your code come on stderr: fix them, they mean deprecated or wrong API.
 ## objects: make, copy, place and remove objects
   clear(frames=1, fps=24)   remove all objects and unused data, set frames 1 to `frames`
@@ -225,11 +221,11 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
       device="CPU")   engine: AUTO (EEVEE on a real GPU, else Cycles: EEVEE on a software GPU
       takes 3 to 30 s a frame), EEVEE, CYCLES (denoised) or WORKBENCH; device GPU: Cycles
       on the GPU or an error; sizes rounded up to even (video); flat_colors: no tone mapping
-  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]]   the
-      frames as DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the
-      frames without a file; --estimate: how long it would take, from one small frame;
-      --detach N: in N more Blenders (1), the scene as it is now, each every Nth frame;
-      this one stays free
+  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]] [--wait]
+      the frames as DIR/0001.png ...; --every N: every Nth only; --missing: the frames
+      without a file; --estimate: the time, from one small frame; --detach N: in N more
+      Blenders (1), each every Nth frame, this one stays free; over 80 s: the first frames
+      here, the rest in the background (--wait: all here)
   jobs [--cancel ID]   renders in the background: frames done, time a frame, time left
   wait [ID] [--timeout 100]   until the jobs are done, at most so long; says how far they are
   video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an
@@ -290,6 +286,10 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   checkpoint [NAME]   keep the scene as it is now; no NAME: list them
   restore NAME   back to a checkpoint, your variables follow; old:NAME: of a crashed Blender
   reset   forget your variables, keep bpy and the helpers
+  gc   remove data nothing uses (meshes, images ... of deleted objects): memory comes back
+  history [N] [--save FILE]   your last N steps that worked; FILE: all, for replay
+  replay FILE [--from N] [--timeout S]   run its steps again ("# step" lines), stops at one
+      that fails; --timeout: for each step (100)
   progress(done, total=None, what="")   in a loop of a long step: you see "37/100 what"
       while it runs and in the message when it is stopped
   undo [N]   take back your last N run steps that changed the scene (1), queries are passed
@@ -297,11 +297,20 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
 A step stopped by its timeout leaves the scene as far as the code got (run --atomic: as it
 was before). A command your tool killed stops its step; the next one says so. render DIR
 --missing goes on with a render.
+After a crash, start names the checkpoints left. Crashes on render, or EEVEE very slow: doctor.
+## blender: start, stop, several, crashes, this machine
+  start [--blender PATH] [--no-gpu] [--watch] [--sandbox]   a headless Blender, unless one
+      runs; its state; --no-gpu: Cycles in place of EEVEE, Workbench; --watch: restarted
+      after a crash or when stuck, with its newest checkpoint; --sandbox: your code may not
+      start programs, use the network or ctypes
+  stop   quit Blender, only when the user asks
+  ping   state of Blender: version, open file, pid, rss_mb (memory), up_s
+  restart   a fresh Blender with the newest checkpoint (auto: every 10 steps that change)
+A step past half the memory Blender may use says so once: gc, or save and restart.
   doctor [--blender PATH] [--fix]   what this machine can do, with or without a Blender:
       version, what your code meets in it, helpers, FFmpeg, GPU, Cycles devices, disk; E, W say
       what to change; --fix repairs the session folder and keeps a Blender whose drawing
       crashes from drawing
-After a crash, start names the checkpoints left. Crashes on render, or EEVEE very slow: doctor.
 Where Blender cannot draw (no GPU context, start --no-gpu, doctor --fix), Cycles on the CPU
 renders in place of EEVEE and Workbench: look, visible, render work, a line on stderr says so.
 """
@@ -5355,11 +5364,14 @@ def _cancelled():
     return False
 
 
-def _render_frames(frames, path):
+def _render_frames(frames, path, budget=None):
     """Render the frames as the PNG files path(frame). The current frame and the output path of
-    the scene are put back afterwards."""
+    the scene are put back afterwards. `budget`: seconds; once the frames so far say that all
+    would take longer, it stops after the frame it rendered. Returns how many it rendered."""
+    import time
     scene = bpy.context.scene
     frame_before = scene.frame_current
+    began = time.monotonic()
     try:
         hulls = _hulls_hidden(scene) if scene.render.engine == 'BLENDER_WORKBENCH' else []
         with _changed([(scene.render, "filepath", scene.render.filepath)] + hulls), \
@@ -5370,14 +5382,19 @@ def _render_frames(frames, path):
                         done, len(frames)))
                 aif_render_frame(frame, path(frame))
                 progress(done + 1, len(frames), "frames")
+                spent = time.monotonic() - began
+                if budget and spent * len(frames) / (done + 1) > budget and \
+                        done + 1 < len(frames):
+                    return done + 1
     finally:
         scene.frame_set(frame_before)
+    return len(frames)
 
 
-def aif_render(directory, start=None, end=None, every=1, missing=False):
+def aif_render(directory, start=None, end=None, every=1, missing=False, budget=None):
     """Render the frames start to end (those of the scene by default) as DIR/0001.png and so on.
     `every`: every Nth frame only. `missing`: only those that have no file yet. Returns how many
-    frames were rendered."""
+    frames were rendered; with a `budget` (seconds, _render_frames) [rendered, of how many]."""
     scene = bpy.context.scene
     start = scene.frame_start if start is None else start
     end = scene.frame_end if end is None else end
@@ -5386,8 +5403,8 @@ def aif_render(directory, start=None, end=None, every=1, missing=False):
         return os.path.join(directory, "{:04d}.png".format(frame))
     frames = [frame for frame in range(start, end + 1, every)
               if not (missing and os.path.exists(path(frame)))]
-    _render_frames(frames, path)
-    return len(frames)
+    done = _render_frames(frames, path, budget)
+    return [done, len(frames)] if budget else done
 
 
 def aif_detach(directory, blend, start=None, end=None, every=1, missing=False):
@@ -5428,6 +5445,27 @@ def _key_range(*owners):
         for curve in _fcurves(owner) if hasattr(owner, "animation_data") else ():
             frames.extend(curve.range())
     return (min(frames), max(frames)) if frames else None
+
+
+# The kinds of data `gc` counts.
+_GC_KINDS = ("objects", "meshes", "curves", "materials", "textures", "images", "node_groups",
+             "actions", "worlds", "lights", "cameras", "armatures", "collections", "fonts",
+             "sounds", "movieclips", "particles", "grease_pencils", "pointclouds", "volumes",
+             "brushes", "palettes")
+
+
+def aif_gc():
+    """Remove the data nothing uses (no user, no fake user), then Python's garbage. Returns one
+    line: what went, by kind."""
+    import gc
+    kinds = [kind for kind in _GC_KINDS if hasattr(bpy.data, kind)]
+    before = {kind: len(getattr(bpy.data, kind)) for kind in kinds}
+    bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+    gc.collect()
+    gone = ["{:d} {:s}".format(before[kind] - len(getattr(bpy.data, kind)),
+                               kind.replace("_", " "))
+            for kind in kinds if before[kind] > len(getattr(bpy.data, kind))]
+    return "removed " + ", ".join(gone) if gone else "nothing unused"
 
 
 def aif_summary(limit=25):

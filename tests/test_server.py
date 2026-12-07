@@ -28,6 +28,7 @@ from harness import (  # noqa: E402
     blender_path, check, environment, finish, headless_command, spawn, start,
 )
 import client  # noqa: E402
+import harness  # noqa: E402
 
 STOPPED = "TimeoutError: stopped after {:s} s; give it more with --timeout S\n"
 PROBE = '''\
@@ -82,6 +83,42 @@ def raw(session, **request):
         sock.sendall(json.dumps(request).encode("utf-8") + b"\n")
         line = sock.makefile("rb").readline()
     return json.loads(line), len(line)
+
+
+def test_limits(session, process):
+    """A wrong token waits and is told of, a request too large is refused, and so is one
+    connection more than Blender takes at once; afterwards the channel works as before."""
+    began = time.monotonic()
+    answer, _length = raw(session, token="wrong", type="ping")
+    took = time.monotonic() - began
+    check("a wrong token: Invalid token, after a quarter of a second",
+          answer == {"ok": False, "error": "Invalid token"} and took >= 0.2, "%.2f s" % took)
+    for _ in range(9):
+        raw(session, token="wrong", type="ping")
+    time.sleep(0.2)
+    told = harness.output(process).count("requests with a wrong token in a minute")
+    check("10 in a minute: Blender's output tells of them, once", told == 1, str(told))
+    with socket.create_connection(("127.0.0.1", session["port"]), timeout=60) as sock:
+        sock.sendall(b"x" * (16 * 1024 * 1024 + 10) + b"\n")
+        line = sock.makefile("rb").readline()
+    check("a request of more than 16 MB: refused", json.loads(line) == {
+        "ok": False, "error": "The request is too large"}, line[:100])
+    idle = [socket.create_connection(("127.0.0.1", session["port"]), timeout=30)
+            for _ in range(32)]
+    try:
+        time.sleep(0.3)
+        with socket.create_connection(("127.0.0.1", session["port"]), timeout=30) as sock:
+            sock.sendall(json.dumps({"token": session["token"], "type": "ping"}).encode() + b"\n")
+            line = sock.makefile("rb").readline()
+        check("one connection more than 32 open: Too many connections",
+              json.loads(line) == {"ok": False, "error": "Too many connections"}, line[:100])
+    finally:
+        for sock in idle:
+            sock.close()
+    time.sleep(0.3)
+    answer, _length = raw(session, type="ping")
+    check("once they are closed, the channel answers again", answer.get("ok") is True,
+          str(answer)[:100])
 
 
 def hang_up(session, code, read=0):
@@ -504,6 +541,7 @@ def main():
         tests = ((test_results,), (test_big_result, session), (test_expression,),
                  (test_stderr, blender), (test_directory, session, directory, work),
                  (test_reset,), (test_ping,), (test_hang_up, session),
+                 (test_limits, session, process),
                  (test_two_clients, session), (test_kit_missing, session),
                  (test_latency, session), (test_quit, process, directory),
                  (test_terminate, blender, base, started), (test_sigpipe, blender, base, started),

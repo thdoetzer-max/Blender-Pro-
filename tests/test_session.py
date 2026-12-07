@@ -233,6 +233,40 @@ def test_not_blender(directory):
         os.remove(planted)
 
 
+def test_names(directory, blender):
+    """Two Blenders at once, each by its name: --name NAME before the command."""
+    started = []
+    for name in ("a", "b"):
+        code, text = cli_process("--name", name, "start", "--blender", blender)
+        state = json.loads(text) if code == 0 else {}
+        started.append(state.get("pid", 0))
+        check("--name {:s} start: a Blender of that name, its state says it".format(name),
+              code == 0 and state.get("name") == name, text.strip())
+    check("two Blenders, two processes", len(set(started)) == 2 and all(
+        client.pid_alive(pid) for pid in started), str(started))
+    cli_process("--name", "a", "run", "-c", "bpy.context.scene.name = 'SceneA'")
+    code_a, text_a = cli_process("--name", "a", "run", "-c", "bpy.context.scene.name")
+    code_b, text_b = cli_process("--name", "b", "run", "-c", "bpy.context.scene.name")
+    check("each command goes to the Blender of its name",
+          (text_a.strip(), text_b.strip()) == ('"SceneA"', '"Scene"'), text_a + text_b)
+    code, text = cli_process("--name", "a", "start", "--blender", blender)
+    check("start of a name that runs: that one, no third Blender",
+          code == 0 and json.loads(text).get("pid") == started[0], text.strip())
+    code, text = cli_process("--name", "c", "ping")
+    check("a name no Blender has: no Blender, exit 2", code == 2 and
+          text.strip() == client.NO_BLENDER, text.strip())
+    code, text = cli_process("--name", "a b", "ping")
+    check("a name with other characters: refused in one line", code == 2 and
+          text.strip() == "A name of a Blender has only A-Z a-z 0-9 _ -", text.strip())
+    cli_process("--name", "a", "stop")
+    check("--name a stop ends a, b runs on", not client.pid_alive(started[0]) and
+          client.pid_alive(started[1]) and cli_process("--name", "b", "ping")[0] == 0,
+          str(started))
+    cli_process("--name", "b", "stop")
+    check("and --name b stop ends b", not client.pid_alive(started[1]), str(started))
+    return started
+
+
 def test_stuck(blender):
     """A Blender stuck in code that does not return: start says so, stop ends it anyway."""
     code, text = cli_process("start", "--blender", blender)
@@ -272,6 +306,7 @@ def main():
             test_checkpoints(directory)
             test_stop(directory, started[-1])
             test_not_blender(directory)
+            started += test_names(directory, blender)
             started.append(test_stuck(blender))
         finally:
             # Never leave a Blender of the tests behind, whatever failed.

@@ -10,7 +10,9 @@ Start::
 
 or let the agent do it: ``python3 client.py start``.
 
-A TCP server on the loopback interface runs Python code on the main thread of Blender.
+A server runs Python code on the main thread of Blender: on Linux and macOS on a Unix socket in
+the session directory (channel-PID.sock, only the current user can open it), on Windows, or with
+BLENDER_AI_FIRST_PORT set to a number, on TCP on the loopback interface (0: any free port).
 Every request needs the token from the session file, which only the current user can read.
 Requests of several clients run one after the other.
 
@@ -113,6 +115,15 @@ UNDO_STEP = "aif step "
 CHANGES_NAMES_MAX = 4
 # Connection threads started with the channel, more start when all are busy (`_server_run`).
 CONNECTION_THREADS = 4
+# Connections open at once. One more is answered "Too many connections" and closed: a program
+# that opens them without end does not take Blender's memory and threads.
+CONNECTION_MAX = 32
+# Seconds before the answer to a wrong token: guessing it costs time (a token has 256 bits).
+WRONG_TOKEN_DELAY = 0.25
+# Wrong tokens within a minute that Blender's output tells of, once a minute.
+WRONG_TOKEN_TOLD = 10
+# Shares of the memory Blender may use, in percent: a step that takes it past one says so.
+MEMORY_TOLD = (50, 75, 90)
 # Seconds between two looks at the job that runs, before Blender 5.0 (`_tick`).
 TICK = 0.25
 
@@ -123,6 +134,7 @@ class _State:
         "closed",
         "home",
         "jobs",
+        "memory_told",
         "lock",
         "namespace",
         "note",
@@ -132,8 +144,10 @@ class _State:
         "running",
         "session_path",
         "socket",
+        "socket_path",
         "started",
         "token",
+        "wrong",
     )
 
     def __init__(self):
@@ -149,6 +163,8 @@ class _State:
         # The directory Blender started in. Requests without "cwd" run there.
         self.home = None
         self.jobs = queue.Queue()
+        # The share of the memory Blender may use (MEMORY_TOLD) that the agent was told of last.
+        self.memory_told = 0
         # For "left" and "watchdog" of a job, which a connection and the main thread both use.
         self.lock = threading.Lock()
         self.namespace = {}
@@ -163,8 +179,13 @@ class _State:
         self.running = None
         self.session_path = ""
         self.socket = None
+        # The file of the Unix socket, "" for TCP.
+        self.socket_path = ""
         self.started = time.monotonic()
         self.token = ""
+        # When requests with a wrong token came, by time.monotonic(), of the last minute; and
+        # when Blender's output last told of them.
+        self.wrong = [[], 0.0]
 
 
 _state = None
@@ -221,11 +242,125 @@ def _memory_mb_windows():
     return round(counters.WorkingSetSize / 1048576)
 
 
+def _memory_limit_mb():
+    """
+    The memory Blender may use, in MB: BLENDER_AI_FIRST_MEMORY_MB, else the least of the
+    machine's memory and the limit of its container (cgroup). None when it is not known.
+    """
+    import os
+
+    given = os.environ.get("BLENDER_AI_FIRST_MEMORY_MB", "").strip()
+    if given:
+        try:
+            return max(1, round(float(given)))
+        except ValueError:
+            pass
+    limits = []
+    try:
+        limits.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1048576)
+    except (ValueError, OSError, AttributeError):
+        pass
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = fh.read().strip()
+        except OSError:
+            continue
+        # "max", or a number that stands for none.
+        if value.isdigit() and int(value) < 1 << 50:
+            limits.append(int(value) / 1048576)
+    if os.name == "nt":
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong)] + [
+                (name, ctypes.c_ulonglong) for name in (
+                    "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual",
+                    "ullAvailVirtual", "ullAvailExtendedVirtual")]
+
+        status = Status()
+        status.dwLength = ctypes.sizeof(Status)
+        try:
+            if ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(status)):
+                limits.append(status.ullTotalPhys / 1048576)
+        except (OSError, AttributeError):
+            pass
+    return round(min(limits)) if limits else None
+
+
+def _memory_note():
+    """
+    One line when Blender has come past a share of the memory it may use (MEMORY_TOLD) that the
+    agent was not told of yet, else None. Below the first share again, it is told anew.
+    """
+    used, limit = _memory_mb(), _memory_limit_mb()
+    if not used or not limit:
+        return None
+    share = 100.0 * used / limit
+    passed = [told for told in MEMORY_TOLD if share >= told]
+    if not passed:
+        if share < MEMORY_TOLD[0] - 10:
+            _state.memory_told = 0
+        return None
+    if passed[-1] <= _state.memory_told:
+        return None
+    _state.memory_told = passed[-1]
+    return ("memory: Blender uses {:.1f} GB, {:.0f}% of the {:.1f} GB it may use: gc frees "
+            "data nothing uses; or save, stop and start a fresh Blender".format(
+                used / 1024, share, limit / 1024))
+
+
+# What start --sandbox stops in the agent's code (audit events, PEP 578): other programs, the
+# network, signals to other processes; and every event of ctypes, which could undo all of it.
+SANDBOX_EVENTS = frozenset((
+    "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
+    "os.forkpty", "os.startfile", "os.kill", "os.killpg", "socket.connect", "socket.bind",
+    "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "urllib.Request",
+))
+
+
+def _sandbox_on():
+    """True when Blender was started with start --sandbox (BLENDER_AI_FIRST_SANDBOX)."""
+    import os
+    return os.environ.get("BLENDER_AI_FIRST_SANDBOX", "").strip().lower() in ("1", "on", "yes")
+
+
+def _sandbox():
+    """
+    start --sandbox: an audit hook that refuses SANDBOX_EVENTS to the agent's code. Code is the
+    agent's when a frame of CODE_NAME (or a function it defined, called later by a timer or a
+    handler) is on the stack below the event, with no frame of this file in between: so the
+    channel itself, its time limit (ctypes) and its memory reading stay as they are. A hook
+    cannot be removed again. A guard against code that should not do so, no security boundary:
+    the channel runs any code of whoever has the token.
+    """
+    import sys
+
+    own = _sandbox.__code__.co_filename
+
+    def hook(event, _args):
+        if event not in SANDBOX_EVENTS and not event.startswith("ctypes."):
+            return
+        frame = sys._getframe(1)
+        while frame is not None:
+            name = frame.f_code.co_filename
+            if name == own:
+                return
+            if name == CODE_NAME:
+                raise PermissionError(
+                    "{:s}: not in this Blender, it runs in a sandbox (start --sandbox): no "
+                    "other programs, network or ctypes".format(event))
+            frame = frame.f_back
+
+    sys.addaudithook(hook)
+
+
 def _status():
     import os
     import time
 
-    return {
+    status = {
         "blender": bpy.app.version_string,
         "file": bpy.data.filepath,
         "pid": os.getpid(),
@@ -233,6 +368,11 @@ def _status():
         "rss_mb": _memory_mb(),
         "up_s": round(time.monotonic() - _state.started),
     }
+    if os.environ.get("BLENDER_AI_FIRST_NAME"):
+        status["name"] = os.environ["BLENDER_AI_FIRST_NAME"]
+    if _sandbox_on():
+        status["sandbox"] = True
+    return status
 
 
 class _Timeout(BaseException):
@@ -1055,6 +1195,12 @@ def _step(code, namespace, timeout, request):
                 response["changes"] = changes
     except Exception as ex:
         print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
+    try:
+        memory = _memory_note()
+    except Exception:
+        memory = None
+    if memory:
+        response["memory"] = memory
     return response
 
 
@@ -1312,9 +1458,8 @@ def _request_execute(request):
     if kind == "quit":
         _state.quit = True
         return {"ok": True, "result": None}
-    return {"ok": False, "error": "Unknown request type {!r}, known: exec ping reset quit".format(
-        kind,
-    )}
+    return {"ok": False, "error": "Unknown request type {!r}, known: exec ping reset quit "
+            "alive".format(kind)}
 
 
 def _job_run(state, job):
@@ -1787,6 +1932,24 @@ def _hung_up(connection):
         return True
 
 
+def _wrong_token(state):
+    """
+    A request with a wrong token: wait before the answer; tell Blender's output when many came.
+    """
+    import time
+
+    now = time.monotonic()
+    with state.lock:
+        times = state.wrong[0] = [t for t in state.wrong[0] if now - t < 60.0] + [now]
+        tell = len(times) >= WRONG_TOKEN_TOLD and now - state.wrong[1] >= 60.0
+        if tell:
+            state.wrong[1] = now
+    if tell:
+        print("AI-first: {:d} requests with a wrong token in a minute: a program other than "
+              "client.py tries the channel".format(len(times)), flush=True)
+    time.sleep(WRONG_TOKEN_DELAY)
+
+
 def _connection_handle(state, connection):
     import hmac
     import json
@@ -1822,6 +1985,22 @@ def _connection_handle(state, connection):
                         hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8"))
                 ):
                     response = {"ok": False, "error": "Invalid token"}
+                    _wrong_token(state)
+
+            if response is None and request.get("type") == "alive":
+                # Answered here, not by the main thread: whether a step runs and how long, for
+                # a watchdog that tells a long step from a stuck one (start --watch).
+                running = state.running
+                began = running.get("began") if running else None
+                try:
+                    stream.write(json.dumps({"ok": True, "result": {
+                        "busy": round(time.monotonic() - began, 1) if began else None,
+                        "limit": running["request"].get("timeout") if running else None,
+                    }}).encode("utf-8") + b"\n")
+                    stream.flush()
+                except OSError:
+                    return
+                continue
 
             close = response is not None
             job = None
@@ -1918,6 +2097,7 @@ def _server_run(state, sock):
     for _ in range(CONNECTION_THREADS):
         worker()
     idle[0] = CONNECTION_THREADS
+    threads = [CONNECTION_THREADS]
     while True:
         try:
             connection, _address = sock.accept()
@@ -1926,9 +2106,18 @@ def _server_run(state, sock):
             return
         with lock:
             spare = idle[0] > 0
+            busy = threads[0] - idle[0]
             if spare:
                 idle[0] -= 1
+        if busy >= CONNECTION_MAX:
+            try:
+                connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
+            except OSError:
+                pass
+            connection.close()
+            continue
         if not spare:
+            threads[0] += 1
             worker()
         waiting.put(connection)
 
@@ -1956,6 +2145,36 @@ def _directory_private(directory):
         pass
 
 
+def _socket_unix(path):
+    """
+    A Unix socket bound at `path`, open to the current user alone; None where there is none to
+    have: Windows, BLENDER_AI_FIRST_PORT set to a number, a path longer than a socket takes.
+    """
+    import os
+    import socket
+
+    wanted = os.environ.get("BLENDER_AI_FIRST_PORT", "").strip().lower()
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX") or wanted not in ("", "unix"):
+        return None
+    # macOS takes 104 bytes, Linux 108.
+    if len(os.fsencode(path)) > 100:
+        return None
+    if os.path.exists(path):
+        # Of a Blender that crashed and had this process ID.
+        os.remove(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        umask = os.umask(0o177)
+        try:
+            sock.bind(path)
+        finally:
+            os.umask(umask)
+    except OSError:
+        sock.close()
+        return None
+    return sock
+
+
 def _server_start(state):
     import sys
     import json
@@ -1977,29 +2196,32 @@ def _server_start(state):
         # Started in a directory that was removed since.
         state.home = None
 
-    try:
-        port = int(os.environ.get("BLENDER_AI_FIRST_PORT", PORT_DEFAULT))
-    except ValueError:
-        port = PORT_DEFAULT
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        # Only the loopback interface, never reachable from other machines.
+    pid = os.getpid()
+    sock = _socket_unix(os.path.join(directory, "channel-{:d}.sock".format(pid)))
+    if sock is not None:
+        state.socket_path = sock.getsockname()
+    else:
         try:
-            sock.bind(("127.0.0.1", port))
-        except OSError:
-            # In use, for example by another Blender. Use any free port.
-            sock.bind(("127.0.0.1", 0))
+            port = int(os.environ.get("BLENDER_AI_FIRST_PORT") or PORT_DEFAULT)
+        except ValueError:
+            port = PORT_DEFAULT
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if not state.socket_path:
+            # Only the loopback interface, never reachable from other machines.
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                # In use, for example by another Blender. Use any free port.
+                sock.bind(("127.0.0.1", 0))
+            state.port = sock.getsockname()[1]
         sock.listen(8)
 
-        pid = os.getpid()
-        state.port = sock.getsockname()[1]
         state.token = secrets.token_urlsafe(32)
         state.session_path = os.path.join(directory, "session-{:d}.json".format(pid))
 
         session = {
             "pid": pid,
-            "port": state.port,
             "token": state.token,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "blender": bpy.app.version_string,
@@ -2012,6 +2234,15 @@ def _server_start(state):
             "gpu": "off" if os.environ.get("BLENDER_AI_FIRST_GPU", "").strip().lower() in (
                 "off", "0", "no") else "on",
         }
+        if os.environ.get("BLENDER_AI_FIRST_NAME"):
+            # client.py --name NAME: several Blenders at once, each by its name.
+            session["name"] = os.environ["BLENDER_AI_FIRST_NAME"]
+        if _sandbox_on():
+            session["sandbox"] = True
+        if state.socket_path:
+            session["socket"] = state.socket_path
+        else:
+            session["port"] = state.port
         # Only readable by the current user, it contains the token.
         path_temp = state.session_path + ".tmp"
         if os.path.exists(path_temp):
@@ -2022,6 +2253,8 @@ def _server_start(state):
         os.replace(path_temp, state.session_path)
     except BaseException:
         sock.close()
+        if state.socket_path:
+            os.remove(state.socket_path)
         raise
 
     state.socket = sock
@@ -2041,6 +2274,12 @@ def _server_stop(state):
         except OSError:
             pass
         state.socket = None
+    if state.socket_path:
+        try:
+            os.remove(state.socket_path)
+        except OSError:
+            pass
+        state.socket_path = ""
     if state.session_path:
         try:
             os.remove(state.session_path)
@@ -2097,9 +2336,12 @@ def serve():
     _server_start(state)
     _state = state
     atexit.register(_atexit)
-    print("AI-first: channel on 127.0.0.1:{:d}, session file {:s}".format(
-        state.port, state.session_path,
+    print("AI-first: channel on {:s}, session file {:s}{:s}".format(
+        state.socket_path or "127.0.0.1:{:d}".format(state.port), state.session_path,
+        ", sandbox" if _sandbox_on() else "",
     ), flush=True)
+    if _sandbox_on():
+        _sandbox()
     _undo_watch()
     _quiet_install()
     job = None
