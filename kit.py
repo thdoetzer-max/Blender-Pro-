@@ -2,64 +2,132 @@
 
 The helpers run in a namespace of their own and are copied into the one the agent's code runs
 in. So a variable of the agent with the name of a helper (`col`, `key`, `camera`) costs it that
-one helper and breaks nothing else. REFERENCE below is what the
-agent has to read to use them (`client.py help`). Keep it short: it is the price of the kit in
-every session. Only general helpers belong here, nothing that is made for one scene.
+one helper and breaks nothing else. REFERENCE below is what the agent reads to use them: its
+core in every session (`client.py help`), a topic or one entry when it needs them. Keep the core
+short: it is the price of the kit in every session. Only general helpers belong here, nothing
+that is made for one scene.
 
 An agent often runs a step again after an error. So a helper that is given a name that exists
 replaces or rebuilds what has it, and the scene does not fill up with copies (Box.001).
 """
 
+# What `client.py help` prints, read from here without running this file. First the core, which
+# the agent reads in every session: keep it short, tests/test_help.py holds its budget. Then the
+# topics, each from a line "## NAME: what it holds" on; `help NAME` prints one. In a topic, a
+# line with two spaces in front starts the entry of a helper (its signature as in its def, then
+# at least three spaces and what it does) or of a command (its arguments as in client.py);
+# lines with more spaces go on with it, `help NAME` prints that entry alone. Lines at the left
+# are notes of the topic. Every helper and every command has one entry, the core's line of
+# commands is made from them. A new helper or command: an entry in the topic of its area. A
+# topic without entries is not listed in the core yet.
 REFERENCE = """\
-Code sent with `client.py run` already has bpy, math, random, Vector and these helpers.
-Colors: "#rrggbb", "#rgb" or (r, g, b) 0-1, all sRGB. rot= is in degrees, all else as in bpy.
-A helper name you assign to is your variable from then on (back with name = _aif["name"]),
-the other helpers keep working. A name that exists is replaced, a material rebuilt in
-place: steps can run again.
-  clear(frames=1, fps=24)      remove all objects and unused data, set the frame range
-  col(color)                   linear (r, g, b) for bpy
-  toon(name, base, shadow, split=0.35)   material with two flat colors, needs a light
-  flat(name, color, strength=1)          material with one unlit color
-  gradient(name, [(pos, color), ...], axis="Y")   unlit gradient across the object
-  pbr(name, color, roughness=0.5, metallic=0, emission=None, strength=1)   lit material
-  ink(ob, width=0.03)          dark outline around a mesh object
+Code you `run` has bpy, math, random, Vector and these helpers. One expression returns its
+value, else set `result = ...`; print() works. Paths are relative to your directory.
+Colors: "#rrggbb", "#rgb" or (r, g, b) 0-1, sRGB (col(color): linear for bpy). rot= is in
+degrees, all else as in bpy. A name that exists is replaced, a material rebuilt in place: steps
+can run again. Assign to a helper's name and it is yours (back: key = _aif["key"]).
+  clear(frames=1, fps=24)   remove all objects and unused data, set the frame range
+  add(kind, mat, name=None, loc=(0,0,0), rot=(0,0,0), scale=None, **op)   new mesh object;
+      kind: plane cube circle sphere ico cylinder cone torus monkey grid
+  flat(name, color)   toon(name, base, shadow)   pbr(name, color, roughness=0.5, metallic=0)
+      materials: unlit; lit and shadow color, needs a light; lit
+  light(kind, name, energy, loc=(0,0,0), target=None)   kind: SUN POINT SPOT AREA
+  world(color, strength=1)   background color
+  camera(loc, target, lens=35)   scene camera, looks at target; frame() moves it to fit all
+  key(ob, frame, location=(0,0,2), rot_z=90, interp="LINEAR")   set values, keyframe them
+  render_setup(width, height, samples=32, engine="EEVEE")   or CYCLES, WORKBENCH
+`check` prints only problems: E must be fixed, W is a hint.
+## session: the Blender, your code, files
+  start [--blender PATH]   a headless Blender, unless one runs; prints its state
+  stop   quit Blender, only when the user asks
+  ping   state of Blender: version, open file, pid, rss_mb (memory), up_s
+  help [TOPIC|NAME ...]   the core; a topic; the entry of a helper or command
+  run [FILE|-c CODE] [--timeout S] [--full]   your Python code in Blender, from FILE, CODE or
+      stdin (FILE - or none); stopped after S seconds (100, 0: never); --full: long output
+      is not shortened
+  stats [--reset]   what this session cost you so far; --reset: then count from zero
+  save FILE   save the scene as a .blend file
+--pid N before a command talks to the Blender of that process, else to the newest.
+Warnings about your code come on stderr: fix them, they mean deprecated or wrong API.
+## objects: make, copy, place and remove objects
+  clear(frames=1, fps=24)   remove all objects and unused data, set frames 1 to `frames`
   add(kind, mat, name=None, loc=(0,0,0), rot=(0,0,0), scale=None, smooth=None,
       ink_width=None, shadow=None, **op)   new mesh object; kind: plane cube circle sphere
-      ico cylinder cone torus monkey grid; smooth: True, False or degrees, sharper edges stay
-      (cylinder, cone: 30); **op goes to the mesh operator (size=, radius=, vertices=, depth=)
+      ico cylinder cone torus monkey grid; scale: a number or (x, y, z); smooth: True, False
+      or degrees, sharper edges stay (cylinder, cone: 30); ink_width: an outline;
+      shadow=False: casts none; **op goes to the mesh operator (size=, radius=, depth=, ...)
   text(body, mat, name=None, loc=(0,0,0), rot=(90,0,0), size=1, extrude=0.05,
-      align="CENTER")          3D text centered on loc, read from -Y
+      align="CENTER")   3D text centered on loc, read from -Y
+  finish(mat, smooth=True, name=None)   give the object a bpy.ops ..._add() just made the
+      material, smoothing (as in add) and name; returns it
+  parent(child, parent)   child keeps its place in the world; parent None: unparent
+  delete(pattern)   remove the objects matching ("Tree*"; or objects, a list) and their unused
+      data; returns how many
+  scatter(ob, count, area=(-5,5,-5,5), seed=0, scale=(0.8,1.2), rot_z=True, z=None)
+      ob and count-1 linked copies at random in area (x0, x1, y0, y1); returns them
+  ring(ob, count, radius, center=(0,0), face=True)   ob and count-1 linked copies on a
+      circle, turned along it; returns them
+Helpers that make something return it. scatter and ring run again replace their copies.
+## modelling: the shape of objects
+  modifier(ob, kind, name=None, **settings)   add a modifier, or set the one of that name:
+      modifier(ob, "BEVEL", width=0.1); kind as in bpy or as Blender shows it ("Array");
+      returns it
+## materials: colors and materials
+  col(color)   linear (r, g, b) for bpy, from "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1
+  flat(name, color, strength=1)   material with one unlit color
+  toon(name, base, shadow, split=0.35)   two flat colors, lit and shadow; needs a light
+  pbr(name, color, roughness=0.5, metallic=0, emission=None, strength=1)   lit material
+      (Principled BSDF); emission: it glows in that color
+  gradient(name, stops, axis="Y")   unlit gradient across the object along axis; stops:
+      [(position 0-1, color), ...]
+  ink(ob, width=0.03)   dark outline around a mesh object; again: the new width
+  material(name)   (material, node tree) with the tree emptied, to build your own nodes
+A material made again with its name is rebuilt in place, its objects keep it.
+## light: lights and the world
   light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), color=None, target=None, **data)
-      kind: SUN POINT SPOT AREA; target=(x,y,z) or an object aims it
-  world(color, strength=1)     background color
+      kind: SUN POINT SPOT AREA; target (x, y, z) or an object aims it; **data sets the
+      light: size=, spot_size=, ...
+  world(color, strength=1)   background color, it lights the scene too
+## camera: cameras and what they see
+  camera(loc, target, lens=35, ortho=None, name="Camera")   scene camera that looks at
+      target (point or object); ortho: orthographic with that scale
+  frame(objects=None, cam=None, margin=0.1)   move the camera along its view until the
+      objects (names too) just fit; None: all but big planes
+  cut(frame, cam)   cam is the scene camera from frame on
+## animation: keyframes
   key(ob, frame, *paths, interp="LINEAR", **values)   set values and keyframe them:
       key(ob, 24, location=(0,0,2)); one axis: location_z=2; rot=, rot_z= in degrees;
       energy=, lens= of ob.data, strength=, color= of a material or world are found;
       other paths: key(ob, 24, "data.energy") keys as is, **{"data.energy": 5} sets;
       interp until the next key: BEZIER EASE_IN EASE_OUT CONSTANT ...
-  camera(loc, target, lens=35, ortho=None, name="Camera")  looks at target (point or
-      object); ortho: scale
-  cut(frame, cam)              cam is the scene camera from frame on
+## rigging: armatures and bones; no helpers yet, use bpy
+## physics: rigid bodies, cloth, baking; no helpers yet, use bpy
+## render: settings and output
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
-      engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video)
-  frame(objects=None, cam=None, margin=0.1)  dolly camera to fit them; None: all but big planes
-  parent(child, parent)        child keeps its place; parent None: unparent
-  delete(pattern)              remove objects matching ("Tree*") and their unused data; count
-  scatter(ob, count, area=(-5,5,-5,5), seed=0, scale=(0.8,1.2), rot_z=True, z=None)
-      ob and count-1 linked copies at random in area (x0, x1, y0, y1); returns them
-  ring(ob, count, radius, center=(0,0), face=True)   the same on a circle, turned along it
-  modifier(ob, kind, name=None, **settings)   add or set: modifier(ob, "BEVEL", width=0.1)
-One expression returns its value, else set `result = ...`; print() works. Vectors come
-back as lists, floats with 6 digits. Paths are relative to your directory. Warnings about
-your code come on stderr.
-Other commands: start | stop | scene | inspect NAME | look FILE [--frame N] [--fast] |
-preview FILE [--count 8] (frames of the animation in one fast picture) |
-render DIR [--every N] [--missing] | video DIR FILE | sheet DIR FILE |
-check [DIR] [--video FILE] | save FILE | checkpoint [NAME] | restore NAME |
-reset (forget your variables) | stats [--reset].
-run stops code after --timeout S (100, 0: never). restore finds a crashed Blender's
-checkpoints too (listed as old:NAME).
-check prints only problems: E must be fixed, W is a hint.
+      engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video);
+      flat_colors: no tone mapping, the colors as chosen
+  render DIR [--start N] [--end N] [--every N] [--missing]   the frames as DIR/0001.png ...;
+      --every N: every Nth only, a quick look; --missing: the frames without a file
+  video DIR FILE   cut the rendered frames into an H.264 video
+## compositing: effects on the rendered picture; no helpers yet, use bpy
+## check: see the scene and find problems
+  scene   short summary of the scene
+  inspect NAME   facts about objects (* and ? work), defaults left out
+  look FILE [--frame N] [--width 480] [--fast]   one frame as a small picture; --fast:
+      Workbench in solid colors, the layout in a fraction of the time
+  preview FILE [--count 8] [--columns 4] [--width 240]   frames of the animation in one
+      picture, fast like look --fast, nothing rendered
+  sheet DIR FILE [--count 8] [--columns 4] [--width 320]   rendered frames in one picture
+  check [DIR] [--video FILE] [--frames N]   quality gate: the scene, rendered frames and their
+      video; prints only problems, E must be fixed, W is a hint; --frames: how many there are
+## assets: import, export, append; no helpers yet, use bpy
+## recovery: go back, stopped steps, crashes
+  checkpoint [NAME]   keep the scene as it is now; no NAME: list them
+  restore NAME   back to a checkpoint, your variables follow; old:NAME: of a crashed Blender
+  reset   forget your variables, keep bpy and the helpers
+A step stopped by its timeout leaves the scene as far as the code got. A command your tool
+killed stops its step; the next one says so. render DIR --missing goes on with a render.
+After a crash, start names the checkpoints left.
 """
 
 import contextlib

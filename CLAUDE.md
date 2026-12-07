@@ -5,8 +5,8 @@ else uses it. You see the scene only through the commands below.
 
 - Use only `python3 client.py ...` from this folder. Never the `mcp__blender__*` tools: they
   drive another Blender.
-- `python3 client.py help` once per session lists helpers and commands. Do not read the `.py`
-  files of this folder, that only costs tokens.
+- `python3 client.py help` once per session; `help TOPIC` or `help NAME` when you need more. Do
+  not read the `.py` files of this folder, that only costs tokens.
 - `python3 client.py ping` finds no Blender: `python3 client.py start`.
 
 ## Working

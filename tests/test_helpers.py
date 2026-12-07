@@ -9,7 +9,6 @@ import ast
 import json
 import math
 import os
-import re
 import sys
 import tempfile
 
@@ -432,22 +431,30 @@ def test_extras():
 
 
 def helpers():
-    """The public functions of kit.py above the part for the commands. material() and finish()
-    are for code that builds its own, the agent does not need to read about them."""
-    with open(os.path.join(os.path.dirname(HERE), "kit.py"), encoding="utf-8") as fh:
-        head = fh.read().split("# Used by the commands of client.py")[0]
-    return {node.name for node in ast.parse(head).body if isinstance(node, ast.FunctionDef) and
-            not node.name.startswith("_")} - {"material", "finish"}
+    """The public functions of kit.py and qc.py that the agent's code calls. Those for the
+    commands of client.py start with aif_ or qc_."""
+    names = set()
+    for name in ("kit.py", "qc.py"):
+        with open(os.path.join(os.path.dirname(HERE), name), encoding="utf-8") as fh:
+            names |= {node.name for node in ast.parse(fh.read()).body
+                      if isinstance(node, ast.FunctionDef) and
+                      not node.name.startswith(("_", "aif_", "qc_"))}
+    return names
 
 
 def test_reference():
-    """Every helper is in the text the agent reads, and every helper there exists."""
-    names, text = helpers(), client.reference()
-    listed = set(re.findall(r"^  (\w+)\(", text, re.M))
-    check("the reference lists every helper and only those", listed == names,
+    """Every helper has one entry in the topics of the reference, every entry there exists.
+    The core that `help` prints shows only some, test_help.py checks it and the commands."""
+    names, ref = helpers(), client.reference()
+    listed = {name for name, places in ref.entries.items()
+              if places[0][1][0].startswith("  " + name + "(")}
+    check("the reference has an entry for every helper and only for those", listed == names,
           "missing %s, unknown %s" % (sorted(names - listed), sorted(listed - names)))
+    twice = sorted(name for name in listed if len(ref.entries[name]) > 1)
+    check("each helper has one entry only", not twice, " ".join(twice))
+    text = "\n".join([ref.core()] + [ref.topic(topic) for topic in ref.topics])
     check("its lines are short", max(len(line) for line in text.splitlines()) <= 96)
-    print("reference: %d characters, %d lines" % (len(text), len(text.splitlines())))
+    print("reference: core %d characters, %d in all" % (len(ref.core()), len(text)))
 
 
 def main():

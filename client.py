@@ -189,12 +189,119 @@ def blender_side():
 
 
 def reference():
-    """The text an agent reads to use the helpers, taken from kit.py without running it."""
+    """What an agent reads to use the helpers and commands, taken from kit.py without running
+    it, so `help` needs no Blender. A Reference."""
     with open(os.path.join(HERE, "kit.py"), encoding="utf-8") as fh:
         for node in ast.parse(fh.read()).body:
-            if isinstance(node, ast.Assign) and node.targets[0].id == "REFERENCE":
-                return node.value.value
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "REFERENCE":
+                return Reference(node.value.value)
     raise RuntimeError("kit.py has no REFERENCE")
+
+
+class Reference:
+    """kit.REFERENCE in its parts (its format is explained there): the core that `help` prints
+    in every session, the topics, and the entry of each helper and command.
+
+    Only the core is read every time, so it stays short; the rest costs tokens only when the
+    agent asks for it.
+    """
+    WIDTH = 96
+
+    def __init__(self, text):
+        core, *parts = re.split(r"^## ", text, flags=re.M)
+        self.text = core.rstrip("\n")
+        # name: [header, line, ...]
+        self.topics = {}
+        # name: [(topic, [line, ...]), ...]; a name documented twice has two, tests look.
+        self.entries = {}
+        for part in parts:
+            lines = part.rstrip("\n").split("\n")
+            topic = lines[0].split(":")[0].strip()
+            self.topics[topic] = lines
+            entry = None
+            for line in lines[1:]:
+                head = re.match(r"  ([a-z_][\w-]*)", line)
+                if head:
+                    entry = [line]
+                    self.entries.setdefault(head.group(1), []).append((topic, entry))
+                elif entry is not None and line.startswith("   "):
+                    entry.append(line)
+                else:
+                    entry = None
+
+    def listed(self):
+        """The topics that hold entries; one still empty is a slot for helpers to come."""
+        return [topic for topic in self.topics
+                if any(places[0][0] == topic for places in self.entries.values())]
+
+    def commands(self):
+        """{name: synopsis} of the command entries in their order, as "look FILE [--fast]"."""
+        found = {}
+        for name, places in self.entries.items():
+            head = places[0][1][0][2:]
+            if not head.startswith(name + "("):
+                found[name] = re.split(r" {3,}", head)[0]
+        return found
+
+    def core(self):
+        """The text of `help`: the core of kit.py, the commands without their options, and the
+        topics in one line at the end."""
+        lines, line = [], "Commands:"
+        for synopsis in self.commands().values():
+            item = " " + re.sub(r" \[--[^\]]*\]", "", synopsis) + " |"
+            if len(line + item) > self.WIDTH:
+                lines.append(line)
+                line = item[1:]
+            else:
+                line += item
+        lines.append(line.rstrip(" |"))
+        return "\n".join([self.text] + lines + [
+            "More: help TOPIC, help NAME (a helper or command, all its options)",
+            "Topics: " + " ".join(self.listed())])
+
+    def topic(self, name):
+        lines = self.topics[name]
+        return "\n".join([lines[0].strip()] + lines[1:])
+
+    def entry(self, name):
+        return "\n".join(line[2:] for line in self.entries[name][0][1])
+
+    def unknown(self, name):
+        """One line: the topics and names that come close or mention it, else the topics."""
+        close = difflib.get_close_matches(name, list(self.topics) + list(self.entries), 3)
+        word = re.compile(r"(?<![\w-]){:s}(?![\w-])".format(re.escape(name)), re.I)
+        for topic, lines in self.topics.items():
+            notes = [lines[0]] + [line for line in lines[1:] if not line.startswith("  ")]
+            if any(word.search(line) for line in notes):
+                close.append(topic)
+        for entry, places in self.entries.items():
+            if any(word.search(line) for line in places[0][1]):
+                close.append(entry)
+        close = list(dict.fromkeys(close))[:6]
+        return "no topic or name {:s}; {:s}".format(
+            name, "see " + " ".join(close) if close else "topics: " + " ".join(self.listed()))
+
+
+def show_help(names, out):
+    """`help`: the core, or each topic or entry named. Returns the exit code, 1 when a name
+    is unknown: it gets one line on stderr with what comes close."""
+    ref = reference()
+    if not names:
+        out(ref.core())
+        return 0
+    code = 0
+    for name in names:
+        # add() as written in code, or Add.
+        key = name.strip().lower()
+        key = key[:-2] if key.endswith("()") else key
+        if key in ref.topics:
+            out(ref.topic(key))
+        elif key in ref.entries:
+            out(ref.entry(key))
+        else:
+            out(ref.unknown(key), sys.stderr)
+            code = 1
+    return code
 
 
 def trim_error(error, shift=0):
@@ -870,7 +977,8 @@ def build_parser():
     start.add_argument("--blender", help="the Blender to start, or a Python with bpy")
     commands.add_parser("stop", help="quit Blender")
     commands.add_parser("ping", help="state of Blender")
-    commands.add_parser("help", help="the helpers that `run` code can use")
+    commands.add_parser("help", help="the core reference; or topics, helpers and commands "
+                        "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
     commands.add_parser("scene", help="short summary of the scene")
     stats = commands.add_parser("stats", help="what the session cost the agent so far")
     stats.add_argument("--reset", action="store_true", help="then count from zero")
@@ -973,7 +1081,8 @@ def command(args, blender, out, stdin):
     # What Blender prints by itself ("Info: Saved ...") is of no use to the agent.
     blender.output = lambda text: None
     if name == "help":
-        pass
+        # Printed already, Blender or not: here it is only counted.
+        return args.help_exit, 0
     elif name == "ping":
         out(state_line(blender.ping()["result"]))
     elif name in ("checkpoint", "restore"):
@@ -1067,12 +1176,13 @@ def main(argv=None, stdin=None):
     if args.command == "stop":
         return stop_blender(args, out)
     if args.command == "help":
-        out(reference())
+        # From kit.py, so it works without a Blender. One that runs counts it in `stats`.
+        args.help_exit = show_help(args.names, out)
     try:
         blender = Blender(pid=args.pid)
     except (RuntimeError, OSError) as ex:
         if args.command == "help":
-            return 0
+            return args.help_exit
         print(ex, file=sys.stderr)
         return 2
     blender.output_note = lambda text: out(text, sys.stderr)
