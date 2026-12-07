@@ -29,7 +29,7 @@ import client  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 STOPPED = "TimeoutError: stopped after {:s} s; give it more with --timeout S\n"
-NOTE = re.compile(r"previous step stopped: its client left after \d+ s\n")
+NOTE = re.compile(r"previous step stopped: its client left after \d+ s( at [^\n]+)?\n")
 # A helper as kit.py has them: it runs in the namespace of the kit and asks _cancelled() between
 # its parts. It swallows the stop, as Blender does during a render, so only the question can end
 # it; then it raises, as the render of the kit does.

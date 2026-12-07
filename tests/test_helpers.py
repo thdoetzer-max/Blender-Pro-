@@ -358,7 +358,7 @@ def test_render_setup():
           engines == ["BLENDER_WORKBENCH", "BLENDER_EEVEE"], str(engines))
     code, text = error('render_setup(320, 180, engine="luxcore")')
     check("an unknown engine is one short line", code == 1 and text.splitlines()[-1] ==
-          "ValueError: no engine 'luxcore', use EEVEE, CYCLES or WORKBENCH",
+          "ValueError: no engine 'luxcore', use EEVEE, CYCLES, WORKBENCH or AUTO",
           text.strip().replace("\n", " | "))
 
 
