@@ -76,21 +76,54 @@ jobs:
         with:
           python-version: "3.13"
           architecture: arm64
-      # As on Windows x64 (tests.yml): Mesa's OpenGL on Direct3D 12 WARP, here its ARM64 build.
-      - name: OpenGL on the CPU, Mesa on Direct3D 12 WARP
+      - name: bpy 5.3
+        run: python -m pip install -q "bpy==5.3.*"
+      # As on Windows x64 (tests.yml): Mesa's OpenGL on Direct3D 12 WARP, here an ARM64 build.
+      # mesa-dist-win has none (its archives hold x64 and x86); mmozeiko/build-mesa has. Each
+      # archive is searched for an opengl32.dll whose PE header says ARM64 (0xAA64), a d3d12
+      # build first; Direct3D 12 compiles shaders with dxil.dll, from the Windows SDK. doctor
+      # then says whether Blender draws: if not with d3d12, llvmpipe; if not at all, Cycles
+      # stands in (BLENDER_AI_FIRST_GPU=off).
+      - name: OpenGL on the CPU, Mesa for ARM64
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download 26.0.3 -R pal1000/mesa-dist-win -p "mesa3d-*-release-msvc.7z" -O mesa.7z
-          7z x mesa.7z -omesa -y | Out-Null
+          function Machine($path) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            return [BitConverter]::ToUInt16($bytes, $pe + 4)
+          }
+          gh release download -R mmozeiko/build-mesa -p "*arm64*" -D mesa-arm64
+          $found = $null
+          $archives = Get-ChildItem mesa-arm64 -File | Sort-Object { -not ($_.Name -match "d3d12") }
+          foreach ($archive in $archives) {
+            $dir = "mesa-arm64\" + $archive.BaseName
+            7z x $archive.FullName "-o$dir" -y | Out-Null
+            foreach ($dll in Get-ChildItem $dir -Recurse -Filter opengl32.dll) {
+              "{0}: machine 0x{1:X4}" -f $dll.FullName, (Machine $dll.FullName)
+              if (-not $found -and (Machine $dll.FullName) -eq 0xAA64) { $found = $dll.Directory }
+            }
+          }
           $python = Split-Path "${{ steps.python.outputs.python-path }}"
-          $arm = Get-ChildItem mesa -Directory | Where-Object { $_.Name -match "arm64|aarch64" } | Select-Object -First 1
-          "Mesa for ARM: $($arm.Name)"
-          Get-ChildItem "$($arm.FullName)\opengl32.dll", "$($arm.FullName)\libgallium_wgl.dll", "$($arm.FullName)\libglapi.dll", "$($arm.FullName)\dxil.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $python
-          "GALLIUM_DRIVER=d3d12" >> $env:GITHUB_ENV
-      - name: bpy 5.3
-        run: python -m pip install -q "bpy==5.3.*"
+          if (-not $found) {
+            "::warning::No Mesa for ARM64: Blender cannot draw, Cycles stands in"
+            "BLENDER_AI_FIRST_GPU=off" >> $env:GITHUB_ENV
+            exit 0
+          }
+          "Mesa for ARM64: $($found.FullName)"
+          Get-ChildItem $found.FullName -Filter *.dll | Copy-Item -Destination $python
+          $dxil = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Redist" -Recurse -Filter dxil.dll -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "arm64" } | Select-Object -First 1
+          if ($dxil) { "dxil.dll: $($dxil.FullName)"; Copy-Item $dxil.FullName $python } else { "no dxil.dll for ARM64" }
+          foreach ($driver in "d3d12", "llvmpipe") {
+            $env:GALLIUM_DRIVER = $driver
+            $text = python client.py doctor --blender "${{ steps.python.outputs.python-path }}" 2>&1 | Out-String
+            ($text -split "`n") | Where-Object { $_ -match "^(ok|W|E) gpu" }
+            if ($text -notmatch "(?m)^E gpu") { "GALLIUM_DRIVER=$driver" >> $env:GITHUB_ENV; exit 0 }
+          }
+          "::warning::Mesa for ARM64 does not let Blender draw: Cycles stands in"
+          "BLENDER_AI_FIRST_GPU=off" >> $env:GITHUB_ENV
       - name: doctor
         continue-on-error: true
         run: python client.py doctor --blender "${{ steps.python.outputs.python-path }}"
