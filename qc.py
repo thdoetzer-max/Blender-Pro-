@@ -30,6 +30,10 @@ _COPY_NAME = re.compile(r"^(.+)\.\d{3,}$")
 _TOUCH = 0.005
 
 
+def _num_qc(value):
+    return "{:g}".format(round(value, 3))
+
+
 def _names(names, limit=4):
     names = sorted(names)
     text = ", ".join(names[:limit])
@@ -515,6 +519,79 @@ def _qc10_unweighted(ob):
     return free / len(ob.data.vertices)
 
 
+def _qc15_inside(point, ob, depsgraph):
+    """True when the point is inside the closed mesh of ob: a ray from it crosses the surface an
+    odd number of times."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    tree = BVHTree.FromObject(ob, depsgraph)
+    to_local = ob.matrix_world.inverted()
+    start, direction, hits = to_local @ point, Vector((0.0, 0.0, 1.0)), 0
+    for _step in range(64):
+        hit = tree.ray_cast(start, direction)
+        if hit[0] is None:
+            break
+        hits += 1
+        start = hit[0] + direction * 1e-4
+    return hits % 2 == 1
+
+
+def _qc15_lights_inside(scene, depsgraph):
+    """Point, spot and area lights inside a closed mesh: their light can not get out."""
+    from mathutils import Vector
+    found = []
+    solids = [ob for ob in scene.objects if ob.type == 'MESH' and not ob.hide_render and
+              min(ob.dimensions) > 0]
+    for lamp in scene.objects:
+        if lamp.type != 'LIGHT' or lamp.hide_render or lamp.data.type == 'SUN':
+            continue
+        point = lamp.matrix_world.translation
+        for ob in solids:
+            corners = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
+            if all(min(c[i] for c in corners) <= point[i] <= max(c[i] for c in corners)
+                   for i in range(3)) and _qc15_inside(point, ob.evaluated_get(depsgraph),
+                                                       depsgraph):
+                found.append("{:s} in {:s}".format(lamp.name, ob.name))
+                break
+    return found
+
+
+def _qc15_sizes(objects, scenery):
+    """Objects far bigger or smaller than the rest, or of sizes no scene has: a sign of mixed
+    units (centimeters taken as meters) on import."""
+    sizes = {ob.name: max(ob.dimensions) for ob in objects
+             if ob.name not in scenery and max(ob.dimensions) > 0}
+    if not sizes:
+        return []
+    ordered = sorted(sizes.values())
+    middle = ordered[len(ordered) // 2]
+    return sorted("{:s} {:s} m".format(name, "{:.3g}".format(size)) for name, size in sizes.items()
+                  if size > 10000 or size < 0.001 or
+                  (len(sizes) >= 3 and (size > 1000 * middle or size < middle / 1000)))
+
+
+def _qc15_clipped(scene, depsgraph, objects, scenery):
+    """Objects in front of the camera that reach past its clip end or come nearer than its clip
+    start: cut off in the picture."""
+    from mathutils import Vector
+    camera = scene.camera.evaluated_get(depsgraph)
+    data = camera.data
+    to_camera = camera.matrix_world.normalized().inverted()
+    found = []
+    for ob in objects:
+        if ob.name in scenery:
+            continue
+        shown = ob.evaluated_get(depsgraph)
+        depths = [-(to_camera @ (shown.matrix_world @ Vector(c))).z for c in shown.bound_box]
+        if max(depths) <= 0:
+            continue
+        if max(depths) > data.clip_end and min(depths) < data.clip_end:
+            found.append(ob.name)
+        elif 0 < min(depths) < data.clip_start < max(depths):
+            found.append(ob.name)
+    return found
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -721,6 +798,25 @@ def qc_scene():
         if outside:
             found.append(["W", "external-file", "files outside the folder of the .blend, lost when "
                           "it moves: " + _names(outside) + "; deliver FILE packs them"])
+
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    blocked = _qc15_lights_inside(scene, depsgraph)
+    if blocked:
+        found.append(["W", "light-inside", "lights inside closed objects, their light can not "
+                      "get out: " + ", ".join(blocked[:4])])
+    evaluated = {ob.name: ob.evaluated_get(depsgraph) for ob in objects}
+    scenery = _scenery(evaluated)
+    odd = _qc15_sizes([evaluated[name] for name in evaluated], scenery)
+    if odd:
+        found.append(["W", "size-outlier", "sizes far from the rest or from any scene (units?): " +
+                      ", ".join(odd[:4])])
+    if scene.camera is not None:
+        cut = _qc15_clipped(scene, depsgraph, [ob for ob in objects if ob.name in seen], scenery)
+        if cut:
+            found.append(["W", "clip", "cut by the camera's clip range ({:s} to {:s} m): {:s}; "
+                          "set cam.data.clip_start/clip_end".format(
+                              _num_qc(scene.camera.data.clip_start),
+                              _num_qc(scene.camera.data.clip_end), _names(cut))])
 
     default = [ob.name for ob in objects if _DEFAULT_NAME.match(ob.name)]
     if len(default) >= 3:

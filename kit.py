@@ -233,6 +233,12 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
 ## check: see the scene and find problems
   scene   short summary of the scene
   inspect NAME   facts about objects (* and ? work), defaults left out
+  visible [--frame N]   how much of the picture each object covers, in %, and what is hidden
+      behind others: numbers instead of a picture
+  imgstats FILE   brightness, contrast, % white, % black, saturation of a picture
+  diff A B [--out FILE]   what changed between two pictures: share, where, how much; --out: a
+      picture with the change in red
+  measure A B   how two objects stand: per axis gap or overlap, which is above, middles apart
   look FILE [--frame N] [--width 480] [--fast]   one frame as a small picture; --fast:
       Workbench in solid colors, the layout in a fraction of the time
   preview FILE [--count 8] [--columns 4] [--width 240]   frames of the animation in one
@@ -3797,6 +3803,162 @@ def aif_deliver(path):
                  list(_bpy.data.sounds) if getattr(data, "packed_file", None))
     return "{:s}: {:d} objects, {:d} files packed, {:.1f} MB".format(
         path, len(_bpy.data.objects), packed, os.path.getsize(path) / 1e6)
+
+
+def _srgb_code(code):
+    """The linear value whose sRGB byte is `code`: an object color that comes out of a Standard
+    view as exactly that byte."""
+    c = code / 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def aif_visible(frame=None, width=160):
+    """How much of the picture each object covers, by a flat render with one color per object:
+    numbers instead of a picture. Objects in front of the camera that cover nothing are hidden
+    behind others. Returns one line."""
+    import tempfile
+    import numpy as np
+    scene = bpy.context.scene
+    if scene.camera is None:
+        raise RuntimeError("no camera: make one with camera(...)")
+    obs = [ob for ob in scene.objects if _has_surface(ob) and not ob.hide_render]
+    if not obs:
+        return "no objects"
+    if len(obs) > 215:
+        obs = obs[:215]
+    codes = {}
+    changes = [(ob, "color", None) for ob in obs]
+    for index, ob in enumerate(obs):
+        code = (40 + (index % 6) * 40, 40 + (index // 6 % 6) * 40, 40 + (index // 36) * 40)
+        codes[code] = ob.name
+        changes[index] = (ob, "color", tuple(_srgb_code(c) for c in code) + (1.0,))
+    render = scene.render
+    shading = scene.display.shading
+    changes += [(render, "engine", 'BLENDER_WORKBENCH'), (shading, "light", 'FLAT'),
+                (shading, "color_type", 'OBJECT'), (shading, "show_shadows", False),
+                (shading, "show_cavity", False), (shading, "show_object_outline", False),
+                (shading, "show_specular_highlight", False), (shading, "show_xray", False),
+                (render, "film_transparent", True), (scene.display, "render_aa", 'OFF'),
+                (scene.view_settings, "view_transform", 'Standard'),
+                (scene.view_settings, "look", 'None'), (scene.view_settings, "exposure", 0.0),
+                (scene.view_settings, "gamma", 1.0),
+                (render, "resolution_percentage",
+                 max(1, min(100, math.ceil(100 * width / render.resolution_x))))]
+    with tempfile.TemporaryDirectory() as directory, _png(render.image_settings):
+        path = os.path.join(directory, "visible.png")
+        changes.append((render, "filepath", path))
+        now = scene.frame_current
+        with _changed(changes):
+            image = render.image_settings
+            mode = image.color_mode
+            image.color_mode = 'RGBA'
+            try:
+                scene.frame_set(now if frame is None else frame)
+                bpy.ops.render.render(write_still=True)
+            finally:
+                image.color_mode = mode
+                scene.frame_set(now)
+        pixels = aif_pixels(path)
+    total = pixels.shape[0] * pixels.shape[1]
+    alpha = pixels[:, :, 3] > 0.5
+    rgb = np.round(pixels[:, :, :3][alpha] * 255).astype(int)
+    keys = np.array(list(codes), dtype=int)
+    counts = {}
+    if len(rgb):
+        nearest = np.abs(rgb[:, None, :] - keys[None, :, :]).sum(axis=2).argmin(axis=1)
+        for index, count in zip(*np.unique(nearest, return_counts=True)):
+            counts[codes[tuple(keys[index])]] = int(count)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    camera = scene.camera.evaluated_get(depsgraph)
+    hidden = sorted(ob.name for ob in obs if ob.name not in counts and
+                    _aif_in_view(scene, camera, ob.evaluated_get(depsgraph)))
+    parts = ["{:s} {:s}%".format(name, _num(100.0 * count / total))
+             for name, count in sorted(counts.items(), key=lambda item: -item[1])[:8]]
+    if len(counts) > 8:
+        parts.append("{:d} more".format(len(counts) - 8))
+    line = ", ".join(parts) or "nothing"
+    line += "; background {:s}%".format(_num(100.0 * (total - int(alpha.sum())) / total))
+    if hidden:
+        line += "; in view but hidden behind others: " + ", ".join(hidden[:6])
+    return line
+
+
+def _aif_in_view(scene, camera, ob):
+    """qc.py's test of the box against the view, when qc.py is loaded."""
+    test = globals().get("_in_view")
+    return True if test is None else test(scene, camera, ob)
+
+
+def aif_imgstats(path):
+    """Numbers of a picture instead of looking at it. Returns one line."""
+    import numpy as np
+    px = aif_pixels(path)
+    height, width = px.shape[:2]
+    rgb = px[:, :, :3]
+    luma = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    low, high = np.percentile(luma, [5, 95])
+    saturation = (rgb.max(axis=2) - rgb.min(axis=2)).mean()
+    return ("{:d}x{:d}: brightness {:s}, contrast {:s}, {:s}% white, {:s}% black, "
+            "saturation {:s}".format(width, height, _num(float(luma.mean())),
+                                     _num(float(high - low)),
+                                     _num(100.0 * float((rgb.min(axis=2) > 0.98).mean())),
+                                     _num(100.0 * float((rgb.max(axis=2) < 0.02).mean())),
+                                     _num(float(saturation))))
+
+
+def aif_diff(first, second, out=None):
+    """What changed between two pictures of one size: the share of pixels, where, how much;
+    out: a picture of the change (red where it changed). Returns one line."""
+    import numpy as np
+    a, b = aif_pixels(first)[:, :, :3], aif_pixels(second)[:, :, :3]
+    if a.shape != b.shape:
+        raise ValueError("the pictures differ in size: {:d}x{:d} and {:d}x{:d}".format(
+            a.shape[1], a.shape[0], b.shape[1], b.shape[0]))
+    change = np.abs(a - b).max(axis=2)
+    moved = change > 0.05
+    height, width = change.shape
+    if out:
+        picture = np.repeat(((a + b) / 4)[:, :, :1], 3, axis=2)
+        picture[moved] = (1.0, 0.1, 0.1)
+        aif_save_image(picture, out)
+    if not moved.any():
+        return "the same picture ({:d}x{:d})".format(width, height)
+    rows, cols = np.nonzero(moved)
+    return ("{:s}% of the pixels changed, by {:s} on average, at x {:d}-{:d} y {:d}-{:d} of "
+            "{:d}x{:d} (y from the top)".format(
+                _num(100.0 * float(moved.mean())), _num(float(change[moved].mean())),
+                int(cols.min()), int(cols.max()), int(rows.min()), int(rows.max()), width, height))
+
+
+def aif_measure(first, second):
+    """How two objects stand to each other, by their boxes in the world: per axis the gap or the
+    overlap, and the distance of their middles. Returns one line."""
+    obs = []
+    for name in (first, second):
+        ob = bpy.data.objects.get(name)
+        if ob is None:
+            import difflib
+            close = difflib.get_close_matches(name, bpy.data.objects.keys(), 3)
+            raise ValueError("no object {:s}{:s}".format(
+                name, ", close: " + ", ".join(close) if close else ""))
+        obs.append(ob)
+    boxes = [_asset_box([ob]) for ob in obs]
+    parts = []
+    for axis, letter in enumerate("xyz"):
+        (low_a, high_a), (low_b, high_b) = [(box[0][axis], box[1][axis]) for box in boxes]
+        gap = max(low_b - high_a, low_a - high_b)
+        if gap > 1e-6:
+            where = ""
+            if letter == "z":
+                where = " ({:s} above)".format(obs[1].name if low_b > high_a else obs[0].name)
+            parts.append("{:s} gap {:s}{:s}".format(letter, _num(gap), where))
+        elif gap > -1e-6:
+            parts.append("{:s} touching".format(letter))
+        else:
+            parts.append("{:s} overlap {:s}".format(letter, _num(-gap)))
+    middles = [(box[0] + box[1]) / 2 for box in boxes]
+    return "{:s} to {:s}: {:s}; middles {:s} apart".format(
+        obs[0].name, obs[1].name, ", ".join(parts), _num((middles[1] - middles[0]).length))
 
 
 def aif_inspect(pattern, limit=8):

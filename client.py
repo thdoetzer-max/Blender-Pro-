@@ -1048,6 +1048,21 @@ def build_parser():
     deliver = commands.add_parser("deliver", help="a .blend with all its files packed in")
     deliver.add_argument("file")
 
+    visible = commands.add_parser("visible", help="how much of the picture each object covers")
+    visible.add_argument("--frame", type=int)
+
+    imgstats = commands.add_parser("imgstats", help="numbers of a picture instead of looking")
+    imgstats.add_argument("file")
+
+    diff = commands.add_parser("diff", help="what changed between two pictures")
+    diff.add_argument("first")
+    diff.add_argument("second")
+    diff.add_argument("--out", metavar="FILE", help="a picture of the change")
+
+    measure = commands.add_parser("measure", help="how two objects stand to each other")
+    measure.add_argument("first")
+    measure.add_argument("second")
+
     api = commands.add_parser("api", help="the Python API of this Blender, not as remembered")
     api.add_argument("name", nargs="+", help="TYPE[.PROP], a node type, op MODULE.NAME or "
                      "find TEXT")
@@ -1235,6 +1250,26 @@ def command(args, blender, out, stdin):
         target(args.file)
         out(blender.run("result = _aif['aif_deliver']({!r})".format(args.file), kit=True,
                         timeout=0))
+    elif name == "visible":
+        out(blender.run("result = _aif['aif_visible']({!r})".format(args.frame), kit=True,
+                        timeout=0))
+    elif name == "imgstats":
+        if not os.path.isfile(args.file):
+            out("No file {:s}".format(args.file), sys.stderr)
+            return 1, 0
+        out(blender.run("result = _aif['aif_imgstats']({!r})".format(
+            os.path.abspath(args.file)), kit=True))
+    elif name == "diff":
+        for path in (args.first, args.second):
+            if not os.path.isfile(path):
+                out("No file {:s}".format(path), sys.stderr)
+                return 1, 0
+        out(blender.run("result = _aif['aif_diff']({!r}, {!r}, {!r})".format(
+            os.path.abspath(args.first), os.path.abspath(args.second),
+            args.out and target(args.out)), kit=True))
+    elif name == "measure":
+        out(blender.run("result = _aif['aif_measure']({!r}, {!r})".format(
+            args.first, args.second), kit=True))
     elif name == "api":
         # Looked up in the Blender that runs: Blender 5 renamed much that the agent remembers.
         found, text = blender.run("result = _aif['aif_api']({!r}, {!r}, {!r})".format(
