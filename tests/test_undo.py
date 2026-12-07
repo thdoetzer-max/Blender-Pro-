@@ -352,8 +352,102 @@ def test_killed(work):
                   and objects() == ["Crate"], show(undone))
 
 
+# Steps that Blender and the mirror of its history (server._UndoMirror, for Blender before 5.3)
+# both take; the states of both after each. Blender 5.3 shows its own history, there they have
+# to be the same.
+MIRROR = r'''
+import json, sys
+sys.path.insert(0, ROOT)
+import bpy
+import server
+
+mirror = server._UndoMirror()
+real = "undo_stack" in bpy.types.WindowManager.bl_rna.properties
+
+
+def state(stack):
+    if stack is None or not len(stack.steps):
+        return [[], -1, []]
+    return [[s.name for s in stack.steps], stack.active_index, [s.type for s in stack.steps]]
+
+
+def push(name):
+    bpy.ops.ed.undo_push(message=name)
+    mirror.push(name)
+
+
+def back():
+    bpy.ops.ed.undo()
+    mirror.back()
+
+
+states = []
+
+
+def record(what):
+    states.append([what, state(bpy.context.window_manager.undo_stack) if real else None,
+                   state(mirror)])
+
+
+bpy.context.preferences.edit.undo_steps = 3
+bpy.ops.mesh.primitive_cube_add()
+for number in range(5):
+    push("p%d" % number)
+    record("push p%d" % number)
+bpy.ops.object.shade_smooth()
+bpy.ops.transform.translate(value=(1, 0, 0))
+record("operators from Python")
+back()
+back()
+record("two back")
+push("q")
+record("a push after going back")
+bpy.ops.object.mode_set(mode="EDIT")
+push("e")
+record("a push in edit mode")
+bpy.ops.object.mode_set(mode="OBJECT")
+push("o")
+record("one in object mode again")
+back()
+record("back into edit mode")
+bpy.ops.wm.read_homefile(use_factory_startup=True)
+mirror.clear()
+record("a file loaded")
+print("MIRROR " + json.dumps(dict(real=real, states=states)), flush=True)
+'''
+
+
+def test_mirror(blender):
+    """The mirror of Blender's undo history keeps what Blender keeps, step by step."""
+    with tempfile.TemporaryDirectory() as directory:
+        script = os.path.join(directory, "mirror.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("ROOT = {!r}\n".format(ROOT) + MIRROR)
+        command = [blender, script] if os.path.basename(blender).startswith("python") else \
+            [blender, "-b", "--factory-startup", "--python", script]
+        text = subprocess.run(command, capture_output=True, text=True, timeout=120).stdout
+    found = [json.loads(line[7:]) for line in text.splitlines() if line.startswith("MIRROR ")]
+    if not found:
+        check("the mirror of the undo history ran", False, text[-300:])
+        return
+    states = found[0]["states"]
+    mirror = {what: own for what, _real, own in states}
+    check("the mirror: undo_steps + 1 steps kept, the oldest dropped; operators add none",
+          mirror["push p4"] == [["p1", "p2", "p3", "p4"], 3, ["GLOBAL_UNDO"] * 4] and
+          mirror["operators from Python"] == mirror["push p4"], str(states[4:6])[:300])
+    check("the mirror: back, a push after it drops the steps after, edit mode steps",
+          mirror["two back"][1] == 1 and mirror["a push after going back"][:2] ==
+          [["p1", "p2", "q"], 2] and mirror["a push in edit mode"][2][-1] == "EDIT_MESH" and
+          mirror["a file loaded"] == [[], -1, []], str(states[6:])[:300])
+    if found[0]["real"]:
+        differ = [(what, real, own) for what, real, own in states if real != own]
+        check("the mirror keeps the history as Blender does, step by step (Blender 5.3 shows "
+              "its own)", not differ, str(differ))
+
+
 def main():
     blender = blender_path()
+    test_mirror(blender)
     here = os.getcwd()
     with tempfile.TemporaryDirectory() as base:
         directory = os.path.join(base, "session")

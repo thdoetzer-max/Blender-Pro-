@@ -1,0 +1,316 @@
+"""Tests for what this machine can do (wave 19): doctor, Blenders found where they are
+installed, a crash that ends with GPU errors.
+
+    python3 tests/test_doctor.py /path/to/blender       # or a Python with the bpy module
+
+Starts one headless Blender and drives it through client.py, the way an agent does. Blenders
+that cannot start, have no GPU or do not answer are shell scripts that act so.
+"""
+import contextlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+import client  # noqa: E402
+from harness import blender_path, check, finish, start, stop  # noqa: E402
+from test_qc import cli  # noqa: E402
+
+GB = 1024 ** 3
+INFO = dict(version="5.3.0", numbers=[5, 3], module=True, python="3.13.5", ffmpeg=True,
+            oidn=True, devices=[], kit=22)
+HARDWARE = dict(backend="OPENGL", renderer="NVIDIA GeForce RTX 4070", device="NVIDIA")
+
+
+def facts(**changes):
+    """What doctor_facts() gathers on a machine where all is well, with the changes."""
+    probe = dict(code=0, tail=[], blender=dict(INFO), gpu=dict(HARDWARE))
+    given = changes.pop("probe", {})
+    probe = None if given is None else dict(probe, **given)
+    if probe and probe["blender"]:
+        probe["blender"].update(changes.pop("info", {}))
+    found = dict(cores=8, memory=16 * GB, cwd="/work", disk=100 * GB, executable="/b/blender",
+                 session=dict(path="/s", exists=True, mode=0o700, writable=True),
+                 running=dict(blender="5.3.0", pid=42, rss_mb=300), jobs=0, probe=probe)
+    found.update(changes)
+    return found
+
+
+def levels(found):
+    """{name: (level, text)} of the lines doctor prints for these facts."""
+    return {name: (level, text) for level, name, text in client.doctor_lines(found)}
+
+
+def test_lines():
+    lines = levels(facts())
+    check("all well: a line each, all ok",
+          sorted(lines) == ["blender", "cycles", "disk", "gpu", "kit", "memory", "running",
+                            "session", "video"] and all(v[0] == "ok" for v in lines.values()),
+          str(lines))
+    check("ok blender: version, kind, Python, path, tested",
+          lines["blender"][1] == "5.3.0, bpy module, Python 3.13.5, /b/blender (tested)",
+          lines["blender"][1])
+    check("ok running: version, pid, memory, jobs",
+          lines["running"][1] == "Blender 5.3.0, pid 42, 300 MB, 0 render jobs", lines["running"][1])
+    older = levels(facts(info=dict(version="4.4.3", numbers=[4, 4])))["blender"]
+    newer = levels(facts(info=dict(version="5.9.0", numbers=[5, 9])))["blender"]
+    check("an untested Blender: W, older or newer, what to do",
+          older[0] == "W" and "older than the tested 5.2, 5.3" in older[1] and
+          newer[0] == "W" and "newer than the tested" in newer[1] and "api NAME" in newer[1],
+          "{} | {}".format(older, newer))
+    video = levels(facts(info=dict(ffmpeg=False)))["video"]
+    check("no FFmpeg: E video", video[0] == "E" and "no FFmpeg" in video[1], str(video))
+    kit = levels(facts(info=dict(kit_error="AttributeError: 'Scene' object has no attribute "
+                                           "'compositor_effects'")))["kit"]
+    check("helpers that do not load: E kit with the error",
+          kit[0] == "E" and "compositor_effects" in kit[1], str(kit))
+    cycles = levels(facts(info=dict(devices=["OPTIX NVIDIA GeForce RTX 4070"], oidn=False)))
+    check("cycles: its GPU devices, no denoiser",
+          cycles["cycles"] == ("ok", "CPU with 8 cores, no denoiser; GPU: OPTIX NVIDIA GeForce "
+                                     "RTX 4070"), str(cycles["cycles"]))
+    soft = levels(facts(probe=dict(gpu=dict(backend="OPENGL", renderer="llvmpipe (LLVM 20)",
+                                            device="SOFTWARE"))))["gpu"]
+    check("a software GPU: W, EEVEE slow, what renders faster",
+          soft[0] == "W" and "llvmpipe" in soft[1] and "EEVEE is slow" in soft[1] and
+          "Cycles" in soft[1], str(soft))
+    crashed = levels(facts(probe=dict(gpu=None, code=-11, tail=["EGL Error (0x3001): "
+                                                                "EGL_NOT_INITIALIZED"])))
+    check("Blender ends while it starts a GPU context: E gpu, why, what works",
+          crashed["gpu"][0] == "E" and "no GPU context" in crashed["gpu"][1] and
+          "code -11" in crashed["gpu"][1] and "EGL_NOT_INITIALIZED" in crashed["gpu"][1] and
+          'engine="CYCLES"' in crashed["gpu"][1] and crashed["blender"][0] == "ok",
+          str(crashed["gpu"]))
+    failed = levels(facts(probe=dict(gpu=dict(error="SystemError: GPU context failed"))))["gpu"]
+    check("a GPU context that fails: E gpu with the error",
+          failed[0] == "E" and "SystemError: GPU context failed" in failed[1], str(failed))
+    for code, tail, words in ((127, ["libGL.so.1: cannot open shared object file"],
+                               "ended with code 127: libGL.so.1"),
+                              (None, [], "did not answer within")):
+        lines = levels(facts(probe=dict(code=code, tail=tail, blender=None, gpu=None)))
+        check("a Blender that does not start: E blender, " + words,
+              lines["blender"][0] == "E" and words in lines["blender"][1] and
+              "gpu" not in lines and "kit" not in lines, str(lines["blender"]))
+    lines = levels(facts(probe=dict(error="Permission denied")))
+    check("a Blender that cannot be run: E blender",
+          lines["blender"] == ("E", "/b/blender could not be started: Permission denied"),
+          str(lines["blender"]))
+    lines = levels(facts(probe=None, missing="No Blender on the PATH. Give its path: ...",
+                         executable=None, running=None))
+    check("no Blender at all: E blender, how to give one; running says start",
+          lines["blender"][0] == "E" and "Give its path" in lines["blender"][1] and
+          "start" in lines["running"][1], str(lines))
+    session = levels(facts(session=dict(path="/s", exists=True, mode=0o755, writable=True)))
+    check("a session folder others can open: W, chmod 700",
+          session["session"][0] == "W" and "chmod 700 /s" in session["session"][1],
+          str(session["session"]))
+    session = levels(facts(session=dict(path="/s", exists=True, mode=0o700, writable=False)))
+    check("a session folder that cannot be written: E, BLENDER_AI_FIRST_DIR",
+          session["session"][0] == "E" and "BLENDER_AI_FIRST_DIR" in session["session"][1],
+          str(session["session"]))
+    small = levels(facts(disk=GB, memory=GB // 2))
+    full = levels(facts(disk=GB // 10))
+    check("little disk: W with what a film takes; none: E; little memory: W",
+          small["disk"][0] == "W" and "a 1080p frame is about 3 MB" in small["disk"][1] and
+          full["disk"][0] == "E" and small["memory"][0] == "W", "{} {} {}".format(
+              small["disk"], full["disk"], small["memory"]))
+
+
+def test_real():
+    code, text = cli("doctor")
+    lines = {line.split(":")[0]: line for line in text.strip().split("\n")
+             if not line.startswith("probing ")}
+    version = client.Blender().session.get("blender") or ""
+    check("doctor with the running Blender: what it probes on stderr, a line each",
+          "probing " in text and sorted(lines) == sorted([
+              "ok blender", "ok cycles", "ok disk", "ok kit", "ok memory", "ok running",
+              "ok session", "ok video", "W gpu" if "W gpu" in lines else "ok gpu"]),
+          text.strip())
+    check("it probes the Blender that runs, a version the tests ran on",
+          "(tested)" in lines.get("ok blender", "") and
+          client.Blender().session["executable"] in lines.get("ok blender", ""),
+          lines.get("ok blender", ""))
+    check("no E: exit 0", code == 0, str(code))
+    check("the running Blender: its pid", "pid {:d},".format(client.Blender().session["pid"])
+          in lines.get("ok running", ""), lines.get("ok running", "") + version)
+
+
+def fake(directory, name, body):
+    """A shell script that acts as a Blender; named python-* it is run as a bpy module."""
+    path = os.path.join(directory, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+    return path
+
+
+def test_fake_blenders():
+    with tempfile.TemporaryDirectory() as directory:
+        broken = fake(directory, "python-broken", 'echo "error while loading shared libraries: '
+                      'libGL.so.1: cannot open shared object file" >&2\nexit 127\n')
+        code, text = cli("doctor", "--blender", broken)
+        check("a Blender that does not start: E blender with its words, exit 1",
+              code == 1 and "E blender: {:s} ended with code 127: error while loading shared "
+              "libraries: libGL.so.1".format(broken) in text, text.strip())
+        nogpu = fake(directory, "python-nogpu", "echo 'AIF-DOCTOR {:s}'\n".format(
+            json.dumps(INFO)) + 'echo "EGL Error (0x3001): EGL_NOT_INITIALIZED" >&2\n'
+            "kill -SEGV $$\n")
+        code, text = cli("doctor", "--blender", nogpu)
+        check("a Blender that crashes on its GPU: E gpu, the rest of it is told, exit 1",
+              code == 1 and "E gpu: no GPU context (Blender ended with code -11: EGL Error "
+              "(0x3001): EGL_NOT_INITIALIZED)" in text and "ok video" in text and
+              "ok blender: 5.3.0" in text, text.strip())
+        slow = fake(directory, "python-slow", "sleep 30\n")
+        before = client.DOCTOR_TIMEOUT
+        client.DOCTOR_TIMEOUT = 1.0
+        try:
+            code, text = cli("doctor", "--blender", slow)
+        finally:
+            client.DOCTOR_TIMEOUT = before
+        check("a Blender that does not answer: E blender after the timeout",
+              code == 1 and "did not answer within 1 s" in text, text.strip())
+
+
+@contextlib.contextmanager
+def changed(**values):
+    """client's names (and os.environ with environ=) as given, for the time of the block."""
+    environ = values.pop("environ", {})
+    old = {name: getattr(client, name) for name in values}
+    old_environ = {name: os.environ.get(name) for name in environ}
+    for name, value in values.items():
+        setattr(client, name, value)
+    for name, value in environ.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    try:
+        yield
+    finally:
+        for name, value in old.items():
+            setattr(client, name, value)
+        for name, value in old_environ.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def test_no_blender():
+    with tempfile.TemporaryDirectory() as directory:
+        empty = os.path.join(directory, "none")
+        with changed(install_patterns=lambda: [], environ=dict(
+                BLENDER_AI_FIRST_DIR=empty, PATH=directory, BLENDER_AI_FIRST_BLENDER=None)):
+            code, text = cli("doctor")
+        check("doctor without a Blender running or found: says so, what to do, exit 1",
+              code == 1 and "ok running: no Blender: python3 client.py start" in text and
+              "E blender: No Blender on the PATH" in text and
+              "ok session: {:s} (made by start)".format(empty) in text, text.strip())
+
+
+def test_session_mode(directory):
+    probe = dict(code=0, tail=[], blender=dict(INFO), gpu=dict(HARDWARE))
+    os.chmod(directory, 0o755)
+    try:
+        with changed(probe_blender=lambda executable, module: probe):
+            code, text = cli("doctor")
+    finally:
+        os.chmod(directory, 0o700)
+    check("a session folder others can open: W, how to close it, exit 0",
+          code == 0 and "W session: others can open {0:s}, it holds the key of the channel: "
+          "chmod 700 {0:s}".format(directory) in text, text.strip())
+
+
+def test_install_places():
+    with tempfile.TemporaryDirectory() as directory:
+        def make(*parts, run=True):
+            path = os.path.join(directory, *parts)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(path, 0o755 if run else 0o644)
+            return path
+        make("pf", "Blender Foundation", "Blender 4.5", "blender.exe")
+        newest = make("pf", "Blender Foundation", "Blender 5.3", "blender.exe")
+        make("pf", "Blender Foundation", "Blender 5.2", "blender.exe")
+        found = client.installed_blenders(client.install_patterns(
+            "win32", {"ProgramFiles": os.path.join(directory, "pf")}, directory))
+        check("Windows: under Program Files, the newest first",
+              found and found[0] == newest and len(found) == 3, str(found))
+        mac = make("Applications", "Blender.app", "Contents", "MacOS", "Blender")
+        found = client.installed_blenders(client.install_patterns("darwin", {}, directory))
+        check("macOS: Blender.app in Applications", found == [mac], str(found))
+        make("blender-4.5.3-linux-x64", "blender")
+        linux = make("blender-5.3.0-linux-x64", "blender")
+        make("blender-9.9.9-linux-x64", "blender", run=False)
+        found = client.installed_blenders(client.install_patterns("linux", {}, directory))
+        check("Linux: unpacked in the home, the newest that runs first",
+              found and found[0] == linux and len(found) == 2, str(found))
+        with changed(install_patterns=lambda: [os.path.join(directory, "blender-*", "blender")],
+                     environ=dict(PATH=os.path.join(directory, "nothing"),
+                                  BLENDER_AI_FIRST_BLENDER=None)):
+            path, hint = client.find_blender()
+            given = client.find_blender(os.path.join(directory, "no-blender"))
+        check("start finds a Blender not on the PATH where it is installed",
+              path == linux and hint is None, "{} {}".format(path, hint))
+        check("a Blender given that is not there: not one found elsewhere",
+              given[0] is None and "No Blender at " in given[1], str(given))
+
+
+def test_crash_hint():
+    with tempfile.TemporaryDirectory() as directory:
+        with changed(environ=dict(BLENDER_AI_FIRST_DIR=directory)):
+            hints = []
+            for last in ("EGL Error (0x3009): EGL_BAD_MATCH: Arguments are inconsistent",
+                         "Error: Python: Traceback (most recent call last):"):
+                gone = subprocess.Popen(["true"])
+                gone.wait()
+                with open(os.path.join(directory, "blender-{:d}.out".format(gone.pid)), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("AI-first: channel on 127.0.0.1:1234\n" + last + "\n")
+                hints.append(client.crash_report() or "")
+        check("a crash whose output ends with GPU errors: start points to doctor",
+              hints[0].startswith("The last Blender crashed.") and
+              hints[0].endswith("; it ends with GPU errors: python3 client.py doctor"), hints[0])
+        check("one that ends otherwise: no such hint", "doctor" not in hints[1] and
+              hints[1].startswith("The last Blender crashed."), hints[1])
+
+
+def test_help():
+    code, text = cli("help", "doctor")
+    check("help doctor: the entry", code == 0 and text.startswith("doctor [--blender PATH]   "),
+          text[:120])
+    code, text = cli("help")
+    check("help: doctor among the commands", " doctor" in text.split("More:")[0], text[-400:])
+
+
+def main():
+    blender = blender_path()
+    test_lines()
+    test_install_places()
+    test_crash_hint()
+    with tempfile.TemporaryDirectory() as directory:
+        os.chmod(directory, 0o700)
+        os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
+        process, _session = start(blender, directory)
+        work = os.path.join(directory, "work")
+        os.makedirs(work)
+        os.chdir(work)
+        try:
+            test_real()
+            test_fake_blenders()
+            test_no_blender()
+            test_session_mode(directory)
+            test_help()
+        finally:
+            os.chdir(HERE)
+            stop(process)
+    return finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

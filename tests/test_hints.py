@@ -264,7 +264,12 @@ def fresh():
 def test_fixes(seen):
     run(NEW_SCENE)
     run(SETUP)
+    effects = run("result = 'compositor_effects' in bpy.types.Scene.bl_rna.properties").strip()
     for what, code, hint, fix, shown in FIXES:
+        if effects != "true" and fix and "compositor_effects" in fix:
+            # Blender 5.0 to 5.2 have no compositor effects: the scene's node group is the fix.
+            hint, fix = (text.replace("scene.compositor_effects.new('Comp').node_group = tree",
+                                      "scene.compositing_node_group = tree") for text in (hint, fix))
         exit_code, text = cli("run", "--quiet", "-c", code)
         seen.append(text)
         ok = exit_code == 1 and hint in text

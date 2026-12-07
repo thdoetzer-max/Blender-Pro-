@@ -654,9 +654,62 @@ def _result_value(namespace, value):
 # 200 ms. A copy of the file per step (save_as_mainfile) would take 25 ms to write and 340 ms to
 # open with 2000 objects, so Blender's undo it is.
 
+class _UndoMirror:
+    """
+    Blender's undo history as this channel made it, for Blender before 5.3: its Python has no
+    ``window_manager.undo_stack``. As that one: ``steps`` (each with ``name`` and ``type``),
+    ``active_index``, ``active``. Only `_undo_push` adds steps, operators that run from Python
+    add none (measured with 5.3, which shows its history). Blender keeps ``undo_steps`` + 1
+    steps, a push after going back drops the ones after, loading a file empties it.
+    """
+
+    class Step:
+        __slots__ = ("name", "type")
+
+        def __init__(self, name, kind):
+            self.name, self.type = name, kind
+
+    def __init__(self):
+        self.steps, self.active_index = [], -1
+
+    @property
+    def active(self):
+        return self.steps[self.active_index] if self.steps else None
+
+    def push(self, name):
+        mode = bpy.context.mode
+        del self.steps[self.active_index + 1:]
+        self.steps.append(self.Step(name, "GLOBAL_UNDO" if mode in ("OBJECT", "POSE") else mode))
+        del self.steps[:max(0, len(self.steps) - bpy.context.preferences.edit.undo_steps - 1)]
+        self.active_index = len(self.steps) - 1
+
+    def back(self):
+        self.active_index -= 1
+
+    def clear(self):
+        self.steps, self.active_index = [], -1
+
+
+_undo_mirror = _UndoMirror()
+
+
+def _undo_stack():
+    """Blender's undo history: its own from 5.3 on (None while empty), else `_undo_mirror`."""
+    if "undo_stack" in bpy.types.WindowManager.bl_rna.properties:
+        return bpy.context.window_manager.undo_stack
+    return _undo_mirror
+
+
+def _undo_back():
+    """One undo step back, in the mirror too."""
+    bpy.ops.ed.undo()
+    if _undo_stack() is _undo_mirror:
+        _undo_mirror.back()
+
+
 def _undo_history():
     """Blender's undo history, None while it is empty: at the start, after a file was loaded."""
-    stack = bpy.context.window_manager.undo_stack
+    stack = _undo_stack()
     return stack if stack is not None and len(stack.steps) else None
 
 
@@ -675,6 +728,8 @@ def _undo_push(step=False):
     try:
         with bpy.context.temp_override(**_context_override()):
             bpy.ops.ed.undo_push(message=name)
+            if _undo_stack() is _undo_mirror:
+                _undo_mirror.push(name)
     except (RuntimeError, TypeError):
         return None
     return name
@@ -751,10 +806,10 @@ def _rollback(mark, namespace):
     try:
         with bpy.context.temp_override(**_context_override()):
             for _step_back in range(len(stack.steps)):
-                stack = bpy.context.window_manager.undo_stack
+                stack = _undo_stack()
                 if stack.active is None or stack.active.name == mark:
                     break
-                bpy.ops.ed.undo()
+                _undo_back()
     except RuntimeError as ex:
         return "(not rolled back: {!s})".format(ex).replace("\n", " ")
     finally:
@@ -786,7 +841,7 @@ def _undo(count=1):
     undone = 0
     with bpy.context.temp_override(**_context_override()):
         for _step_back in range(UNDO_STEPS + 2):
-            stack = bpy.context.window_manager.undo_stack
+            stack = _undo_stack()
             if undone == count or stack is None or stack.active_index < 1:
                 break
             step = stack.active.name.startswith(UNDO_STEP)
@@ -794,7 +849,7 @@ def _undo(count=1):
             edit = stack.active.type != 'GLOBAL_UNDO'
             ids = _ids() if step else ()
             try:
-                bpy.ops.ed.undo()
+                _undo_back()
             except RuntimeError:
                 break
             if step and (edit or _reloaded(ids)):
@@ -1658,6 +1713,7 @@ def serve():
         state.port, state.session_path,
     ), flush=True)
     _noui()
+    _undo_watch()
     job = None
     try:
         while not state.quit:
@@ -1680,6 +1736,18 @@ def serve():
         atexit.unregister(_atexit)
         _server_stop(state)
         _state = None
+
+
+def _undo_watch():
+    """
+    Loading a file empties Blender's undo history, so `_undo_mirror` too (before Blender 5.3).
+    """
+    @bpy.app.handlers.persistent
+    def undo_loaded(*_args):
+        _undo_mirror.clear()
+
+    if "undo_stack" not in bpy.types.WindowManager.bl_rna.properties:
+        bpy.app.handlers.load_post.append(undo_loaded)
 
 
 def _noui():

@@ -40,6 +40,18 @@ result = [round(float(px[26:38, 14:22].mean()), 3),
 '''
 
 
+# The effects in the tree from left to right: node groups by their group, Blender 5.2's Glare
+# node for the Bloom group it lacks by its label.
+STEPS = ('result = [n.node_tree.name if n.bl_idname == "CompositorNodeGroup" else n.label '
+         'for n in sorted(tree.nodes, key=lambda n: n.location.x) '
+         'if n.bl_idname in ("CompositorNodeGroup", "CompositorNodeGlare")]')
+
+# How many effects the scene has: compositor effects of Blender 5.3, else its node group.
+EFFECTS = ('scene = bpy.context.scene\n'
+           'effects = list(scene.compositor_effects) if hasattr(scene, "compositor_effects") '
+           'else [g for g in [scene.compositing_node_group] if g]\n')
+
+
 def measure():
     return get(MEASURE)
 
@@ -48,8 +60,7 @@ def test_post():
     new_scene()
     get(SCENE)
     plain = measure()
-    tree = get('tree = post(bloom=1.5)\nresult = [n.node_tree.name for n in tree.nodes '
-               'if n.bl_idname == "CompositorNodeGroup"]')
+    tree = get('tree = post(bloom=1.5)\n' + STEPS)
     glow = measure()
     check("post(bloom=): a Bloom node group in a compositor effect of the scene",
           tree == ["Bloom"], str(tree))
@@ -67,18 +78,17 @@ def test_post():
     check("post(grain=1): a flat part of the picture gets grain",
           isinstance(grainy, list) and grainy[3] > plain[3] + 0.005,
           "spread {} -> {}".format(plain[3], grainy and grainy[3]))
-    tree = get('tree = post(bloom=1, contrast=0.3, vignette=0.5, grain=0.2, aberration=0.3)\n'
-               'result = [n.node_tree.name for n in sorted(tree.nodes, key=lambda n: n.location.x) '
-               'if n.bl_idname == "CompositorNodeGroup"]')
+    tree = get('tree = post(bloom=1, contrast=0.3, vignette=0.5, grain=0.2, aberration=0.3)\n' +
+               STEPS)
     check("several effects in one chain, in the order they work",
           tree == ["Bloom", "Chromatic Aberration", "Tune Image", "Vignette", "Film Grain"],
           str(tree))
-    found = get('result = [len(bpy.context.scene.compositor_effects), '
+    found = get(EFFECTS + 'result = [len(effects), '
                 'len([g for g in bpy.data.node_groups if g.name.startswith("AI Post")])]')
     check("post() again sets the effects anew: one effect, one tree", found == [1, 1], str(found))
     get('post()')
     back = measure()
-    found = get('result = len(bpy.context.scene.compositor_effects)')
+    found = get(EFFECTS + 'result = len(effects)')
     check("post() with nothing: no effect, the picture as it was",
           found == 0 and isinstance(back, list) and abs(back[0] - plain[0]) < 0.03 and
           abs(back[1] - plain[1]) < 0.03, "{} effects, {} vs {}".format(found, back, plain))
@@ -88,6 +98,23 @@ def test_post():
                 'result = round(float(px[26:38, 14:22].mean()), 3)')
     check("still renders with the effects too", code == 0 and isinstance(found, float) and
           found > plain[0] + 0.1, "beside the ball {}".format(found))
+    effects = get('result = hasattr(bpy.context.scene, "compositor_effects")')
+    get('post()\nown = bpy.data.node_groups.new("Mine", "CompositorNodeTree")\nscene = '
+        'bpy.context.scene\n' + ('scene.compositor_effects.new(name="Mine").node_group = own'
+                                 if effects else 'scene.compositing_node_group = own'))
+    code, text = cli("run", "--quiet", "-c", "post(vignette=1)")
+    if effects:
+        found = get('result = [e.node_group.name for e in bpy.context.scene.compositor_effects]')
+        check("Blender 5.3: post() adds its effect after one of the scene's own",
+              code == 0 and found == ["Mine", "AI Post"], "{} {}".format(code, found))
+        get('post()\nscene = bpy.context.scene\nscene.compositor_effects.remove('
+            'scene.compositor_effects["Mine"])')
+    else:
+        found = get('result = bpy.context.scene.compositing_node_group.name')
+        check("Blender 5.2: post() does not replace the scene's own node group, says how",
+              code == 1 and "'Mine'" in text and "compositing_node_group = None" in text and
+              found == "Mine", text.strip())
+        get('bpy.context.scene.compositing_node_group = None')
 
 
 def test_help():

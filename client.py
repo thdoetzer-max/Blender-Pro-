@@ -45,6 +45,7 @@ import argparse
 import ast
 import contextlib
 import difflib
+import glob
 import hashlib
 import json
 import os
@@ -55,6 +56,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 
@@ -606,12 +608,47 @@ def state_line(state):
 # -----------------------------------------------------------------------------
 # Starting and ending Blender
 
+def install_patterns(system=sys.platform, environ=os.environ, home="~"):
+    """Where the installers of Blender put it, as glob patterns: for a Blender that is not on
+    the PATH, as on Windows and macOS it seldom is."""
+    home = os.path.expanduser(home)
+    if system == "darwin":
+        return ["/Applications/Blender*.app/Contents/MacOS/Blender",
+                os.path.join(home, "Applications", "Blender*.app", "Contents", "MacOS", "Blender")]
+    if system.startswith("win"):
+        roots = [environ.get(n) for n in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+        return [os.path.join(root, "Blender Foundation", "Blender*", "blender.exe")
+                for root in roots if root]
+    return ["/opt/blender*/blender", os.path.join(home, "blender*", "blender"),
+            "/snap/blender/current/blender"]
+
+
+def blender_version(path):
+    """Numbers of the version in the folder names of an installed Blender, for sorting."""
+    numbers = []
+    for part in re.split(r"[\\/]", path):
+        if part.lower().startswith("blender"):
+            numbers += [int(n) for n in re.findall(r"(?<![a-z0-9])\d+", part.lower())]
+    return numbers
+
+
+def installed_blenders(patterns):
+    """The Blenders found at the patterns, newest first."""
+    found = {path for pattern in patterns for path in glob.glob(pattern)
+             if os.path.isfile(path) and os.access(path, os.X_OK)}
+    return sorted(found, key=lambda path: (blender_version(path), path), reverse=True)
+
+
 def find_blender(given=None):
     """(path of the Blender to start, None), or (None, one line that says what to do)."""
     given = given or os.environ.get("BLENDER_AI_FIRST_BLENDER")
     path = shutil.which(os.path.expanduser(given or "blender"))
     if path:
         return os.path.abspath(path), None
+    if not given:
+        # Not on the PATH: where its installer puts it.
+        for path in installed_blenders(install_patterns()):
+            return os.path.abspath(path), None
     return None, "No Blender {:s}. Give its path: python3 client.py start --blender PATH".format(
         "at " + given if given else "on the PATH")
 
@@ -708,8 +745,11 @@ def crash_report():
     except OSError:
         kept = path
     names = list(old_checkpoints(""))
-    return "The last Blender crashed. {:s}Its output: {:s}".format(
-        "Checkpoints to restore: {:s}. ".format(" ".join(names)) if names else "", kept)
+    # Its last words were about the GPU: it may have none that can render.
+    gpu = re.search(r"EGL|OpenGL|Vulkan|GPU|GLX", last_lines(kept, 3))
+    return "The last Blender crashed. {:s}Its output: {:s}{:s}".format(
+        "Checkpoints to restore: {:s}. ".format(" ".join(names)) if names else "", kept,
+        "; it ends with GPU errors: python3 client.py doctor" if gpu else "")
 
 
 def start_blender(args, out):
@@ -1013,6 +1053,9 @@ def build_parser():
     start.add_argument("--blender", help="the Blender to start, or a Python with bpy")
     commands.add_parser("stop", help="quit Blender")
     commands.add_parser("ping", help="state of Blender")
+    doctor_parser = commands.add_parser("doctor", help="what this machine and Blender can do")
+    doctor_parser.add_argument("--blender", help="that Blender, else the running or the one start "
+                               "takes")
     commands.add_parser("help", help="the core reference; or topics, helpers and commands "
                         "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
     commands.add_parser("scene", help="short summary of the scene")
@@ -1557,6 +1600,274 @@ def wait_jobs(blender, out, job_id=None, timeout=100.0):
     return 1 if any(s["state"] == "failed" for s in states) else 0
 
 
+# -----------------------------------------------------------------------------
+# doctor: what this machine and its Blender can do
+
+# Versions of Blender the tests ran on.
+TESTED = ((5, 2), (5, 3))
+# A Blender of its own: starting a GPU context can crash one that has none.
+DOCTOR_TIMEOUT = 90.0
+DOCTOR_SCRIPT = r'''
+import json, os, sys, time
+import bpy
+
+
+def say(tag, facts):
+    print(tag + " " + json.dumps(facts), flush=True)
+
+
+facts = dict(version=bpy.app.version_string, numbers=list(bpy.app.version[:2]),
+             module=not bpy.app.binary_path, python=sys.version.split()[0],
+             ffmpeg=bool(bpy.app.build_options.codec_ffmpeg))
+try:
+    import _cycles
+    facts["oidn"] = bool(getattr(_cycles, "with_openimagedenoise", False))
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    kinds = [item.identifier for item in prefs.bl_rna.properties["compute_device_type"].enum_items
+             if item.identifier != "NONE"]
+    devices = []
+    for kind in kinds:
+        prefs.compute_device_type = kind
+        prefs.get_devices()
+        devices += [kind + " " + d.name for d in prefs.devices if d.type == kind]
+    facts["devices"] = sorted(set(devices))
+except Exception as ex:
+    facts["cycles"] = "{}: {}".format(type(ex).__name__, ex)
+kit = {"__name__": "aif_kit"}
+try:
+    for name in ("kit.py", "qc.py"):
+        with open(os.path.join(HERE, name), encoding="utf-8") as fh:
+            exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
+    facts["kit"] = len([n for n in kit if n.startswith("aif_")])
+except Exception as ex:
+    facts["kit_error"] = "{}: {}".format(type(ex).__name__, ex)
+say("AIF-DOCTOR", facts)
+
+import gpu
+began = time.time()
+try:
+    try:
+        gpu.platform.backend_type_get()
+    except Exception:
+        if hasattr(gpu, "init"):
+            gpu.init()
+        else:
+            # A Blender without gpu.init starts its GPU context with the first picture.
+            scene = bpy.context.scene
+            scene.render.engine = "BLENDER_WORKBENCH"
+            scene.render.resolution_x = scene.render.resolution_y = 8
+            bpy.ops.render.render()
+    say("AIF-GPU", dict(backend=gpu.platform.backend_type_get(),
+                        renderer=gpu.platform.renderer_get(),
+                        device=gpu.platform.device_type_get(),
+                        seconds=round(time.time() - began, 2)))
+except Exception as ex:
+    say("AIF-GPU", dict(error="{}: {}".format(type(ex).__name__, ex)))
+'''
+
+
+def probe_blender(executable, module):
+    """Facts of a Blender from a process of its own: {"blender": {...}, "gpu": {...}, "code":
+    exit code or None when it took too long, "tail": its last lines of other output}."""
+    with tempfile.TemporaryDirectory() as folder:
+        script = os.path.join(folder, "doctor.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("HERE = {!r}\n".format(HERE) + DOCTOR_SCRIPT)
+        command = [executable, script] if module else \
+            [executable, "-b", "--factory-startup", "--python", script]
+        try:
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=DOCTOR_TIMEOUT, cwd=folder)
+            text, code = done.stdout, done.returncode
+        except subprocess.TimeoutExpired as ex:
+            text, code = ex.stdout or b"", None
+        except OSError as ex:
+            return dict(error=ex.strerror or str(ex))
+    facts, rest = dict(code=code), []
+    for line in text.decode("utf-8", "replace").splitlines():
+        for tag, key in (("AIF-DOCTOR ", "blender"), ("AIF-GPU ", "gpu")):
+            if line.startswith(tag):
+                with contextlib.suppress(ValueError):
+                    facts[key] = json.loads(line[len(tag):])
+                break
+        else:
+            if line.strip():
+                rest.append(line.strip()[:160])
+    facts["tail"] = rest[-3:]
+    return facts
+
+
+def free_memory():
+    """Bytes of memory free for new programs, None where that is not known."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def doctor_facts(args, out):
+    """What doctor_lines() reads: gathered here, made up in tests."""
+    facts = dict(cores=os.cpu_count() or 1, memory=free_memory(), cwd=os.getcwd())
+    with contextlib.suppress(OSError):
+        facts["disk"] = shutil.disk_usage(facts["cwd"]).free
+    directory = session_dir()
+    facts["session"] = dict(path=directory, exists=os.path.isdir(directory))
+    if facts["session"]["exists"]:
+        # Windows has no such modes: its folders under the home are the user's own.
+        facts["session"].update(mode=os.stat(directory).st_mode & 0o777 if os.name != "nt" else
+                                0o700, writable=os.access(directory, os.W_OK))
+    executable = module = None
+    try:
+        blender = Blender(pid=args.pid, timeout=ANSWER_TIMEOUT)
+    except (RuntimeError, OSError):
+        blender = None
+    if blender is not None:
+        try:
+            facts["running"] = blender.ping()["result"]
+            facts["jobs"] = sum(1 for s in job_states(blender)
+                                if s["state"] in ("starting", "running"))
+            executable, module = blender.session.get("executable"), blender.session.get("module")
+        except (BlenderError, OSError, ValueError, KeyError):
+            pass
+        finally:
+            blender.close()
+    if args.blender or not executable:
+        executable, hint = find_blender(args.blender)
+        if executable is None:
+            facts["missing"] = hint
+            return facts
+        module = os.path.basename(executable).lower().startswith("python")
+    facts["executable"] = executable
+    out("probing {:s} (up to {:.0f} s) ...".format(executable, DOCTOR_TIMEOUT), sys.stderr)
+    facts["probe"] = probe_blender(executable, module)
+    return facts
+
+
+def gigabytes(count):
+    return "{:.1f} GB".format(count / 1024 ** 3)
+
+
+def doctor_lines(facts):
+    """[(level, name, text)], level "ok", "W" (works, but read it) or "E" (does not work)."""
+    lines = []
+    running = facts.get("running")
+    if running:
+        lines.append(("ok", "running", "Blender {}, pid {}, {} MB, {} render jobs".format(
+            running.get("blender", "?"), running.get("pid", "?"), running.get("rss_mb", "?"),
+            facts.get("jobs", 0))))
+    else:
+        lines.append(("ok", "running", "no Blender: python3 client.py start"))
+    if facts.get("missing"):
+        lines.append(("E", "blender", facts["missing"]))
+    probe = facts.get("probe")
+    if probe is not None:
+        lines += probe_lines(facts["executable"], probe, facts.get("cores", 1))
+    session = facts["session"]
+    if not session["exists"]:
+        lines.append(("ok", "session", "{:s} (made by start)".format(session["path"])))
+    elif not session.get("writable"):
+        lines.append(("E", "session", "cannot write {:s}: set BLENDER_AI_FIRST_DIR to a folder "
+                      "of yours".format(session["path"])))
+    elif session.get("mode", 0) & 0o077:
+        lines.append(("W", "session", "others can open {0:s}, it holds the key of the channel: "
+                      "chmod 700 {0:s}".format(session["path"])))
+    else:
+        lines.append(("ok", "session", "{:s}, yours alone".format(session["path"])))
+    disk = facts.get("disk")
+    if disk is not None:
+        text = "{:s} free in {:s}".format(gigabytes(disk), facts["cwd"])
+        if disk < 0.2 * 1024 ** 3:
+            lines.append(("E", "disk", text + ": no room for renders"))
+        elif disk < 2 * 1024 ** 3:
+            lines.append(("W", "disk", text + ": a 1080p frame is about 3 MB, a film of "
+                          "240 frames about 0.7 GB"))
+        else:
+            lines.append(("ok", "disk", text))
+    memory = facts.get("memory")
+    if memory is not None:
+        text = "{:s} free".format(gigabytes(memory))
+        if memory < 1024 ** 3:
+            lines.append(("W", "memory", text + ": big scenes and Cycles may be ended by the "
+                          "system; ping shows rss_mb"))
+        else:
+            lines.append(("ok", "memory", text))
+    return lines
+
+
+def probe_lines(executable, probe, cores):
+    """The lines of what the Blender at `executable` said of itself."""
+    if probe.get("error"):
+        return [("E", "blender", "{:s} could not be started: {:s}".format(
+            executable, probe["error"]))]
+    tail = " | ".join(probe.get("tail") or []) or "(no output)"
+    info = probe.get("blender")
+    if info is None:
+        if probe.get("code") is None:
+            text = "{:s} did not answer within {:.0f} s".format(executable, DOCTOR_TIMEOUT)
+        else:
+            text = "{:s} ended with code {:d}".format(executable, probe["code"])
+        return [("E", "blender", text + ": " + tail)]
+    lines = []
+    numbers = tuple(info.get("numbers", ()))
+    text = "{:s}, {:s}, Python {:s}, {:s}".format(
+        info.get("version", "?"), "bpy module" if info.get("module") else "program",
+        info.get("python", "?"), executable)
+    tested = ", ".join("{:d}.{:d}".format(*v) for v in TESTED)
+    if numbers in TESTED:
+        lines.append(("ok", "blender", text + " (tested)"))
+    elif numbers > max(TESTED):
+        lines.append(("W", "blender", text + ": newer than the tested {:s}; a helper that "
+                      "fails may meet a renamed API: api NAME".format(tested)))
+    else:
+        lines.append(("W", "blender", text + ": older than the tested {:s}; helpers may fail, "
+                      "Blender {:s} or newer is safe".format(tested, tested.split(",")[0])))
+    if info.get("kit_error"):
+        lines.append(("E", "kit", "the helpers do not load in this Blender: " +
+                      info["kit_error"]))
+    else:
+        lines.append(("ok", "kit", "kit.py and qc.py load, {} commands".format(
+            info.get("kit", "?"))))
+    if info.get("ffmpeg"):
+        lines.append(("ok", "video", "FFmpeg built in"))
+    else:
+        lines.append(("E", "video", "this Blender has no FFmpeg: video and preview cannot "
+                      "make films; render PNG frames"))
+    if info.get("cycles"):
+        lines.append(("W", "cycles", "devices not known: " + info["cycles"]))
+    else:
+        devices = info.get("devices") or []
+        lines.append(("ok", "cycles", "CPU with {:d} cores{:s}; {:s}".format(
+            cores, ", OpenImageDenoise" if info.get("oidn") else ", no denoiser",
+            "GPU: " + ", ".join(devices) if devices else "no GPU device")))
+    gpu = probe.get("gpu")
+    if gpu is None or gpu.get("error"):
+        why = gpu["error"] if gpu else ("Blender ended with code {}: {:s}".format(
+            probe.get("code"), tail) if probe.get("code") is not None else
+            "no answer within {:.0f} s".format(DOCTOR_TIMEOUT))
+        lines.append(("E", "gpu", "no GPU context ({:s}); EEVEE, Workbench, look and sheet "
+                      "need one: render_setup(..., engine=\"CYCLES\"), look --fast fails"
+                      .format(why)))
+    elif gpu.get("device") == "SOFTWARE":
+        lines.append(("W", "gpu", "software only ({:s}, {:s}): EEVEE is slow here, its first "
+                      "frame can take 30 s; Workbench, or Cycles at low samples, renders "
+                      "faster".format(gpu.get("renderer", "?"), gpu.get("backend", "?"))))
+    else:
+        lines.append(("ok", "gpu", "{:s}, {:s}".format(gpu.get("renderer", "?"),
+                                                        gpu.get("backend", "?"))))
+    return lines
+
+
+def doctor(args, out):
+    """Prints a line for each thing this machine needs, E and W say what to change."""
+    lines = doctor_lines(doctor_facts(args, out))
+    out("\n".join("{:s} {:s}: {:s}".format(*line) for line in lines))
+    return 1 if any(level == "E" for level, _name, _text in lines) else 0
+
+
 def batch_parts(text):
     """The commands of `do`, split at the ; outside quotes: run -c "a; b" stays one command."""
     lexer = shlex.shlex(text, posix=True, punctuation_chars=";")
@@ -1611,6 +1922,9 @@ def main(argv=None, stdin=None):
         return start_blender(args, out)
     if args.command == "stop":
         return stop_blender(args, out)
+    if args.command == "doctor":
+        # Without a Blender too: it is for when none starts or one crashes.
+        return doctor(args, out)
     if args.command == "help":
         # From kit.py, so it works without a Blender. One that runs counts it in `stats`.
         args.help_exit = show_help(args.names, out)

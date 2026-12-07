@@ -231,7 +231,7 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   still FILE [--frame N] [--transparent]   one frame at full size to deliver: .png .jpg .exr
       .webp .tif; --transparent: no background (png exr webp tif)
   film(transparent=None, motion_blur=None, time_limit=None, denoise=None)   picture settings,
-      None leaves one as it is; time_limit: seconds a frame may take, EEVEE and Cycles
+      None leaves one as it is; time_limit: seconds a frame may take, Cycles (EEVEE 5.3+)
   gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
 ## compositing: effects on the rendered picture
   post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0)   effects in every frame, look
@@ -272,7 +272,10 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
 A step stopped by its timeout leaves the scene as far as the code got (run --atomic: as it
 was before). A command your tool killed stops its step; the next one says so. render DIR
 --missing goes on with a render.
-After a crash, start names the checkpoints left.
+  doctor [--blender PATH]   what this machine can do, with or without a Blender: version,
+      helpers, FFmpeg, GPU (EEVEE, Workbench and look need one), Cycles devices, disk; E, W
+      say what to change
+After a crash, start names the checkpoints left. Crashes on render, or EEVEE very slow: doctor.
 """
 
 import contextlib
@@ -3351,7 +3354,8 @@ def bake():
 def film(transparent=None, motion_blur=None, time_limit=None, denoise=None):
     """Settings of the picture, each left as it is when None: transparent background (PNG and
     EXR keep it; an H.264 video shows black there), motion_blur, time_limit seconds a frame may
-    take (0: none; EEVEE and Cycles), denoise (Cycles). Returns them as they are now."""
+    take (0: none; Cycles, EEVEE from Blender 5.3), denoise (Cycles). Returns them as they
+    are now."""
     scene = bpy.context.scene
     render = scene.render
     if transparent is not None:
@@ -3364,8 +3368,11 @@ def film(transparent=None, motion_blur=None, time_limit=None, denoise=None):
                 engine.time_limit = float(time_limit)
     if denoise is not None and hasattr(scene, "cycles"):
         scene.cycles.use_denoising = bool(denoise)
+    # EEVEE has a time limit from Blender 5.3 on, Cycles before.
+    limits = [engine.time_limit for engine in (scene.eevee, getattr(scene, "cycles", None))
+              if engine is not None and hasattr(engine, "time_limit")]
     return {"transparent": render.film_transparent, "motion_blur": render.use_motion_blur,
-            "time_limit": scene.eevee.time_limit if hasattr(scene.eevee, "time_limit") else None,
+            "time_limit": limits[0] if limits else None,
             "denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None}
 
 
@@ -3415,11 +3422,23 @@ def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
     amounts = {"bloom": bloom, "aberration": aberration, "contrast": contrast,
                "vignette": vignette, "grain": grain}
     effects = getattr(scene, "compositor_effects", None)
-    if effects is None:
-        raise RuntimeError("post() needs Blender 5: this one has no compositor effects")
-    old = effects.get(_POST)
+    # Blender 5.0 to 5.2 have no effects: the scene's compositing node group, which takes the
+    # picture from a Render Layers node.
+    legacy = effects is None
+    if legacy and not hasattr(scene, "compositing_node_group"):
+        raise RuntimeError("post() needs Blender 5: this one has no compositing node group")
+    if legacy:
+        old = scene.compositing_node_group
+        if old is not None and old.name != _POST:
+            raise ValueError("the scene has a compositing node group of its own, {!r}: post() "
+                             "would replace it; scene.compositing_node_group = None "
+                             "first".format(old.name))
+    else:
+        old = effects.get(_POST)
     if not any(amounts.values()):
-        if old is not None:
+        if old is not None and legacy:
+            scene.compositing_node_group = None
+        elif old is not None:
             effects.remove(old)
         return None
     tree = bpy.data.node_groups.get(_POST)
@@ -3427,20 +3446,33 @@ def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
         tree = bpy.data.node_groups.new(_POST, 'CompositorNodeTree')
     tree.nodes.clear()
     tree.interface.clear()
-    tree.interface.new_socket("Image", in_out='INPUT', socket_type='NodeSocketColor')
+    if not legacy:
+        tree.interface.new_socket("Image", in_out='INPUT', socket_type='NodeSocketColor')
     tree.interface.new_socket("Image", in_out='OUTPUT', socket_type='NodeSocketColor')
-    begin = tree.nodes.new("NodeGroupInput")
+    begin = tree.nodes.new("CompositorNodeRLayers" if legacy else "NodeGroupInput")
     end = tree.nodes.new("NodeGroupOutput")
-    socket = begin.outputs[0]
+    socket = begin.outputs["Image"] if legacy else begin.outputs[0]
+    shipped = {item for names in _shape_assets().values() for item in names}
     for step, (argument, group, setting) in enumerate(_POST_STEPS):
         if not amounts[argument]:
             continue
-        node = essentials(group, tree, **{setting: amounts[argument]})
+        if group == "Bloom" and group not in shipped:
+            # Blender 5.2 ships no Bloom group: the bloom of the Glare node is what it is made of.
+            node = tree.nodes.new("CompositorNodeGlare")
+            node.label = group
+            node.inputs["Type"].default_value = "Bloom"
+            node.inputs["Strength"].default_value = amounts[argument]
+        else:
+            node = essentials(group, tree, **{setting: amounts[argument]})
         node.location = (200 * (step + 1), 0)
         tree.links.new(socket, node.inputs[0])
         socket = node.outputs[0]
     end.location = (200 * (len(_POST_STEPS) + 1), 0)
     tree.links.new(socket, end.inputs[0])
+    if legacy:
+        scene.compositing_node_group = tree
+        scene.render.use_compositing = True
+        return tree
     effect = old or effects.new(name=_POST)
     effect.node_group = tree
     effect.enable_for_render = True

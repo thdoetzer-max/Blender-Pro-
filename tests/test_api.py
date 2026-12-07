@@ -163,13 +163,15 @@ def test_enums():
 
 
 def test_types():
+    # use_nodes: deprecated in 5.0, so in every version tested (compositing_node_group only
+    # from 5.3 on).
     deprecated = value("result = [bpy.types.Scene.bl_rna.properties[n].is_deprecated "
-                       "for n in ('compositing_node_group', 'use_nodes', 'camera')]")
-    code, lines = api("Scene", "--grep", "compositing")
+                       "for n in ('use_nodes', 'camera')]")
+    code, lines = api("Scene", "--grep", "nodes")
     check("a deprecated property says so, since when, until when and what instead",
-          deprecated == [True, True, False] and code == 0 and any(
-              line.startswith("compositing_node_group: NodeTree DEPRECATED since 5.0, removed in "
-                              "6.0: ") for line in lines), "%s; %s" % (deprecated, short(lines)))
+          deprecated == [True, False] and code == 0 and any(
+              line.startswith("use_nodes: bool =False DEPRECATED since 5.0, removed in 6.0: ")
+              for line in lines), "%s; %s" % (deprecated, short(lines)))
     code, lines = api("Scene.use_nodes")
     check("one property alone too, with what it is for",
           code == 0 and "DEPRECATED since 5.0" in lines[0] and len(lines) == 2, short(lines))

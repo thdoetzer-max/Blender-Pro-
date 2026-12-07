@@ -267,7 +267,7 @@ def test_essentials():
     after = get('result = [len(bpy.data.node_groups), len(bpy.data.libraries)]')
     check("essentials(): prints the node groups Blender ships in a few lines, adds nothing to "
           "the file", code == 0 and all(name in text for name in (
-              "Curve to Tube", "Scatter on Surface", "Bloom", "Vignette")) and
+              "Curve to Tube", "Scatter on Surface", "Film Grain", "Vignette")) and
           len(text) < 2000 and before == after, "{:d} characters, {} -> {}: {:s}".format(
               len(text), before, after, text[:120]))
     found = get('path = curve("Path", [(0, 0, 0), (1, 0, 0), (1, 1, 1)])\n'
@@ -299,19 +299,20 @@ def test_essentials():
     code, text = error('essentials("Edge Length", path)')
     check("a node for node trees on an object: says it is no modifier", code == 1 and
           "Edge Length is a node for node trees, no modifier" in text, oneline(text))
-    code, text = error('essentials("Bloom", path)')
+    # Vignette: a compositor group of every version tested (Bloom only from Blender 5.3 on).
+    code, text = error('essentials("Vignette", path)')
     check("a compositor group on an object: says where it goes", code == 1 and
-          text.splitlines()[-1] == "ValueError: Bloom goes on a scene or a compositor node tree",
-          oneline(text))
-    bloom = get('group = essentials("Bloom")\n'
-                'tree = bpy.data.node_groups.new("Comp", "CompositorNodeTree")\n'
-                'node = essentials("Bloom", tree, strength=2)\n'
-                'essentials("Bloom", tree, strength=3)\n'
-                'result = [group.bl_idname, node.bl_idname, node.inputs["Strength"]'
-                '.default_value, len(tree.nodes)]')
-    check("essentials('Bloom'): the compositor group; on a compositor tree a group node with "
-          "the inputs, once", bloom == ["CompositorNodeTree", "CompositorNodeGroup", 3, 1],
-          str(bloom))
+          text.splitlines()[-1] == "ValueError: Vignette goes on a scene or a compositor node "
+          "tree", oneline(text))
+    vignette = get('group = essentials("Vignette")\n'
+                   'tree = bpy.data.node_groups.new("Comp", "CompositorNodeTree")\n'
+                   'node = essentials("Vignette", tree, factor=0.25)\n'
+                   'essentials("Vignette", tree, factor=0.5)\n'
+                   'result = [group.bl_idname, node.bl_idname, node.inputs["Factor"]'
+                   '.default_value, len(tree.nodes)]')
+    check("essentials('Vignette'): the compositor group; on a compositor tree a group node with "
+          "the inputs, once", vignette == ["CompositorNodeTree", "CompositorNodeGroup", 0.5, 1],
+          str(vignette))
     loaded = get('found, wrong = 0, []\n'
                  'for file, names in _aif["_SHAPE_ASSETS"].items():\n'
                  '    for name in names:\n'
