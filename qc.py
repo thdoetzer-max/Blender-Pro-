@@ -2,8 +2,10 @@
 
 It finds output that is broken: missing or black frames, a file that is gone, an empty camera
 view, lit materials without light, frames that repeat or flicker, a video that does not match
-its frames. The scene is checked before rendering, so a broken scene costs no render. It can
-not tell a good picture from a dull one, that stays a job for a person (see `client.py sheet`).
+its frames; and things placed wrong: floating, sunk into the ground, cut by the edge of the
+picture, left twice by a step that ran twice. The scene is checked before rendering, so a broken
+scene costs no render. It can not tell a good picture from a dull one, that stays a job for a
+person (see `client.py sheet`).
 
 A finding is [level, code, text]. Level "E" is a defect in every style and has to be fixed.
 Level "W" depends on the style and is a hint.
@@ -22,6 +24,10 @@ _GEOMETRY = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 # the scene time, nobody can tell from outside.
 _SIMULATIONS = {'FLUID', 'CLOTH', 'SOFT_BODY', 'DYNAMIC_PAINT', 'OCEAN', 'NODES', 'WAVE', 'BUILD',
                 'EXPLODE', 'PARTICLE_SYSTEM', 'MESH_CACHE', 'MESH_SEQUENCE_CACHE'}
+# The name Blender gives a copy when the name is taken: "Box.001".
+_COPY_NAME = re.compile(r"^(.+)\.\d{3,}$")
+# A gap or an overlap under 5 mm (a scene in meters) is a detail of the model, nobody sees it.
+_TOUCH = 0.005
 
 
 def _names(names, limit=4):
@@ -150,9 +156,20 @@ def _world_light(world):
     return strength.default_value * max(color.default_value[:3])
 
 
+def _cuts(scene):
+    """Frames at which a marker switches to another camera (cut() of kit.py): a planned jump."""
+    frames, before = [], None
+    for marker in sorted((m for m in scene.timeline_markers if m.camera), key=lambda m: m.frame):
+        if before is not None and marker.camera != before:
+            frames.append(marker.frame)
+        before = marker.camera
+    return frames
+
+
 def _scene_animated(scene):
-    """True when something can change between frames: a key, driver, simulation or video."""
-    if any(ob.particle_systems or ob.rigid_body or
+    """True when something can change between frames: a key, driver, simulation, video or a
+    cut to another camera."""
+    if _cuts(scene) or any(ob.particle_systems or ob.rigid_body or
            any(mod.type in _SIMULATIONS for mod in ob.modifiers) for ob in bpy.data.objects):
         return True
     ids = [scene, scene.world, *bpy.data.node_groups, *bpy.data.textures]
@@ -199,6 +216,241 @@ def _missing_files():
     return [os.path.basename(path) for path in lost]
 
 
+def _output_size(scene):
+    """Size of the rendered picture. Blender cuts the percentage down: 335 at 50 % is 167."""
+    render = scene.render
+    return (render.resolution_x * render.resolution_percentage // 100,
+            render.resolution_y * render.resolution_percentage // 100)
+
+
+def _world_points(ob):
+    """World positions (n x 3) of the vertices of the evaluated object, of the corners of its box
+    for other types."""
+    import numpy as np
+    if ob.type == 'MESH' and len(ob.data.vertices):
+        local = np.empty(len(ob.data.vertices) * 3, dtype=np.float32)
+        ob.data.vertices.foreach_get("co", local)
+        local = local.reshape(-1, 3)
+    else:
+        local = np.array([tuple(corner) for corner in ob.bound_box])
+    matrix = np.array(ob.matrix_world)
+    return local @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def _scenery(evaluated):
+    """Names of the big planes, ground, sky and backdrop, by the rule frame() of kit.py has: a mesh
+    whose box is under 1 % as thick as it is long, and longer than every solid object."""
+    sides = {name: sorted(ob.dimensions) for name, ob in evaluated.items()}
+    flat = {name for name, s in sides.items()
+            if evaluated[name].type == 'MESH' and s[0] < 0.01 * s[2]}
+    solid = max((s[2] for name, s in sides.items() if name not in flat), default=None)
+    return {name for name in flat if solid is not None and sides[name][2] > solid}
+
+
+def _on_picture(scene, camera, points):
+    """The box around the points (world) on the picture of the camera: (share of it outside the
+    picture, its width, its height), sizes in picture widths and heights. None when the box has
+    no area or reaches behind the camera."""
+    import numpy as np
+    data = camera.data
+    if data.type not in {'PERSP', 'ORTHO'}:
+        return None
+    to_camera = np.array(camera.matrix_world.normalized().inverted())
+    points = points @ to_camera[:3, :3].T + to_camera[:3, 3]
+    frame = data.view_frame(scene=scene)
+    left, right = min(v.x for v in frame), max(v.x for v in frame)
+    bottom, top = min(v.y for v in frame), max(v.y for v in frame)
+    x, y = points[:, 0], points[:, 1]
+    if data.type == 'PERSP':
+        if (points[:, 2] > -data.clip_start).any():
+            return None
+        x, y = x * -frame[0].z / -points[:, 2], y * -frame[0].z / -points[:, 2]
+    width, height = x.max() - x.min(), y.max() - y.min()
+    if width * height <= 0.0:
+        return None
+    inner = (max(0.0, min(x.max(), right) - max(x.min(), left)) *
+             max(0.0, min(y.max(), top) - max(y.min(), bottom)))
+    return 1.0 - inner / (width * height), width / (right - left), height / (top - bottom)
+
+
+def _keyed(ob):
+    """True when the object or one it hangs on has keys, drivers, constraints or physics."""
+    while ob is not None:
+        anim = ob.animation_data
+        if (anim and (anim.action or anim.drivers or anim.nla_tracks)) or ob.constraints or \
+                ob.rigid_body:
+            return True
+        ob = ob.parent
+    return False
+
+
+def _surface_under(scene, depsgraph, name, x, y, z, lowest=False):
+    """(height, normal z, name) of the first surface straight under the point that is not part
+    of the object `name`. With `lowest` the last one that faces up: the floor. Or None."""
+    from mathutils import Vector
+    origin, down = Vector((x, y, z)), Vector((0.0, 0.0, -1.0))
+    floor = None
+    for _step in range(32):
+        hit, where, normal, _index, other, _matrix = scene.ray_cast(depsgraph, origin, down)
+        if not hit:
+            return floor
+        if other.name != name:
+            if not lowest:
+                return where.z, normal.z, other.name
+            if normal.z > 0.0:
+                floor = where.z, normal.z, other.name
+        origin = where + down * 1e-4
+    return floor
+
+
+def _resting(scene, depsgraph, evaluated, names):
+    """(floating, sunk) of the objects `names`: lists of (name, how far, name of the surface).
+
+    Floating: at each of a few points of its bottom, the lowest point is more than _TOUCH and
+    15 % of its height above the surface straight under it, and its box meets no other box.
+    Less is a detail: an outline, scattered copies of another size. Higher than one and a half
+    times its height is flying on purpose: a cloud, a bird, and so is a text: a title. A box
+    that meets another is a part of something: a roof, a beam on posts, a lamp on its cord.
+    When more than three quarters of the objects with something under them are up in the air
+    over the floor, the scene is made of things in the air (planets, an arrangement): no hint.
+    Sunk: more than a quarter of its height is under a level surface twice as wide as itself,
+    the ground or a table, while its middle is still above it: a ball placed at z = 0 on the
+    ground. Deeper is buried on purpose (a hill, a rock in the ground), less is a detail.
+    """
+    import numpy as np
+    from mathutils import Vector
+    vertices = {name: _world_points(evaluated[name]) for name in names}
+    order = list(evaluated)
+    corners = [vertices[name] if name in vertices else np.array(
+        [tuple(evaluated[name].matrix_world @ Vector(c)) for c in evaluated[name].bound_box])
+        for name in order]
+    lows = np.array([c.min(axis=0) for c in corners])
+    highs = np.array([c.max(axis=0) for c in corners])
+    boxes = {name: (lows[i], highs[i]) for i, name in enumerate(order)}
+
+    def touches(low, high):
+        meet = ~((low > highs + _TOUCH).any(axis=1) | (lows > high + _TOUCH).any(axis=1))
+        within = ((low >= lows - _TOUCH) & (high <= highs + _TOUCH)).all(axis=1)
+        around = ((lows >= low - _TOUCH) & (highs <= high + _TOUCH)).all(axis=1)
+        return (meet & ~within & ~around).any()  # its own box is both within and around
+
+    def under(name, spot, top):
+        hit = _surface_under(scene, depsgraph, name, spot[0], spot[1], top + 1e-3)
+        # Under a face that looks down it is inside another object (an eye in a head) or under
+        # it. On something that does not render, it may stand on purpose.
+        return hit if hit is None or (hit[1] > 0.0 and hit[2] in boxes) else False
+
+    floating, sunk, checked = [], [], []
+    # A ray costs more the more objects there are: the 250 biggest are enough.
+    for name in sorted(vertices, key=lambda n: -(boxes[n][1] - boxes[n][0]).max())[:250]:
+        points, (low, high) = vertices[name], boxes[name]
+        size = high - low
+        if size[2] <= 0.01 * size.max():
+            continue  # flat: a ground plane, a rug, a picture on a wall; or of no size
+        foot = points[points[:, 2] <= low[2] + max(_TOUCH, 0.02 * size[2]), :2]
+        middle = foot.mean(axis=0)
+        hit = under(name, middle, high[2])
+        if not hit:
+            continue
+        checked.append((name, middle, low[2], high[2]))
+        gap = low[2] - hit[0]
+        if max(_TOUCH, 0.15 * size[2]) < gap <= 1.5 * size[2] and \
+                evaluated[name].type != 'FONT' and not touches(low, high):
+            # Also free at the sides of the bottom, not standing on the edge of something.
+            hits = [hit] + [under(name, middle + 0.9 * (foot[i] - middle), high[2]) for i in {
+                foot[:, 0].argmin(), foot[:, 0].argmax(), foot[:, 1].argmin(),
+                foot[:, 1].argmax()}]
+            if False not in hits:
+                gap, below = min((low[2] - h[0], h[2]) for h in hits if h)
+                if gap > max(_TOUCH, 0.15 * size[2]):
+                    floating.append((name, gap, below))
+        if hit[1] < 0.9 or hit[0] - low[2] <= max(_TOUCH, 0.25 * size[2]) or \
+                (low[2] + high[2]) / 2.0 < hit[0] - _TOUCH:
+            continue
+        ground = boxes[hit[2]][1] - boxes[hit[2]][0]
+        if (ground[:2] >= 2.0 * size[:2]).all():
+            sunk.append((name, hit[0] - low[2], hit[2]))
+    if floating:
+        floors = [(bottom, top, _surface_under(
+            scene, depsgraph, name, *middle, top + 1e-3, lowest=True))
+            for name, middle, bottom, top in checked]
+        aloft = sum(1 for bottom, top, floor in floors
+                    if floor and bottom - floor[0] > max(_TOUCH, 0.15 * (top - bottom)))
+        if aloft > 0.75 * len(floors):
+            floating = []
+    return floating, sunk
+
+
+def _plain(value):
+    """A setting as something to compare: numbers rounded, arrays as tuples, data by name."""
+    if isinstance(value, float):
+        return round(value, 5)
+    if isinstance(value, (bool, int, str)) or value is None:
+        return value
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted(value))
+    if isinstance(value, bpy.types.ID):
+        return value.name
+    if isinstance(value, bpy.types.ColorRamp):
+        return value.interpolation, tuple((round(e.position, 5), _plain(e.color))
+                                          for e in value.elements)
+    if isinstance(value, bpy.types.CurveMapping):
+        return tuple(_plain(point.location) for curve in value.curves for point in curve.points)
+    try:
+        return tuple(_plain(item) for item in value)
+    except TypeError:
+        return None
+
+
+def _node_setup(material):
+    """What decides how a material looks: its nodes with their settings and links."""
+    tree = material.node_tree
+    if tree is None:
+        return _plain(material.diffuse_color)
+    common = {prop.identifier for prop in bpy.types.Node.bl_rna.properties}
+    nodes = []
+    for node in tree.nodes:
+        settings = [node.bl_idname, node.name]
+        settings += [_plain(getattr(node, prop.identifier)) for prop in node.bl_rna.properties
+                     if prop.identifier not in common and prop.type != 'COLLECTION']
+        settings += [_plain(socket.default_value) for socket in node.inputs
+                     if not socket.is_linked and hasattr(socket, "default_value")]
+        nodes.append(tuple(settings))
+    links = [(link.from_node.name, link.from_socket.identifier, link.to_node.name,
+              link.to_socket.identifier) for link in tree.links]
+    return (sorted(nodes, key=repr), sorted(links), _plain(material.diffuse_color),
+            material.use_backface_culling)
+
+
+def _twins(scene):
+    """"Box.001 = Box" for every copy that a step left on top of its original when it ran
+    twice: an object of the same kind at the same place, with the same mesh and size, or a
+    material with the same nodes."""
+    pairs = []
+    groups = {}
+    for ob in scene.objects:
+        if ob.type in _GEOMETRY or ob.type == 'LIGHT':
+            match = _COPY_NAME.match(ob.name)
+            groups.setdefault(match.group(1) if match else ob.name, []).append(ob)
+    for name, obs in groups.items():
+        places = {}
+        for ob in sorted(obs, key=lambda ob: ob.name):
+            mesh = (len(ob.data.vertices), len(ob.data.polygons)) if ob.type == 'MESH' else ()
+            place = (ob.type, mesh, tuple(round(v, 4) for v in ob.dimensions),
+                     tuple(round(v, 4) for row in ob.matrix_world for v in row))
+            if place in places:
+                pairs.append("{:s} = {:s}".format(ob.name, places[place]))
+            else:
+                places[place] = ob.name
+    for mat in bpy.data.materials:
+        match = _COPY_NAME.match(mat.name)
+        original = match and bpy.data.materials.get(match.group(1))
+        if (original and not mat.library and not original.library and
+                (mat.users or original.users) and _node_setup(mat) == _node_setup(original)):
+            pairs.append("material {:s} = {:s}".format(mat.name, original.name))
+    return pairs
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -208,28 +460,57 @@ def qc_scene():
         found.append(["E", "frame-range", "the scene ends at frame {:d}, before it starts at "
                       "{:d}".format(scene.frame_end, scene.frame_start)])
 
+    picture = _output_size(scene)
+    if picture[0] % 2 or picture[1] % 2:
+        found.append(["E", "odd-size", "the render size {:d}x{:d} is odd, the H.264 video fails "
+                      "after every frame is rendered: use even sizes".format(*picture)])
+
     seen, sized, inside = set(), set(), set()
+    # (camera, object name) -> {frame: in view}, name -> places in the world,
+    # name -> [(share outside the picture, width, height)] for the frames that show it
+    views, places, edges = {}, {}, {}
+    floating = sunk = ()
     if scene.camera is None:
         found.append(["E", "no-camera", "the scene has no camera, nothing can be rendered"])
     else:
         frame_before = scene.frame_current
-        for frame in sorted({scene.frame_start, (scene.frame_start + scene.frame_end) // 2,
-                             scene.frame_end}):
+        frames = sorted({scene.frame_start, (scene.frame_start + scene.frame_end) // 2,
+                         scene.frame_end})
+        for frame in frames:
             scene.frame_set(frame)
             depsgraph = bpy.context.evaluated_depsgraph_get()
             camera = scene.camera.evaluated_get(depsgraph)
             eye = camera.matrix_world.translation
-            for ob in objects:
-                evaluated = ob.evaluated_get(depsgraph)
-                if _in_view(scene, camera, evaluated):
-                    seen.add(ob.name)
-                extent = _extent(evaluated)
+            evaluated = {ob.name: ob.evaluated_get(depsgraph) for ob in objects}
+            now = {name for name, ob in evaluated.items() if _in_view(scene, camera, ob)}
+            seen |= now
+            # One of many linked copies (scatter, ring) is set dressing, not a subject.
+            subjects = {ob.name for ob in objects if not (ob.data and ob.data.users > 1)}
+            subjects -= _scenery(evaluated)
+            for name, ob in evaluated.items():
+                views.setdefault((scene.camera.name, name), {})[frame] = name in now
+                # Where it is and its box: a rig that walks moves too, its object stays.
+                places.setdefault(name, set()).add(tuple(
+                    round(v, 4) for row in (*ob.matrix_world, *ob.bound_box) for v in row))
+                extent = _extent(ob)
                 # Flat in one axis is a plane. Flat in two is a line or a point: nothing shows.
                 if sum(size > 1e-6 for size in extent) >= 2:
-                    sized.add(ob.name)
+                    sized.add(name)
                 # Only an object with volume can have the camera inside, never a ground plane.
-                if min(extent) > 1e-6 and _around(evaluated, eye):
-                    inside.add(ob.name)
+                # A room or a sky dome holds what the camera sees, a box around it does not.
+                if min(extent) > 1e-6 and _around(ob, eye) and not any(
+                        _around(ob, evaluated[other].matrix_world.translation)
+                        for other in now if other != name):
+                    inside.add(name)
+                if name in now and name in subjects:
+                    box = _on_picture(scene, camera, _world_points(ob)) or (0.0, 0.0, 0.0)
+                    if box[0] < 1.0:
+                        edges.setdefault(name, []).append(box)
+            if frame == frames[0]:
+                # Seen from inside, nobody sees what it stands on.
+                floating, sunk = _resting(scene, depsgraph, evaluated, [
+                    ob.name for ob in objects if ob.name in now and not _keyed(ob) and
+                    not _around(evaluated[ob.name], eye)])
         scene.frame_set(frame_before)
         if not seen:
             found.append(["E", "nothing-in-view",
@@ -241,6 +522,34 @@ def qc_scene():
     if tiny:
         found.append(["W", "zero-size", "zero size in every checked frame, invisible: " +
                       _names(tiny)])
+
+    # Only what moves: a camera that pans away from a tree is no hint.
+    out = {name: [frame for frame, shown in frames_shown.items() if not shown]
+           for (_camera, name), frames_shown in views.items()
+           if len(places[name]) > 1 and len(set(frames_shown.values())) > 1}
+    if out:
+        found.append(["W", "leaves-view", "in and out of the picture: " + _names(
+            "{:s} (out at {:s})".format(name, _ranges(frames)) for name, frames in out.items())])
+    # More than a quarter of its box outside in every checked frame that shows it: not a ball
+    # at the top of its jump. A subject: 15 % of the picture wide or high (not a pebble at the
+    # edge) and at most half (not a hill or a close-up, which can not be shown whole).
+    cut = [name for name, rows in edges.items() if name not in out and all(
+        share > 0.25 and 0.15 <= max(width, height) and width <= 0.5 and height <= 0.5
+        for share, width, height in rows)]
+    if cut:
+        found.append(["W", "cut-off", "cut by the edge of the picture: " + _names(cut)])
+    floating = [hint for hint in floating if len(places[hint[0]]) == 1]
+    if floating:
+        found.append(["W", "floating", "floats above the surface under it: " + _names(
+            "{:s} ({:.2g} over {:s})".format(*hint) for hint in floating)])
+    sunk = [hint for hint in sunk if len(places[hint[0]]) == 1]
+    if sunk:
+        found.append(["W", "sunk", "sunk into the ground, the middle still above it: " + _names(
+            "{:s} ({:.2g} deep in {:s})".format(*hint) for hint in sunk)])
+    twins = _twins(scene)
+    if twins:
+        found.append(["W", "duplicate", "a copy on top of the original, a step ran twice? " +
+                      _names(twins)])
 
     bare = [ob.name for ob in objects if ob.name in seen and
             (not ob.material_slots or any(slot.material is None for slot in ob.material_slots))]
@@ -264,9 +573,13 @@ def qc_scene():
             found.append(["W", "no-light", "lit materials but no light, renders dark: " +
                           _names(lit)])
 
-    lost = [image.name for image in bpy.data.images
+    lost = [image for image in bpy.data.images
             if image.source in {'FILE', 'SEQUENCE', 'MOVIE'} and image.users and
-            not image.packed_file and not os.path.exists(bpy.path.abspath(image.filepath))]
+            not image.packed_file and
+            not os.path.exists(bpy.path.abspath(image.filepath, library=image.library))]
+    # Not one that only a material uses that no object has any more: it does not render.
+    users = bpy.data.user_map(subset=lost) if lost else {}
+    lost = [image.name for image in lost if any(user.users for user in users[image])]
     if lost:
         found.append(["E", "missing-image", "image files are missing (renders pink): " +
                       _names(lost)])
@@ -307,6 +620,18 @@ def _frame_files(directory):
     return files
 
 
+def _scene_frames(directory, expect):
+    """({frame number: file name} of the frames of the scene range, numbers of the frames
+    outside it). With `expect`, the count the agent gives, or when no frame lies in the range,
+    all frames count: they were rendered on purpose."""
+    scene = bpy.context.scene
+    files = _frame_files(directory)
+    inside = {n: name for n, name in files.items() if scene.frame_start <= n <= scene.frame_end}
+    if expect is not None or not inside:
+        return files, []
+    return inside, sorted(set(files) - set(inside))
+
+
 def _small(pixels, width=160):
     step = max(1, pixels.shape[1] // width)
     return pixels[::step, ::step, :3]
@@ -316,11 +641,16 @@ def qc_frames(directory, expect=None):
     import numpy as np
     scene = bpy.context.scene
     found = []
-    files = _frame_files(directory)
+    files, extra = _scene_frames(directory, expect)
     if expect is None:
         expect = scene.frame_end - scene.frame_start + 1
     if not files:
         return [["E", "missing-frames", "no frames in " + directory]]
+    if extra:
+        found.append(["W", "extra-frames", "frames outside the range {:s}: {:s}, left from an "
+                      "earlier render: delete them".format(
+                          _ranges(list(range(scene.frame_start, scene.frame_end + 1))),
+                          _ranges(extra))])
     numbers = sorted(files)
     gaps = sorted(set(range(numbers[0], numbers[-1] + 1)) - set(numbers))
     if gaps:
@@ -329,8 +659,7 @@ def qc_frames(directory, expect=None):
         found.append(["E", "missing-frames", "{:d} frames, the scene has {:d}".format(
             len(numbers), expect)])
 
-    size_want = (round(scene.render.resolution_x * scene.render.resolution_percentage / 100),
-                 round(scene.render.resolution_y * scene.render.resolution_percentage / 100))
+    size_want = _output_size(scene)
     codes = {}
     sizes = set()
     previous = before = None
@@ -386,7 +715,9 @@ def qc_frames(directory, expect=None):
                 len(numbers))])
         else:
             median = float(np.median([step for _number, step in steps]))
-            jumps = [number for number, step in steps if step > max(0.08, 6.0 * median)]
+            cuts = set(_cuts(scene))
+            jumps = [number for number, step in steps
+                     if step > max(0.08, 6.0 * median) and number not in cuts]
             if jumps:
                 found.append(["W", "jump", "the picture jumps at frames: " + _ranges(jumps)])
             # Black and plain frames are reported already, also when two of them are alike.
@@ -464,7 +795,7 @@ def _video_frame(video, frame, size, fps):
         bpy.data.scenes.remove(scene)
 
 
-def qc_video(video, directory):
+def qc_video(video, directory, expect=None):
     import numpy as np
     if not os.path.isfile(video) or os.path.getsize(video) == 0:
         return [["E", "video-missing", "no video file at " + video]]
@@ -481,11 +812,11 @@ def qc_video(video, directory):
 
     scene = bpy.context.scene
     found = []
-    files = _frame_files(directory)
+    files, extra = _scene_frames(directory, expect)
     numbers = sorted(files)
     if frames != len(numbers):
         found.append(["E", "video-frames", "the video has {:d} frames, there are {:d} frame "
-                      "files".format(frames, len(numbers))])
+                      "files{:s}".format(frames, len(numbers), " in the range" if extra else "")])
     fps_want = scene.render.fps / scene.render.fps_base
     if not math.isclose(fps, fps_want, abs_tol=0.01):
         found.append(["E", "video-rate", "the video runs at {:g} frames per second, the scene at "
@@ -517,5 +848,5 @@ def qc_run(directory=None, video=None, expect=None):
     if directory:
         found += qc_frames(directory, expect)
         if video:
-            found += qc_video(video, directory)
+            found += qc_video(video, directory, expect)
     return found
