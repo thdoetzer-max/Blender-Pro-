@@ -501,6 +501,20 @@ def _qc9_keys(scene):
     return first, last, outside, endless
 
 
+def _qc10_unweighted(ob):
+    """Share of the vertices of a mesh bound to an armature that no deforming bone moves."""
+    mod = next((m for m in ob.modifiers if m.type == 'ARMATURE' and m.object and m.show_render),
+               None)
+    if mod is None or ob.type != 'MESH' or not len(ob.data.vertices) or \
+            not mod.use_vertex_groups:
+        return 0.0
+    deform = {bone.name for bone in mod.object.data.bones if bone.use_deform}
+    groups = {group.index for group in ob.vertex_groups if group.name in deform}
+    free = sum(1 for vertex in ob.data.vertices
+               if not any(e.group in groups and e.weight > 0 for e in vertex.groups))
+    return free / len(ob.data.vertices)
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -663,6 +677,14 @@ def qc_scene():
         found.append(["W", "motion-ends", "everything stops at frame {:g} of {:d}-{:d}, the "
                       "rest is a still: key later, loop() it or shorten clear(N)".format(
                           last, scene.frame_start, scene.frame_end)])
+
+    loose = {ob.name: share for ob in objects if ob.name in seen
+             for share in [_qc10_unweighted(ob)] if share > 0.02}
+    if loose:
+        found.append(["W", "unweighted", "vertices that no bone moves stay behind: " +
+                      ", ".join("{:s} {:.0f}%".format(name, 100 * share)
+                                for name, share in sorted(loose.items())[:4]) +
+                      "; rig(ob, bones) with weights AUTO"])
 
     default = [ob.name for ob in objects if _DEFAULT_NAME.match(ob.name)]
     if len(default) >= 3:

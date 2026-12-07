@@ -257,7 +257,7 @@ class Reference:
             else:
                 line += item
         lines.append(line.rstrip(" |"))
-        lines.append("More: help TOPIC, help NAME (a helper or command, all its options)")
+        lines.append("More: help TOPIC | help NAME (all options)")
         # Wrapped like the commands: every wave adds a topic, a line has at most WIDTH.
         line = "Topics:"
         for name in self.listed():

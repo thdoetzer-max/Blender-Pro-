@@ -41,7 +41,7 @@ ENTRY_BUDGET = 500
 WIDTH = 96
 # Topics that wait for the helpers of later waves. They answer `help NAME`, the core does not
 # list them while they are empty.
-WAITING = ("rigging", "physics", "compositing", "assets")
+WAITING = ("physics", "compositing", "assets")
 
 
 def helpers():

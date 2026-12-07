@@ -197,7 +197,12 @@ A texture again into the same input replaces the one before.
       motion (handheld camera, rumble); strength in meters, degrees for rotation_euler
   track NAME [--start N] [--end N] [--step N]   where objects are frame by frame: x y z, the
       lowest point, speed per second; motion checked by numbers
-## rigging: armatures and bones; no helpers yet, use bpy
+## rigging: armatures, bones, weights, poses
+  rig(ob, bones, name=None, weights="AUTO")   armature for the mesh ob: bones [(name, head,
+      tail), (name, head, tail, parent), ...] in world coordinates; ob bound with AUTO
+      weights (bone heat, else ENVELOPE), ENVELOPE or NONE; again: replaced
+  pose(arm, bone, frame=None, rot=None, loc=None, scale=None)   pose a bone, rot in degrees
+      around its own axes; with frame: keyed there
 ## physics: rigid bodies, cloth, baking; no helpers yet, use bpy
 ## render: settings and output
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
@@ -3076,6 +3081,110 @@ def keys(ob, path=None):
     frames = {round(point.co.x, 3) for curve in fcurves(ob, path)
               for point in curve.keyframe_points}
     return sorted(int(f) if f == int(f) else f for f in frames)
+
+
+# -----------------------------------------------------------------------------
+# Wave 10, rigging: an armature from a list of bones, the mesh bound to it with automatic
+# weights, and poses keyed in degrees. Done by hand it takes edit mode, edit bones, a parent
+# operator that needs a selection and an active object, and pose-bone rotation modes.
+
+def rig(ob, bones, name=None, weights="AUTO"):
+    """An armature for the mesh ob: bones [(name, head, tail), (name, head, tail, parent), ...]
+    in world coordinates, a parent by its name; ob is bound to it, weights AUTO (bone heat;
+    ENVELOPE where that fails), ENVELOPE, or NONE (vertex groups only, empty). The armature
+    is named name or "<ob> Rig" and replaced when run again. Returns the armature."""
+    weights = weights.upper()
+    if weights not in ("AUTO", "ENVELOPE", "NONE"):
+        raise ValueError("weights is AUTO, ENVELOPE or NONE, not {!r}".format(weights))
+    if ob.type != 'MESH':
+        raise ValueError("{:s} is no mesh: rig() binds a mesh".format(ob.name))
+    rows = [tuple(row) for row in bones]
+    names = [row[0] for row in rows]
+    for row in rows:
+        if len(row) not in (3, 4):
+            raise ValueError("a bone is (name, head, tail) or (name, head, tail, parent), "
+                             "not {!r}".format(row))
+        if len(row) == 4 and row[3] is not None and row[3] not in names:
+            raise ValueError("bone {:s}: no bone {!r} to be its parent, there are: {:s}".format(
+                row[0], row[3], " ".join(names)))
+    name = name or ob.name + " Rig"
+    # Bound again: the old armature, its modifier and groups go first.
+    for mod in [m for m in ob.modifiers if m.type == 'ARMATURE']:
+        ob.modifiers.remove(mod)
+    ob.vertex_groups.clear()
+    world = ob.matrix_world.copy()
+    ob.parent = None
+    ob.matrix_world = world
+    data = bpy.data.armatures.new(name)
+    arm = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(arm)
+    arm = _replace(name, arm)
+    bpy.context.view_layer.update()
+    with ctx(arm, "EDIT"):
+        edit_bones = arm.data.edit_bones
+        made = {}
+        for row in rows:
+            bone = edit_bones.new(row[0])
+            bone.head, bone.tail = Vector(row[1]), Vector(row[2])
+            if (bone.tail - bone.head).length < 1e-6:
+                raise ValueError("bone {:s} has no length: head and tail are one point".format(
+                    row[0]))
+            made[row[0]] = bone
+        for row in rows:
+            if len(row) == 4 and row[3] is not None:
+                made[row[0]].parent = made[row[3]]
+                # A child that starts where its parent ends moves with it like a joint.
+                made[row[0]].use_connect = (made[row[3]].tail - made[row[0]].head).length < 1e-4
+    kind = {"AUTO": 'ARMATURE_AUTO', "ENVELOPE": 'ARMATURE_ENVELOPE',
+            "NONE": 'ARMATURE_NAME'}[weights]
+    with ctx([arm, ob]):
+        bpy.ops.object.parent_set(type=kind, keep_transform=True)
+    if weights == "AUTO" and not _rig_weighted(ob):
+        # Bone heat finds no solution on meshes with holes or loose parts: envelopes then.
+        ob.vertex_groups.clear()
+        with ctx([arm, ob]):
+            bpy.ops.object.parent_set(type='ARMATURE_ENVELOPE', keep_transform=True)
+    return arm
+
+
+def _rig_weighted(ob):
+    """True when some vertex has a weight in a group."""
+    return any(group.weight > 0 for vertex in ob.data.vertices for group in vertex.groups)
+
+
+def pose(arm, bone, frame=None, rot=None, loc=None, scale=None):
+    """Pose a bone of the armature: rot in degrees (x, y, z) around the bone's own axes, loc and
+    scale as in bpy; with frame, keyed there. Returns the pose bone."""
+    if arm.type != 'ARMATURE':
+        raise ValueError("{:s} is no armature: make one with rig(...)".format(arm.name))
+    if bone not in arm.pose.bones:
+        import difflib
+        close = difflib.get_close_matches(bone, arm.pose.bones.keys(), 3)
+        raise ValueError("no bone {!r} in {:s}{:s}".format(bone, arm.name, (
+            ", close: " + ", ".join(close)) if close else ", bones: " + " ".join(
+                arm.pose.bones.keys())))
+    pb = arm.pose.bones[bone]
+    paths = []
+    if rot is not None:
+        pb.rotation_mode = 'XYZ'
+        pb.rotation_euler = _radians(rot)
+        paths.append("rotation_euler")
+    if loc is not None:
+        pb.location = loc
+        paths.append("location")
+    if scale is not None:
+        pb.scale = (scale,) * 3 if isinstance(scale, (int, float)) else scale
+        paths.append("scale")
+    if frame is not None:
+        for path in paths:
+            pb.keyframe_insert(path, frame=frame)
+        for curve in _fcurves(arm):
+            if curve.data_path.startswith('pose.bones["{:s}"]'.format(bone)):
+                for point in curve.keyframe_points:
+                    if abs(point.co.x - frame) < 1e-3:
+                        point.interpolation = 'BEZIER'
+    bpy.context.view_layer.update()
+    return pb
 
 
 # -----------------------------------------------------------------------------
