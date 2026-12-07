@@ -35,6 +35,8 @@ else uses it. You see the scene only through the commands below.
   `previous step stopped: ...`. Continue a render with `render DIR --missing`.
 - Blender crashed: `start` names the checkpoints to `restore NAME` and its output file.
 - Do not call operators that open a dialog or wait for mouse or keys. There is no window.
+- An operator fails with "poll() failed, context is incorrect": run it with
+  `op("mesh.bevel", ob, offset=0.1)` (selection, active object and mode set for it).
 - Do not `stop` Blender unless the user asks.
 - After `run` one line on stderr says what changed: `+` added, `-` removed, `~ N moved`;
   `Name.001 (copy: step ran twice?)` means you ran a step again.
