@@ -664,6 +664,7 @@ def serve():
     print("AI-first: headless channel on 127.0.0.1:{:d}, session file {:s}".format(
         state.port, state.session_path,
     ), flush=True)
+    _noui()
     try:
         while not state.quit:
             try:
@@ -686,6 +687,21 @@ def serve():
         import time
         time.sleep(0.2)
         unregister()
+
+
+def _noui():
+    """Remove the user interface, nobody sees it here (noui.py, next to this file)."""
+    import os
+    import sys
+    try:
+        directory = os.path.dirname(os.path.abspath(__file__))
+        if directory not in sys.path:
+            sys.path.append(directory)
+        import noui
+        noui.strip()
+    except Exception as ex:
+        # The channel works with the interface too.
+        print("AI-first: the user interface stays:", ex, flush=True)
 
 
 def _main():
