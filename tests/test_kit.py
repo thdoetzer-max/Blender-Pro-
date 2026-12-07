@@ -66,7 +66,7 @@ THINGS = ["Thing %d" % i for i in range(10)]
 
 
 def run(code):
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         raise RuntimeError(text)
     return text
@@ -178,7 +178,7 @@ def test_frame():
     aim = ("cam = bpy.context.scene.camera\nt = bpy.data.objects['Camera Target'].location\n"
            "result = [list((t - cam.location).normalized()), (t - cam.location).length]")
     direction, distance = value(aim)
-    code, text = cli("run", "-c", "result = frame().name")
+    code, text = cli("run", "--quiet", "-c", "result = frame().name")
     check("frame() returns the camera", code == 0 and text == '"Camera"\n', text.strip())
     fits("frame() from far away: the scattered objects fill the picture, ground and sky left out",
          THINGS, 0.1)

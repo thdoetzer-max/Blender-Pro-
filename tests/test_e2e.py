@@ -332,8 +332,9 @@ def new_scene(agent):
     check("new scene, step 1: read_homefile as a step of its own, exit 0, prints nothing",
           answer.code == 0 and not answer.text, answer.short())
     answer = agent("run", "-c", "clear({:d})".format(FRAMES))
-    check("new scene, step 2: clear(8), exit 0, prints nothing",
-          answer.code == 0 and not answer.text, answer.short())
+    check("new scene, step 2: clear(8), exit 0, prints only one line on what it removed",
+          answer.code == 0 and not answer.out and one_line(answer.err) and
+          answer.err.startswith("- Camera, Cube, Light; - material "), answer.short())
     answer = agent("scene")
     check("scene: frames 1-8 and no objects",
           answer.code == 0 and "frames 1-{:d} ".format(FRAMES) in answer.out and
@@ -350,8 +351,10 @@ def build(agent):
     with open(os.path.join(agent.work, "out", "step.py"), "w", encoding="utf-8") as fh:
         fh.write(STEP)
     answer = agent("run", "out/step.py")
-    check("build step 2 from a file, run out/step.py: toon, pbr, flat, add, key, camera, exit 0",
-          answer.code == 0 and not answer.err, answer.short())
+    check("build step 2 from a file, run out/step.py: toon, pbr, flat, add, key, camera, exit 0, "
+          "one line on what it added", answer.code == 0 and not answer.out and answer.err ==
+          "+ Ball, Box, Camera, Camera Target +1 more; + material Blue, Grass, Red\n",
+          answer.short())
 
     scene = agent("scene")
     lines = scene.out.splitlines()
@@ -406,7 +409,7 @@ def bad_step(agent, before):
 def light_step(agent):
     answer = agent("run", "-c", LIGHT)
     check("light step after the restore: the helpers still work, exit 0",
-          answer.code == 0 and not answer.err, answer.short())
+          answer.code == 0 and answer.err == "+ Sun\n", answer.short())
     answer = agent("inspect", "Sun")
     check("inspect Sun: sun light, energy 3, turned 40 and 30 degrees",
           answer.code == 0 and answer.out.startswith("Sun: sun light, energy 3,") and
@@ -515,7 +518,8 @@ def save(agent, scene, ball):
           answer.short(300))
     answer = agent("run", "-c", "bpy.ops.wm.open_mainfile(filepath='out/scene.blend')")
     check("opening it again, step 2: open_mainfile of out/scene.blend, exit 0",
-          answer.code == 0 and not answer.err, answer.short())
+          answer.code == 0 and one_line(answer.err) and answer.err.startswith("+ Ball, Box"),
+          answer.short())
     answer = agent("scene")
     # Also says that look, preview and render put back what they changed for a while.
     check("the saved file has the scene as the agent built it: same scene summary",

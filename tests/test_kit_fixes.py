@@ -65,7 +65,7 @@ finally:
 
 def get(code):
     """The result of the code, or "ERROR: ..." with what went wrong."""
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         return "ERROR: " + text.strip().replace("\n", " | ")
     try:

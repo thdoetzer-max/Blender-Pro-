@@ -41,7 +41,7 @@ def cli_process(*argv):
 
 
 def run(code):
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         raise RuntimeError(text)
     return json.loads(text) if text else None
@@ -176,7 +176,7 @@ def test_checkpoints(directory):
     check("variables of the agent are kept, those of Blender data point to the restored data",
           state[1:5] == ["still here", "Box", "Box", 1], str(state[1:5]))
     check("the helper kit is still loaded", state[5] == client.blender_side()[1], str(state[5]))
-    code, text = cli("run", "-c", "result = flat('X', '#ffffff').name")
+    code, text = cli("run", "--quiet", "-c", "result = flat('X', '#ffffff').name")
     check("and its helpers work", code == 0 and text == '"X"\n', text.strip())
 
     cli("restore", "empty")

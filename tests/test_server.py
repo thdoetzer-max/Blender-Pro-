@@ -335,7 +335,7 @@ def test_kit_missing(session):
     check("code that needs another version of the helper kit is not run",
           answer == {"ok": False, "error": "aif-kit-missing"}, answer)
     cli("run", "-c", "_aif_kit = 'stale'")
-    result = cli("run", "-c", "result = flat('Reloaded', '#ffffff').name")
+    result = cli("run", "--quiet", "-c", "result = flat('Reloaded', '#ffffff').name")
     check("the client loads the kit again then, the step runs once",
           result == (0, '"Reloaded"\n', ""), show(result))
     answer, _size = raw(session, type="pong")

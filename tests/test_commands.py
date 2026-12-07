@@ -51,7 +51,7 @@ def cli(*argv, stdin=None):
 
 
 def run(code):
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         raise RuntimeError(text)
     return text

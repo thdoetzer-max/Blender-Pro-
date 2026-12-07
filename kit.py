@@ -42,9 +42,11 @@ can run again. Assign to a helper's name and it is yours (back: key = _aif["key"
   stop   quit Blender, only when the user asks
   ping   state of Blender: version, open file, pid, rss_mb (memory), up_s
   help [TOPIC|NAME ...]   the core; a topic; the entry of a helper or command
-  run [FILE|-c CODE] [--timeout S] [--full]   your Python code in Blender, from FILE, CODE or
-      stdin (FILE - or none); stopped after S seconds (100, 0: never); --full: long output
-      is not shortened
+  run [FILE|-c CODE] [--timeout S] [--full] [--atomic] [--quiet]   your Python code in
+      Blender, from FILE, CODE or stdin (FILE - or none); stopped after S seconds (100, 0:
+      never); --full: long output is not shortened; --atomic: if it fails or is stopped, the
+      scene goes back to how it was before; stderr says what it changed: + added, - removed,
+      ~ moved, Box.001 copies (did it run twice?); --quiet: not that
   stats [--reset]   what this session cost you so far; --reset: then count from zero
   save FILE   save the scene as a .blend file
 --pid N before a command talks to the Blender of that process, else to the newest.
@@ -125,8 +127,11 @@ A material made again with its name is rebuilt in place, its objects keep it.
   checkpoint [NAME]   keep the scene as it is now; no NAME: list them
   restore NAME   back to a checkpoint, your variables follow; old:NAME: of a crashed Blender
   reset   forget your variables, keep bpy and the helpers
-A step stopped by its timeout leaves the scene as far as the code got. A command your tool
-killed stops its step; the next one says so. render DIR --missing goes on with a render.
+  undo [N]   take back your last N run steps that changed the scene (1), queries are passed
+      over; your variables follow, it names those whose data is gone; not past a file load
+A step stopped by its timeout leaves the scene as far as the code got (run --atomic: as it
+was before). A command your tool killed stops its step; the next one says so. render DIR
+--missing goes on with a render.
 After a crash, start names the checkpoints left.
 """
 

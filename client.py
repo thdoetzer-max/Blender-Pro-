@@ -8,6 +8,8 @@ From the shell, one command per step of the agent:
     python3 client.py run -c "add('cube', flat('Red', '#e8463a'), 'Box')"
     python3 client.py run scene.py
     python3 client.py run --timeout 30 scene.py  # stopped after 30 s (100 by default, 0: never)
+    python3 client.py run --atomic scene.py     # an error takes the whole step back
+    python3 client.py undo                      # take back the last step that changed the scene
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
     python3 client.py inspect "Ball*"           # facts about objects, defaults left out
@@ -388,6 +390,8 @@ class Blender:
             self.sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=timeout)
         self.stream = self.sock.makefile("rwb")
         self.requests = 0
+        # The whole answer of the last `run`.
+        self.response = {}
         # Blender's line on what became of the step before, whose client left.
         self.output_note = lambda text: sys.stderr.write(text + "\n")
 
@@ -444,13 +448,15 @@ class Blender:
         with open(self._kit_file(), "w", encoding="utf-8") as fh:
             fh.write(version + self.key())
 
-    def run(self, code, kit=False, timeout=None):
+    def run(self, code, kit=False, timeout=None, **options):
         """Run code in Blender. Returns the value of `result`, raises BlenderError on failure.
 
         With `kit` the helpers of kit.py and qc.py can be used. They are sent once per Blender
         and again when they changed, never with every request.
 
         Code that runs longer than `timeout` seconds is stopped (None or 0: no limit).
+        `options` go into the request: step=True makes it a step of the agent that `undo` can
+        take back, with atomic= and quiet= (server.py). The whole answer is `self.response`.
         """
         if kit:
             version = blender_side()[1]
@@ -462,13 +468,16 @@ class Blender:
             if not loaded:
                 self.load_kit()
             # Blender runs the code only with these helpers loaded, else it says aif-kit-missing.
-            response = self.request(type="exec", code=code, timeout=timeout, kit=version)
+            response = self.request(type="exec", code=code, timeout=timeout, kit=version,
+                                    **options)
             if not response.get("ok") and "aif-kit-missing" in response.get("error", ""):
                 # Blender lost the helpers, for example because another client replaced them.
                 self.load_kit()
-                response = self.request(type="exec", code=code, timeout=timeout, kit=version)
+                response = self.request(type="exec", code=code, timeout=timeout,
+                                        kit=version, **options)
         else:
-            response = self.request(type="exec", code=code, timeout=timeout)
+            response = self.request(type="exec", code=code, timeout=timeout, **options)
+        self.response = response
         # Also from code that failed: what it printed before shows how far it got.
         if response.get("stdout"):
             self.output(response["stdout"])
@@ -988,8 +997,13 @@ def build_parser():
     run.add_argument("--timeout", type=float, default=RUN_TIMEOUT, metavar="S",
                      help="stop the code after S seconds, 0 for no limit (%(default)g)")
     run.add_argument("--full", action="store_true", help="do not shorten long output")
+    run.add_argument("--atomic", action="store_true",
+                     help="an error or a stop puts the scene back as it was before the step")
+    run.add_argument("--quiet", action="store_true", help="no line on what the step changed")
     run.add_argument("file", nargs="?", help="file with Python code, '-' or nothing for stdin")
     commands.add_parser("reset", help="forget your variables, keep bpy and the helpers")
+    commands.add_parser("undo", help="take back your last N run steps that changed the scene"
+                        ).add_argument("steps", nargs="?", type=positive, default=1, metavar="N")
 
     look = commands.add_parser("look", help="small picture of one frame")
     look.add_argument("file")
@@ -1095,19 +1109,32 @@ def command(args, blender, out, stdin):
         printed, warned = [], []
         blender.output, blender.output_error = printed.append, warned.append
         short = (lambda text: text) if args.full else cap
+        # A step of the agent: `undo` can take it back.
+        options = dict(step=True, atomic=args.atomic, quiet=args.quiet)
         try:
-            result = blender.run(code, kit=True, timeout=args.timeout)
+            result = blender.run(code, kit=True, timeout=args.timeout, **options)
         except BlenderError as ex:
             out(short("".join(printed)))
             out(short("".join(warned)), sys.stderr)
             out(short(trim_error(str(ex))), sys.stderr)
+            # Taken back with --atomic, else what the step left of its work.
+            for line in (blender.response.get("rollback"), blender.response.get("changes")):
+                if line:
+                    out(line, sys.stderr)
             return 1, extra
         out(short("".join(warned)), sys.stderr)
         text = "".join(printed)
         if result is not None:
             text += json.dumps(result, separators=(",", ":"))
         out(short(text))
+        # One line on what the step changed in the scene, none when it changed nothing.
+        if blender.response.get("changes"):
+            out(blender.response["changes"], sys.stderr)
         return 0, extra
+    elif name == "undo":
+        undone, line = blender.run("result = _aif['_undo']({:d})".format(args.steps), kit=True)
+        out(line, None if undone else sys.stderr)
+        return (0 if undone else 1), 0
     elif name == "reset":
         response = blender.request(type="reset")
         if not response.get("ok"):
