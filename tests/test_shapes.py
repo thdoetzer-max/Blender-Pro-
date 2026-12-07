@@ -362,7 +362,8 @@ def test_help():
           code == 0 and all("\n  {:s}(".format(name) in text for name in (
               "lathe", "extrude", "tube", "curve", "essentials", "array", "mirror")), text[:200])
     code, text = cli("help")
-    check("the core lists the topic", code == 0 and "modelling shapes" in text,
+    check("the core lists the topic", code == 0 and
+          "shapes" in text.rpartition("\nTopics: ")[2].split(),
           text.strip().split("\n")[-1])
 
 
