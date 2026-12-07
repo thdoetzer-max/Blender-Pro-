@@ -111,7 +111,7 @@ def test_start(directory, blender):
     state = json.loads(text) if code == 0 else {}
     pid = state.get("pid", 0)
     check("start brings up a headless Blender that answers, its state in one line",
-          code == 0 and one_line(text) and state.get("headless") is True and
+          code == 0 and one_line(text) and state.get("blender") and
           client.pid_alive(pid), "%.2f s until the first ping was answered" % seconds)
     check("it outlives the client, its output goes to a file next to the session",
           files(directory, "blender-") == ["blender-%d.out" % pid], " ".join(os.listdir(directory)))

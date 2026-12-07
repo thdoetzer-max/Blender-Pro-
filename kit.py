@@ -27,8 +27,9 @@ the other helpers keep working.
   render_setup(width, height, fps=24, samples=32, flat_colors=True)
   frame(objects=None, cam=None, margin=0.1)  dolly camera to fit them; None: all but big planes
 Set `result = ...` to get a value back, print() works too.
-Other commands: scene | inspect NAME | look FILE [--frame N] [--fast] | render DIR |
-video DIR FILE | sheet DIR FILE | check [DIR] [--video FILE] | save FILE | stats.
+Other commands: start | stop | scene | inspect NAME | look FILE [--frame N] [--fast] |
+render DIR | video DIR FILE | sheet DIR FILE | check [DIR] [--video FILE] | save FILE |
+checkpoint [NAME] | restore NAME | stats. run stops code after --timeout S (600, 0: never).
 check prints only problems: E must be fixed, W is a hint.
 """
 

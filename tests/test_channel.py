@@ -48,20 +48,18 @@ def test_timeout(session):
           out == "" and err == "line 2 of your code\n" + STOPPED.format("2"), show(*result))
 
     result = cli("ping")
-    check("Blender answers right after", result[0] == 0 and '"headless":true' in result[1],
+    check("Blender answers right after", result[0] == 0 and '"pid":' in result[1],
           show(*result))
     result = cli("run", "-c", "result = [kept, count > 1000]")
     check("the namespace is kept, with what the stopped code did",
           result[:3] == (0, "[41,true]\n", ""), show(*result))
 
-    with open(session["log"], encoding="utf-8") as fh:
-        records = [json.loads(line) for line in fh]
-    stopped = [record for record in records if "while True: count" in record.get("code", "")]
-    check("the stopped step is in the log as failed",
-          len(stopped) == 1 and stopped[0]["ok"] is False and stopped[0]["ms"] >= 2000 and
-          stopped[0]["error"].endswith(STOPPED.format("2")),
-          [(record["ok"], record["ms"], record.get("error", "").splitlines()[-1:])
-           for record in stopped])
+    response = client.Blender(session=session).request(
+        type="exec", code="while True: pass", timeout=1)
+    check("the answer of a stopped step says failed, with its time and the reason",
+          response["ok"] is False and response["ms"] >= 1000 and
+          response["error"].endswith(STOPPED.format("1")),
+          (response["ok"], response["ms"], response["error"].splitlines()[-1:]))
 
     result = cli("run", "--timeout", "5", "-c", "print('hi')\nresult = sum(range(1000))")
     check("a normal step with a timeout is not affected", result[:3] == (0, "hi\n499500\n", ""),
@@ -111,7 +109,7 @@ def test_race():
     """Code that ends just when its time is up. The exception must never come later."""
     blender = client.Blender()
     failed = [response for response in (
-        blender.request(type="exec", code="total = sum(range(2000))", timeout=0.05, undo=False)
+        blender.request(type="exec", code="total = sum(range(2000))", timeout=0.05)
         for _number in range(200)) if not response.get("ok")]
     check("200 short steps with a tiny timeout all pass", not failed, failed[:2])
 
@@ -121,7 +119,7 @@ def test_race():
     stopped = other = late = 0
     for number in range(200):
         seconds = 0.02 * (0.5 + 0.1 * (number % 11))
-        response = blender.request(type="exec", undo=False, timeout=0.02, code=(
+        response = blender.request(type="exec", timeout=0.02, code=(
             "import time\nend = time.perf_counter() + {:f}\n"
             "while time.perf_counter() < end: pass".format(seconds)))
         if not response["ok"]:
@@ -129,7 +127,7 @@ def test_race():
                 stopped += 1
             else:
                 other += 1
-        response = blender.request(type="exec", undo=False, code="for i in range(20000): pass")
+        response = blender.request(type="exec", code="for i in range(20000): pass")
         late += not response["ok"]
     check("steps that end around their timeout are stopped or pass, nothing else",
           other == 0 and 0 < stopped < 200, "{:d} stopped, {:d} other errors".format(stopped, other))

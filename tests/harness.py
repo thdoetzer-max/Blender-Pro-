@@ -1,9 +1,9 @@
-"""Shared by the headless tests: starts an AI-first Blender without a window.
+"""Shared by the tests: starts a headless Blender with the channel of server.py.
 
 The Blender is the first argument of a test, or $AIF_BLENDER, or `blender` on the PATH:
 
-- a Blender executable (4.4 or newer, patched or not): `blender -b --python bl_ai_first.py`
-- a Python with the `bpy` module from PyPI: `python bl_ai_first.py`
+- a Blender executable (4.4 or newer): `blender -b --factory-startup --python server.py`
+- a Python with the `bpy` module from PyPI: `python server.py`
 
 Session and log files go to a temporary directory, the port is chosen freely, so the tests
 never touch a Blender that runs for real.
@@ -17,13 +17,13 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-MODULE = os.path.join(ROOT, "bl_ai_first.py")
+MODULE = os.path.join(ROOT, "server.py")
 
 failures = []
 
 
 def check(name, condition, detail=""):
-    print(("ok    " if condition else "FAIL  ") + name + (("  [%s]" % detail) if detail else ""),
+    print(("ok    " if condition else "FAIL  ") + name + (("  [%s]" % (detail,)) if detail else ""),
           flush=True)
     if not condition:
         failures.append(name)

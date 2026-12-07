@@ -1,23 +1,21 @@
-"""Client for the command channel of the AI-first Blender (bl_ai_first.py).
+"""The tool of the agent: drives a headless Blender through its channel (server.py).
 
 From the shell, one command per step of the agent:
 
     python3 client.py start                     # a headless Blender, unless one runs already
     python3 client.py ping
     python3 client.py help                      # the helpers that `run` code can use
-    python3 client.py run -l "Add a cube" -c "add('cube', flat('Red', '#e8463a'), 'Box')"
-    python3 client.py run -l "Build the scene" scene.py
+    python3 client.py run -c "add('cube', flat('Red', '#e8463a'), 'Box')"
+    python3 client.py run scene.py
     python3 client.py run --timeout 30 scene.py  # stopped after 30 s (600 by default, 0: never)
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
     python3 client.py inspect "Ball*"           # facts about objects, defaults left out
-    python3 client.py render frames/            # all frames, one visible step per frame
+    python3 client.py render frames/            # all frames
     python3 client.py video frames/ film.mp4
     python3 client.py sheet frames/ sheet.jpg   # several frames in one small picture
     python3 client.py check frames/ --video film.mp4   # quality gate, prints only problems
-    python3 client.py shot window.png           # the Blender window, as people see it
     python3 client.py save film.blend
-    python3 client.py log actions.txt           # all actions so far, into a file
     python3 client.py stats                     # what this session cost the agent so far
     python3 client.py checkpoint before-light   # keep the scene as it is now
     python3 client.py restore before-light      # and go back to it
@@ -30,7 +28,7 @@ As a module:
 
     from client import Blender
     blender = Blender()                       # newest running session of this user
-    blender.run("bpy.ops.mesh.primitive_cube_add()", label="Add a cube")
+    blender.run("bpy.ops.mesh.primitive_cube_add()")
 
 The code runs inside Blender on the main thread. The value of the variable `result` comes back.
 
@@ -54,7 +52,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODULE = os.path.join(HERE, "bl_ai_first.py")
+MODULE = os.path.join(HERE, "server.py")
 BLENDER_SIDE = ("kit.py", "qc.py")
 # What an agent types in front of every command, counted as written by it.
 COMMAND_PREFIX = "python3 client.py "
@@ -235,7 +233,7 @@ class Blender:
     def wait(self, limit):
         """Seconds to wait for an answer when the code may run `limit` seconds.
 
-        Never less than the code may run, plus some time for the queue, the undo step and the log.
+        Never less than the code may run, plus some time for the queue.
         0 is no limit, so no end of the wait either. None: the wait this client was made with.
         """
         if limit == 0 or self.timeout is None:
@@ -265,13 +263,13 @@ class Blender:
 
     def load_kit(self):
         code, version = blender_side()
-        response = self.request(type="exec", code=code, label="Load the helper kit", undo=False)
+        response = self.request(type="exec", code=code)
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
         with open(self._kit_file(), "w", encoding="utf-8") as fh:
             fh.write(version + self.key())
 
-    def run(self, code, label="", undo=True, kit=False, timeout=None):
+    def run(self, code, kit=False, timeout=None):
         """Run code in Blender. Returns the value of `result`, raises BlenderError on failure.
 
         With `kit` the helpers of kit.py and qc.py can be used. They are sent once per Blender
@@ -290,16 +288,15 @@ class Blender:
                 self.load_kit()
             # One line in front of the code, trim_error() takes it out of the line numbers again.
             guard = 'if globals().get("_aif_kit") != {!r}: raise NameError("aif-kit-missing")\n'
-            response = self.request(type="exec", code=guard.format(version) + code, label=label,
-                                    undo=undo, timeout=timeout)
+            response = self.request(type="exec", code=guard.format(version) + code,
+                                    timeout=timeout)
             if not response.get("ok") and "aif-kit-missing" in response.get("error", ""):
                 # Blender lost the helpers, for example because another client replaced them.
                 self.load_kit()
                 response = self.request(type="exec", code=guard.format(version) + code,
-                                        label=label, undo=undo, timeout=timeout)
+                                        timeout=timeout)
         else:
-            response = self.request(type="exec", code=code, label=label, undo=undo,
-                                    timeout=timeout)
+            response = self.request(type="exec", code=code, timeout=timeout)
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
         if response.get("stdout"):
@@ -661,8 +658,7 @@ def checkpoint(args, blender, out):
                 args.name, ": " + " ".join(names) if names else " none"), sys.stderr)
             return 1
         blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
-                    "del _aif_paths, _aif_restore\n".format(args.name, path),
-                    label="Go back to checkpoint " + args.name, undo=False)
+                    "del _aif_paths, _aif_restore\n".format(args.name, path))
         return 0
     if not CHECKPOINT_NAME.fullmatch(args.name):
         out("A checkpoint name has only A-Z a-z 0-9 _ -", sys.stderr)
@@ -672,8 +668,7 @@ def checkpoint(args, blender, out):
     blender.run(PATHS + "bpy.ops.wm.save_as_mainfile(filepath={!r}, copy=True)\n"
                 "_aif_points = globals().get('_aif_points', {{}})\n"
                 "_aif_points[{!r}] = _aif_paths(globals())\n"
-                "del _aif_paths\n".format(path, args.name),
-                label="Keep the scene as checkpoint " + args.name, undo=False)
+                "del _aif_paths\n".format(path, args.name))
     # Blender keeps a file it replaces as NAME.blend1, a checkpoint needs no history.
     with contextlib.suppress(OSError):
         os.remove(path + "1")
@@ -693,9 +688,7 @@ def build_parser():
     commands.add_parser("stats", help="what the session cost the agent so far")
 
     run = commands.add_parser("run", help="run Python code in Blender")
-    run.add_argument("-l", "--label", default="", help="what this step does, shown in Blender")
     run.add_argument("-c", "--code", help="Python code to run")
-    run.add_argument("--no-undo", action="store_true", help="do not make an undo step")
     run.add_argument("--timeout", type=float, default=600.0, metavar="S",
                      help="stop the code after S seconds, 0 for no limit (600)")
     run.add_argument("--full", action="store_true", help="do not shorten long output")
@@ -726,10 +719,7 @@ def build_parser():
     sheet.add_argument("--columns", type=int, default=4)
     sheet.add_argument("--width", type=int, default=320)
 
-    for name, text in (("shot", "screenshot of the Blender window, what people see"),
-                       ("save", "save the .blend file"),
-                       ("log", "write the list of all actions to a text file")):
-        commands.add_parser(name, help=text).add_argument("file")
+    commands.add_parser("save", help="save the .blend file").add_argument("file")
 
     check = commands.add_parser("check", help="quality gate, prints only problems")
     check.add_argument("directory", nargs="?", help="rendered frames")
@@ -766,8 +756,7 @@ def command(args, blender, out, stdin):
         printed = []
         blender.output = printed.append
         try:
-            result = blender.run(code, label=args.label, undo=not args.no_undo, kit=True,
-                                 timeout=args.timeout)
+            result = blender.run(code, kit=True, timeout=args.timeout)
         except BlenderError as ex:
             out(cap("".join(printed)) if not args.full else "".join(printed))
             out(trim_error(str(ex), shift=1), sys.stderr)
@@ -778,63 +767,45 @@ def command(args, blender, out, stdin):
         out(text if args.full else cap(text))
         return 0, extra
     elif name == "scene":
-        out(blender.run("result = _aif['aif_scene']()", label="Summarize the scene", undo=False, kit=True))
+        out(blender.run("result = _aif['aif_scene']()", kit=True))
     elif name == "look":
         path = os.path.abspath(args.file)
-        label = "Look at the picture" if args.frame is None else "Look at frame {:d}".format(
-            args.frame)
         out.picture(args.file, blender.run(
             "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r})".format(
-                path, args.width, args.frame, args.fast),
-            label=label, undo=False, kit=True))
+                path, args.width, args.frame, args.fast), kit=True))
     elif name == "inspect":
         found, text = blender.run("result = _aif['aif_inspect']({!r})".format(args.name),
-                                  label="Inspect " + args.name, undo=False, kit=True)
+                                  kit=True)
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
     elif name == "render":
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)
         start, end = blender.run(
-            "result = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]",
-            label="Start the render", undo=False, kit=True)
+            "result = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]", kit=True)
         start = start if args.start is None else args.start
         end = end if args.end is None else args.end
         time_start = time.monotonic()
         for frame in range(start, end + 1):
-            # One request per frame, so people see every frame as a step in the log.
             blender.run("_aif['aif_render_frame']({:d}, {!r})".format(
-                frame, os.path.join(directory, "{:04d}.png".format(frame))),
-                label="Render frame {:d} of {:d}".format(frame - start + 1, end - start + 1),
-                undo=False, kit=True)
+                frame, os.path.join(directory, "{:04d}.png".format(frame))), kit=True)
         out("{:d} frames in {:s}, {:.0f} s".format(end - start + 1, args.directory,
                                                    time.monotonic() - time_start))
     elif name == "video":
         frames = blender.run("result = _aif['aif_encode']({!r}, {!r})".format(
-            os.path.abspath(args.directory), os.path.abspath(args.file)),
-            label="Cut the frames into a video", undo=False, kit=True)
+            os.path.abspath(args.directory), os.path.abspath(args.file)), kit=True)
         out("{:s}, {:d} frames".format(args.file, frames))
     elif name == "sheet":
         out.picture(args.file, blender.run("result = _aif['aif_sheet']({!r}, {!r}, {:d}, {:d}, {:d})".format(
             os.path.abspath(args.directory), os.path.abspath(args.file), args.count, args.columns,
-            args.width), label="Make a contact sheet", undo=False, kit=True))
-    elif name == "shot":
-        blender.run("bpy.ops.screen.screenshot(filepath={!r})".format(os.path.abspath(args.file)),
-                    label="Take a screenshot of the window", undo=False)
+            args.width), kit=True))
     elif name == "save":
         blender.run("bpy.ops.wm.save_as_mainfile(filepath={!r})".format(
-            os.path.abspath(args.file)), label="Save the file", undo=False)
-    elif name == "log":
-        # Straight into the file. Read through the agent, the log would only cost tokens.
-        text = blender.run("result = bpy.data.texts['AI First Log'].as_string()",
-                           label="Write down the action log", undo=False)
-        with open(args.file, "w", encoding="utf-8") as fh:
-            fh.write(text)
+            os.path.abspath(args.file)))
     elif name == "check":
         found = blender.run("result = _aif['qc_run']({!r}, {!r}, {!r})".format(
             args.directory and os.path.abspath(args.directory),
-            args.video and os.path.abspath(args.video), args.frames),
-            label="Check the quality", undo=False, kit=True)
+            args.video and os.path.abspath(args.video), args.frames), kit=True)
         # Nothing to say when all is well. Errors first.
         for level, code, text in sorted(found, key=lambda finding: finding[0]):
             out("{:s} {:s}: {:s}".format(level, code, text))
