@@ -16,7 +16,7 @@ else uses it. You see the scene only through the commands below.
 1. New scene: `run -c "bpy.ops.wm.read_homefile(use_factory_startup=True)"` as a step of its
    own, then `clear(N)` in the next step (N = number of frames). A common kind of scene
    (turntable, falling bodies, rig, product shot, title, cloth, path): `recipe` lists tested
-   code to start from.
+   code to start from. A scene described in YAML or JSON: `build FILE` (`help recipes`).
 2. Build in small steps. More than a few lines of code: write them to `out/step.py` and
    `run out/step.py`. A step that may fail half way: `run --atomic out/step.py` (the scene
    goes back if it fails). Before a risky series of steps: `checkpoint NAME`, back with

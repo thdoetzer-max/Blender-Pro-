@@ -75,6 +75,7 @@ ANSWER_TIMEOUT = 30.0
 # Seconds `run` gives code by default. Below the 120 s that the tool of an agent usually waits
 # for a command: a step stopped by Blender says so, one whose client the tool kills says nothing.
 RUN_TIMEOUT = 100.0
+NEW_SCENE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # The Python of Blender 5.1 and newer, older ones run 3.11. Python syntax only grows: a client on
 # this Python or a newer one rejects no code that Blender would run.
@@ -435,6 +436,256 @@ def show_recipe(name, to, out):
             fh.write(text)
     out(text.rstrip("\n") + ("\n# written to {:s}: run {:s}".format(to, to) if to else ""))
     return 0
+
+# Scene files for `build`: YAML of the kind a scene needs, without a YAML library (Blender's
+# Python and many others have none). Block mappings and lists by indentation, flow [..] and
+# {..}, numbers, true false null, quoted and plain strings, # comments. A color like #c0392b
+# needs no quotes here, unlike YAML. JSON is read as JSON.
+class SceneFileError(ValueError):
+    pass
+
+
+_HEX_COLOR = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?=$|[\s,\]}])")
+
+
+def _yaml_uncomment(line):
+    """The line without its comment: # at its start or after a space, outside quotes, and not
+    a color."""
+    quote = None
+    for at, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (at == 0 or line[at - 1] in " \t[{,") and \
+                not _HEX_COLOR.match(line, at):
+            return line[:at]
+    return line
+
+
+def _yaml_plain(token):
+    token = token.strip()
+    if token in ("", "~", "null", "Null", "NULL"):
+        return None
+    if token in ("true", "True", "TRUE"):
+        return True
+    if token in ("false", "False", "FALSE"):
+        return False
+    for kind in (int, float):
+        try:
+            return kind(token)
+        except ValueError:
+            pass
+    return token
+
+
+def _yaml_quoted(text, at, where):
+    quote = text[at]
+    end = at + 1
+    while True:
+        end = text.find(quote, end)
+        if end < 0:
+            raise SceneFileError("{:s}: a quote that does not end".format(where))
+        if quote == "'" and text[end + 1:end + 2] == "'":
+            end += 2
+            continue
+        if quote == '"' and text[end - 1] == "\\" and text[end - 2:end] != "\\\\":
+            end += 1
+            continue
+        break
+    body = text[at:end + 1]
+    value = json.loads(body) if quote == '"' else body[1:-1].replace("''", "'")
+    return value, end + 1
+
+
+def _yaml_flow(text, at, where, key=False):
+    """A value of flow style from text[at]: (value, where it ends)."""
+    while at < len(text) and text[at] == " ":
+        at += 1
+    if at >= len(text):
+        raise SceneFileError("{:s}: a value is missing".format(where))
+    char = text[at]
+    if char in "\"'":
+        return _yaml_quoted(text, at, where)
+    if char in "[{":
+        close, items, pairs = "]" if char == "[" else "}", [], {}
+        at += 1
+        while True:
+            while at < len(text) and text[at] == " ":
+                at += 1
+            if at >= len(text):
+                raise SceneFileError("{:s}: {:s} without {:s}".format(where, char, close))
+            if text[at] == close:
+                return (items if char == "[" else pairs), at + 1
+            if char == "[":
+                value, at = _yaml_flow(text, at, where)
+                items.append(value)
+            else:
+                name, at = _yaml_flow(text, at, where, key=True)
+                while at < len(text) and text[at] == " ":
+                    at += 1
+                if text[at:at + 1] != ":":
+                    raise SceneFileError("{:s}: {{key: value}} needs the colon after {!r}".format(
+                        where, name))
+                pairs[str(name)], at = _yaml_flow(text, at + 1, where)
+            while at < len(text) and text[at] == " ":
+                at += 1
+            if text[at:at + 1] == ",":
+                at += 1
+            elif text[at:at + 1] != close:
+                raise SceneFileError("{:s}: expected , or {:s} at {!r}".format(
+                    where, close, text[at:at + 12]))
+    end = at
+    stops = ",]}:" if key else ",]}"
+    while end < len(text) and text[end] not in stops:
+        end += 1
+    return _yaml_plain(text[at:end]), end
+
+
+def _yaml_value(text, where):
+    value, end = _yaml_flow(text, 0, where)
+    if text[end:].strip():
+        if not text.lstrip()[:1] in "[{\"'":
+            return _yaml_plain(text), len(text)
+        raise SceneFileError("{:s}: more after the value: {!r}".format(where, text[end:].strip()))
+    return value, end
+
+
+def _yaml_key(text):
+    """(key, rest) of 'key: rest', or None when the text is no key."""
+    if text[:1] in "[{":
+        return None
+    if text[:1] in "\"'":
+        try:
+            key, end = _yaml_quoted(text, 0, "")
+        except (SceneFileError, ValueError):
+            return None
+        if text[end:end + 1] == ":" and text[end + 1:end + 2] in ("", " "):
+            return key, text[end + 1:].strip()
+        return None
+    match = re.match(r"([^:#]+?)\s*:(?:\s+|$)", text)
+    if not match:
+        return None
+    return match.group(1), text[match.end():].strip()
+
+
+def parse_scene_file(text, source="scene"):
+    """The data of a scene file: JSON, or the YAML described above."""
+    if text.lstrip()[:1] in "[{":
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    lines = []
+    pending = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = _yaml_uncomment(raw).rstrip()
+        if pending is not None:
+            # A flow value over several lines goes on until its brackets close.
+            pending = (pending[0], pending[1] + " " + line.strip(), pending[2])
+            if _yaml_open(pending[1]) <= 0:
+                lines.append(pending)
+                pending = None
+            continue
+        if not line.strip() or line.strip() in ("---", "..."):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if line[:indent + 1].strip() == "\t" or "\t" in line[:indent + 1]:
+            raise SceneFileError("{:s} line {:d}: indent with spaces, not tabs".format(
+                source, number))
+        if _yaml_open(line) > 0:
+            pending = (indent, line.strip(), number)
+            continue
+        lines.append((indent, line.strip(), number))
+    if pending is not None:
+        raise SceneFileError("{:s} line {:d}: a bracket that does not close".format(
+            source, pending[2]))
+    if not lines:
+        return {}
+    value, at = _yaml_block(lines, 0, source)
+    if at < len(lines):
+        raise SceneFileError("{:s} line {:d}: indented less than its part, or a second "
+                             "document".format(source, lines[at][2]))
+    return value
+
+
+def _yaml_open(text):
+    """How many brackets stay open at the end of text, outside quotes."""
+    depth, quote = 0, None
+    for char in text:
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+    return depth
+
+
+def _yaml_item(text):
+    return text == "-" or text.startswith("- ")
+
+
+def _yaml_block(lines, at, source):
+    indent = lines[at][0]
+    if _yaml_item(lines[at][1]):
+        return _yaml_list(lines, at, indent, source)
+    return _yaml_mapping(lines, at, indent, source)
+
+
+def _yaml_list(lines, at, indent, source):
+    items = []
+    while at < len(lines) and lines[at][0] == indent and _yaml_item(lines[at][1]):
+        text, number = lines[at][1], lines[at][2]
+        where = "{:s} line {:d}".format(source, number)
+        rest = text[1:].strip()
+        if not rest:
+            if at + 1 < len(lines) and lines[at + 1][0] > indent:
+                value, at = _yaml_block(lines, at + 1, source)
+            else:
+                value, at = None, at + 1
+        elif _yaml_key(rest) is not None:
+            # "- key: value": a mapping whose first line starts after the dash.
+            column = indent + len(text) - len(rest)
+            lines[at] = (column, rest, number)
+            value, at = _yaml_mapping(lines, at, column, source)
+        else:
+            value, _end = _yaml_value(rest, where)
+            at += 1
+        items.append(value)
+    return items, at
+
+
+def _yaml_mapping(lines, at, indent, source):
+    result = {}
+    while at < len(lines) and lines[at][0] == indent:
+        text, number = lines[at][1], lines[at][2]
+        where = "{:s} line {:d}".format(source, number)
+        if _yaml_item(text):
+            raise SceneFileError("{:s}: a list item among keys".format(where))
+        found = _yaml_key(text)
+        if found is None:
+            raise SceneFileError("{:s}: expected key: value, not {!r}".format(where, text))
+        key, rest = found
+        if key in result:
+            raise SceneFileError("{:s}: the key {:s} a second time".format(where, key))
+        at += 1
+        if rest:
+            result[key], _end = _yaml_value(rest, where)
+        elif at < len(lines) and (lines[at][0] > indent or (
+                lines[at][0] == indent and _yaml_item(lines[at][1]))):
+            result[key], at = _yaml_block(lines, at, source)
+        else:
+            result[key] = None
+    if at < len(lines) and lines[at][0] > indent:
+        raise SceneFileError("{:s} line {:d}: indented more than the line before".format(
+            source, lines[at][2]))
+    return result, at
+
 
 def show_help(names, out):
     """`help`: the core, or each topic or entry named. Returns the exit code, 1 when a name
@@ -1214,6 +1465,13 @@ def build_parser():
                                "takes")
     commands.add_parser("help", help="the core reference; or topics, helpers and commands "
                         "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
+    build = commands.add_parser("build", help="a scene from a YAML or JSON file")
+    build.add_argument("file")
+    build.add_argument("--add", action="store_true", help="into the scene, not a new one")
+    build.add_argument("--code", action="store_true", help="print the code it ran")
+    build.add_argument("--to", metavar="FILE", help="write the code it ran to FILE")
+    build.add_argument("--timeout", type=float, default=RUN_TIMEOUT, metavar="S",
+                       help="stop it after S seconds, 0 for no limit (%(default)g)")
     recipe = commands.add_parser("recipe", help="code to start a common scene from")
     recipe.add_argument("name", nargs="?", help="no name: the list")
     recipe.add_argument("--to", metavar="FILE", help="write the code to FILE too")
@@ -1451,6 +1709,42 @@ def command(args, blender, out, stdin):
         if blender.response.get("changes"):
             out(blender.response["changes"], sys.stderr)
         return 0, extra
+    elif name == "build":
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                text = fh.read()
+            spec = parse_scene_file(text, args.file)
+        except OSError as ex:
+            out("{:s}: {:s}".format(args.file, ex.strerror or str(ex)), sys.stderr)
+            return 1, 0
+        except SceneFileError as ex:
+            out(str(ex), sys.stderr)
+            return 1, len(text)
+        printed, warned = [], []
+        blender.output, blender.output_error = printed.append, warned.append
+        try:
+            if not args.add:
+                # A new scene as a step of its own, as CLAUDE.md does it.
+                blender.run(NEW_SCENE, kit=True, step=True)
+            code = blender.run("result = build_scene({!r})".format(spec), kit=True,
+                               timeout=args.timeout, step=True, atomic=True)
+        except BlenderError as ex:
+            out(cap("".join(warned)), sys.stderr)
+            out(cap(trim_error(str(ex))), sys.stderr)
+            if blender.response.get("rollback"):
+                out(blender.response["rollback"], sys.stderr)
+            return 1, len(text)
+        out(cap("".join(warned)), sys.stderr)
+        if args.to:
+            with open(target(args.to), "w", encoding="utf-8") as fh:
+                fh.write("# built from {:s}\n{:s}\n".format(args.file, code))
+        calls = len(code.splitlines())
+        out("built {:s}: {:d} helper calls{:s}".format(
+            args.file, calls, ", the code in " + args.to if args.to else "") +
+            ("\n" + code if args.code else ""))
+        if blender.response.get("changes"):
+            out(blender.response["changes"], sys.stderr)
+        return 0, len(text)
     elif name == "undo":
         undone, line = blender.run("result = _aif['_undo']({:d})".format(args.steps), kit=True)
         out(line, None if undone else sys.stderr)
