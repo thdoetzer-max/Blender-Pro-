@@ -31,6 +31,9 @@ else uses it. You see the scene only through the commands below.
   usable, the scene as far as the code got.
 - Do not call operators that open a dialog or wait for mouse or keys. There is no window.
 - Do not `stop` Blender unless the user asks.
+- Stale variables after a long session: `reset` (keeps the helpers). `ping` shows `rss_mb`;
+  growing step after step means data piles up.
+- Warnings about your code come on stderr: fix them, they mean deprecated or wrong API.
 
 ## Developing this folder (not for operating Blender)
 
