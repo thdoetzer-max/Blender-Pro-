@@ -1,0 +1,621 @@
+diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST_ContextMTL.mm
+index 3a30c90a..c3fd6f18 100644
+--- a/intern/ghost/intern/GHOST_ContextMTL.mm
++++ b/intern/ghost/intern/GHOST_ContextMTL.mm
+@@ -435,3 +435,14 @@ void GHOST_ContextMTL::metalSwapBuffers()
+                               drawable);
+   }
+ }
++
++/* Used by #GHOST_SystemHeadless, which cannot include the Objective-C++ header. */
++GHOST_IContext *GHOST_ContextMTL_create_offscreen(const GHOST_ContextParams &context_params)
++{
++  GHOST_Context *context = new GHOST_ContextMTL(context_params, nullptr, nullptr);
++  if (context->initializeDrawingContext()) {
++    return context;
++  }
++  delete context;
++  return nullptr;
++}
+diff --git a/intern/ghost/intern/GHOST_SystemHeadless.hh b/intern/ghost/intern/GHOST_SystemHeadless.hh
+index 98737577..ac267e55 100644
+--- a/intern/ghost/intern/GHOST_SystemHeadless.hh
++++ b/intern/ghost/intern/GHOST_SystemHeadless.hh
+@@ -21,6 +21,12 @@
+ #endif
+ #include "GHOST_ContextNone.hh"
+ 
++#if defined(WITH_METAL_BACKEND) && defined(__APPLE__)
++/* Defined in `GHOST_ContextMTL.mm`. Declared here (not via the Objective-C++ header)
++ * because this header is included from plain C++. */
++GHOST_IContext *GHOST_ContextMTL_create_offscreen(const GHOST_ContextParams &context_params);
++#endif
++
+ class GHOST_WindowNULL;
+ 
+ class GHOST_SystemHeadless : public GHOST_System {
+@@ -176,6 +182,13 @@ class GHOST_SystemHeadless : public GHOST_System {
+       }
+ #endif
+ 
++#if defined(WITH_METAL_BACKEND) && defined(__APPLE__)
++      /* Off-screen Metal context so GPU render engines work without a window system. */
++      case GHOST_kDrawingContextTypeMetal: {
++        return GHOST_ContextMTL_create_offscreen(context_params_offscreen);
++      }
++#endif
++
+       default:
+         /* Unsupported backend. */
+         return nullptr;
+diff --git a/source/blender/python/intern/bpy_operator_function.cc b/source/blender/python/intern/bpy_operator_function.cc
+index f2303925..71f954bf 100644
+--- a/source/blender/python/intern/bpy_operator_function.cc
++++ b/source/blender/python/intern/bpy_operator_function.cc
+@@ -16,7 +16,9 @@
+ #include "RNA_types.hh"
+ 
+ #include "BLI_listbase.h"
++#include "BLI_path_utils.hh"
+ #include "BLI_string.h"
++#include "BLI_threads.h"
+ 
+ #include "../generic/py_capi_rna.hh"
+ #include "../generic/py_capi_utils.hh"
+@@ -80,11 +82,14 @@ static const char *opname_as_py(const char *opname, char opname_buf[OP_MAX_TYPEN
+ /**
+  * Update view layer dependencies.
+  * If there is no active view layer update all view layers.
++ *
++ * \return false when an update had to be left out because its depsgraph is being evaluated.
+  */
+-static void bpy_op_view_layer_update(bContext *C)
++static bool bpy_op_view_layer_update(bContext *C)
+ {
+   Main *bmain = CTX_data_main(C);
+   ViewLayer *view_layer = CTX_data_view_layer(C);
++  bool complete = true;
+ 
+   BKE_main_view_layers_synced_ensure(bmain);
+ 
+@@ -97,6 +102,9 @@ static void bpy_op_view_layer_update(bContext *C)
+       DEG_make_active(depsgraph);
+       BKE_scene_graph_update_tagged(depsgraph, bmain);
+     }
++    else if (depsgraph) {
++      complete = false;
++    }
+   }
+   else {
+     /* No active view layer: update all view layers in all scenes. */
+@@ -107,11 +115,103 @@ static void bpy_op_view_layer_update(bContext *C)
+           DEG_make_active(depsgraph);
+           BKE_scene_graph_update_tagged(depsgraph, bmain);
+         }
++        else if (depsgraph) {
++          complete = false;
++        }
+       }
+     }
+   }
++  return complete;
+ }
+ 
++/** \} */
++
++/* -------------------------------------------------------------------- */
++/** \name Deferred View Layer Update
++ *
++ * Every operator call from Python is followed by a view layer update, so that values Python
++ * reads next (world matrices, bounds, animated properties) are current. After an operator that
++ * adds an object this rebuilds the relations of the whole dependency graph, which makes a loop
++ * of such calls quadratic in the number of objects.
++ *
++ * For the operators listed in #bpy_op_update_is_deferrable the update is not run right away.
++ * It is owed instead, and paid before the first thing that could observe the difference:
++ * the next operator that is not on the list, any RNA function call that is not known to work
++ * on original data only, and any read of a value through `bpy_rna.cc`.
++ * A loop that only adds objects and assigns to them never pays it.
++ *
++ * Limits:
++ * - Only the operators on the list are covered. Any other operator in the loop, or reading a
++ *   value in it, pays for the update as before.
++ * - The owed update runs later than it would have, so it also sees assignments made in between.
++ *   A value read while an update is owed is therefore never older than without deferral, but it
++ *   can be newer: `add(); ob.scale = (2, 2, 2); ob.dimensions` gives the scaled size here and
++ *   the unscaled one when the update ran right after `add()`.
++ * - Assigning to a data-block that has animation data pays the update first, so that restoring
++ *   animated values cannot discard the assignment.
++ * - `depsgraph_update_pre/post` handlers run when the update is paid, not right after the call.
++ *
++ * Set the environment variable `BLENDER_OPS_EAGER_UPDATE` to get the update after every call.
++ * \{ */
++
++bool bpy_op_update_deferred = false;
++
++void bpy_op_update_deferred_flush()
++{
++  if (!bpy_op_update_deferred) {
++    return;
++  }
++  bContext *C = BPY_context_get();
++  if (C == nullptr || !BLI_thread_is_main()) {
++    /* Keep owing it: an update is only valid from the main thread. */
++    return;
++  }
++  /* Clear first, the evaluation can run Python (drivers, handlers) which reads values. */
++  bpy_op_update_deferred = false;
++  if (!bpy_op_view_layer_update(C)) {
++    bpy_op_update_deferred = true;
++  }
++}
++
++/**
++ * Operators that add one object in object mode. They read no evaluated data, and they leave
++ * the new object with a valid world matrix (see #object::init_transform_on_add).
++ */
++static bool bpy_op_update_is_deferrable(const bContext *C, const char *idname)
++{
++  static const bool eager = BLI_getenv("BLENDER_OPS_EAGER_UPDATE") != nullptr;
++  if (eager) {
++    return false;
++  }
++  if (!STR_ELEM(idname,
++                "MESH_OT_primitive_plane_add",
++                "MESH_OT_primitive_cube_add",
++                "MESH_OT_primitive_circle_add",
++                "MESH_OT_primitive_cylinder_add",
++                "MESH_OT_primitive_cone_add",
++                "MESH_OT_primitive_grid_add",
++                "MESH_OT_primitive_monkey_add",
++                "MESH_OT_primitive_uv_sphere_add",
++                "MESH_OT_primitive_ico_sphere_add",
++                "OBJECT_OT_add",
++                "OBJECT_OT_empty_add",
++                "OBJECT_OT_light_add",
++                "OBJECT_OT_camera_add"))
++  {
++    return false;
++  }
++  /* In edit mode a primitive is added to the mesh being edited, using its world matrix.
++   * With a context override the members the operator sees are not the ones checked here. */
++  return BLI_thread_is_main() && CTX_py_dict_get(C) == nullptr &&
++         CTX_data_edit_object(C) == nullptr;
++}
++
++/** \} */
++
++/* -------------------------------------------------------------------- */
++/** \name Operator Call
++ * \{ */
++
+ static bool bpy_op_parse_args(PyObject *args, const char **r_context_str, bool *r_is_undo)
+ {
+   const char *C_exec = "EXEC_DEFAULT";
+@@ -410,23 +510,44 @@ static PyObject *bpy_op_fn_call(BPyOpFunction *self, PyObject *args, PyObject *k
+     return nullptr;
+   }
+ 
++  /* An operator on the list neither needs the pre-call update nor an immediate post-call one,
++   * see #bpy_op_update_deferred. */
++  const bool defer = bpy_op_update_is_deferrable(C, self->idname);
++
+   /* Pre-call view-layer update.
+    *
+    * Run to account for any RNA values the user changes.
+    * NOTE: We only update active view-layer, since that's what
+    * operators are supposed to operate on. There might be some
+    * corner cases when operator need a full scene update though. */
+-  bpy_op_view_layer_update(C);
++  if (!defer) {
++    bpy_op_update_deferred = false;
++    bpy_op_view_layer_update(C);
++  }
+ 
+   std::optional<wmOperatorStatus> result = bpy_op_fn_call_impl(
+       self->idname, kwargs, context_str, is_undo);
+ 
+   if (!result) {
++    if (defer) {
++      /* The skipped pre-call update is still owed. */
++      bpy_op_update_deferred = true;
++    }
+     return nullptr;
+   }
+ 
++  if (defer && CTX_wm_manager(C) == wm && CTX_data_edit_object(C) == nullptr) {
++    /* Owe both updates. Selection and the active object are valid without them. */
++    BKE_main_view_layers_synced_ensure(CTX_data_main(C));
++    bpy_op_update_deferred = true;
++  }
++  else if (defer) {
++    /* Left in edit mode (`enter_editmode`): run the two updates that were skipped. */
++    bpy_op_update_deferred = false;
++    bpy_op_view_layer_update(C);
++  }
+   /* Post-call: if operator finished and window manager unchanged, update view-layer again. */
+-  if ((*result & OPERATOR_FINISHED) && CTX_wm_manager(C) == wm) {
++  else if ((*result & OPERATOR_FINISHED) && CTX_wm_manager(C) == wm) {
+     bpy_op_view_layer_update(C);
+   }
+ 
+diff --git a/source/blender/python/intern/bpy_operator_function.hh b/source/blender/python/intern/bpy_operator_function.hh
+index e3f13752..45953252 100644
+--- a/source/blender/python/intern/bpy_operator_function.hh
++++ b/source/blender/python/intern/bpy_operator_function.hh
+@@ -37,4 +37,20 @@ PyObject *pyop_getrna_type(PyObject *self, PyObject *value);
+  */
+ int BPyOpFunction_InitTypes();
+ 
++/**
++ * True while a view layer update that would normally follow an operator call is still owed,
++ * see the comment in `bpy_operator_function.cc`.
++ */
++extern bool bpy_op_update_deferred;
++
++/** Run the owed update, if any. Must be called before reading a value that depends on it. */
++void bpy_op_update_deferred_flush();
++
++inline void bpy_op_update_ensure()
++{
++  if (bpy_op_update_deferred) [[unlikely]] {
++    bpy_op_update_deferred_flush();
++  }
++}
++
+ }  // namespace blender
+diff --git a/source/blender/python/intern/bpy_rna.cc b/source/blender/python/intern/bpy_rna.cc
+index 726f467b..b4087b8b 100644
+--- a/source/blender/python/intern/bpy_rna.cc
++++ b/source/blender/python/intern/bpy_rna.cc
+@@ -37,6 +37,7 @@
+ 
+ #include "bpy_capi_utils.hh"
+ #include "bpy_intern_string.hh"
++#include "bpy_operator_function.hh"
+ #include "bpy_props.hh"
+ #include "bpy_rna.hh"
+ #include "bpy_rna_anim.hh"
+@@ -57,6 +58,7 @@
+ 
+ #include "DNA_windowmanager_types.h"
+ 
++#include "BKE_anim_data.hh"
+ #include "BKE_context.hh"
+ #include "BKE_global.hh" /* evil G.* */
+ #include "BKE_idprop.hh"
+@@ -576,6 +578,7 @@ static int mathutils_rna_generic_check(BaseMathObject *bmo)
+ 
+ static int mathutils_rna_vector_get(BaseMathObject *bmo, int subtype)
+ {
++  bpy_op_update_ensure();
+   BPy_PropertyRNA *self = reinterpret_cast<BPy_PropertyRNA *>(bmo->cb_user);
+ 
+   PYRNA_PROP_CHECK_INT(self);
+@@ -598,6 +601,7 @@ static int mathutils_rna_vector_get(BaseMathObject *bmo, int subtype)
+ 
+ static int mathutils_rna_vector_set(BaseMathObject *bmo, int subtype)
+ {
++  bpy_op_update_ensure();
+   BPy_PropertyRNA *self = reinterpret_cast<BPy_PropertyRNA *>(bmo->cb_user);
+   float min, max;
+ 
+@@ -653,6 +657,7 @@ static int mathutils_rna_vector_set(BaseMathObject *bmo, int subtype)
+ 
+ static int mathutils_rna_vector_get_index(BaseMathObject *bmo, int /*subtype*/, int index)
+ {
++  bpy_op_update_ensure();
+   BPy_PropertyRNA *self = reinterpret_cast<BPy_PropertyRNA *>(bmo->cb_user);
+ 
+   PYRNA_PROP_CHECK_INT(self);
+@@ -667,6 +672,7 @@ static int mathutils_rna_vector_get_index(BaseMathObject *bmo, int /*subtype*/,
+ 
+ static int mathutils_rna_vector_set_index(BaseMathObject *bmo, int /*subtype*/, int index)
+ {
++  bpy_op_update_ensure();
+   BPy_PropertyRNA *self = reinterpret_cast<BPy_PropertyRNA *>(bmo->cb_user);
+ 
+   PYRNA_PROP_CHECK_INT(self);
+@@ -712,6 +718,7 @@ static uchar mathutils_rna_matrix_cb_index = -1; /* Index for our callbacks. */
+ 
+ static int mathutils_rna_matrix_get(BaseMathObject *bmo, int /*subtype*/)
+ {
++  bpy_op_update_ensure();
+   BPy_PropertyRNA *self = reinterpret_cast<BPy_PropertyRNA *>(bmo->cb_user);
+ 
+   PYRNA_PROP_CHECK_INT(self);
+@@ -726,6 +733,7 @@ static int mathutils_rna_matrix_get(BaseMathObject *bmo, int /*subtype*/)
+ 
+ static int mathutils_rna_matrix_set(BaseMathObject *bmo, int /*subtype*/)
+ {
++  bpy_op_update_ensure();
+   BPy_PropertyRNA *self = reinterpret_cast<BPy_PropertyRNA *>(bmo->cb_user);
+ 
+   PYRNA_PROP_CHECK_INT(self);
+@@ -2531,6 +2539,7 @@ static int pyrna_prop_collection_ass_subscript_int(BPy_PropertyRNA *self,
+ 
+ static PyObject *pyrna_prop_array_subscript_int(BPy_PropertyArrayRNA *self, Py_ssize_t keynum)
+ {
++  bpy_op_update_ensure();
+   int len;
+ 
+   PYRNA_PROP_CHECK_OBJ((BPy_PropertyRNA *)self);
+@@ -2772,6 +2781,7 @@ static PyObject *pyrna_prop_array_subscript_slice(BPy_PropertyArrayRNA *self,
+                                                   Py_ssize_t slice_length,
+                                                   Py_ssize_t array_length)
+ {
++  bpy_op_update_ensure();
+   Py_ssize_t count, index;
+   int totdim;
+   PyObject *tuple;
+@@ -3443,6 +3453,7 @@ static int prop_subscript_ass_array_int(BPy_PropertyArrayRNA *self,
+                                         Py_ssize_t keynum,
+                                         PyObject *value)
+ {
++  bpy_op_update_ensure();
+   PYRNA_PROP_CHECK_INT((BPy_PropertyRNA *)self);
+ 
+   int len = pyrna_prop_array_length(self);
+@@ -3463,6 +3474,7 @@ static int pyrna_prop_array_ass_subscript(BPy_PropertyArrayRNA *self,
+                                           PyObject *key,
+                                           PyObject *value)
+ {
++  bpy_op_update_ensure();
+   // char *keyname = nullptr; /* Not supported yet. */
+   int ret = -1;
+ 
+@@ -3692,6 +3704,7 @@ static PySequenceMethods pyrna_struct_as_sequence = {
+ 
+ static PyObject *pyrna_struct_subscript(BPy_StructRNA *self, PyObject *key)
+ {
++  bpy_op_update_ensure();
+   /* Mostly copied from BPy_IDGroup_Map_GetItem. */
+   const char *name = PyUnicode_AsUTF8(key);
+ 
+@@ -3727,6 +3740,7 @@ static PyObject *pyrna_struct_subscript(BPy_StructRNA *self, PyObject *key)
+ 
+ static int pyrna_struct_ass_subscript(BPy_StructRNA *self, PyObject *key, PyObject *value)
+ {
++  bpy_op_update_ensure();
+   PYRNA_STRUCT_CHECK_INT(self);
+ 
+   IDProperty *group = RNA_struct_idprops(&self->ptr.value(), true);
+@@ -3779,6 +3793,7 @@ PyDoc_STRVAR(
+     "\n" BPY_DOC_ID_PROP_TYPE_NOTE);
+ static PyObject *pyrna_struct_keys(BPy_StructRNA *self)
+ {
++  bpy_op_update_ensure();
+   PYRNA_STRUCT_CHECK_OBJ(self);
+ 
+   if (RNA_struct_idprops_check(self->ptr->type) == 0) {
+@@ -3804,6 +3819,7 @@ PyDoc_STRVAR(
+     "\n" BPY_DOC_ID_PROP_TYPE_NOTE);
+ static PyObject *pyrna_struct_items(BPy_StructRNA *self)
+ {
++  bpy_op_update_ensure();
+   PYRNA_STRUCT_CHECK_OBJ(self);
+ 
+   if (RNA_struct_idprops_check(self->ptr->type) == 0) {
+@@ -3829,6 +3845,7 @@ PyDoc_STRVAR(
+     "\n" BPY_DOC_ID_PROP_TYPE_NOTE);
+ static PyObject *pyrna_struct_values(BPy_StructRNA *self)
+ {
++  bpy_op_update_ensure();
+   PYRNA_STRUCT_CHECK_OBJ(self);
+ 
+   if (RNA_struct_idprops_check(self->ptr->type) == 0) {
+@@ -4077,6 +4094,7 @@ PyDoc_STRVAR(
+     "   :rtype: Any | :class:`bpy.types.bpy_prop`\n");
+ static PyObject *pyrna_struct_path_resolve(BPy_StructRNA *self, PyObject *args)
+ {
++  bpy_op_update_ensure();
+   const char *path;
+   PyObject *coerce = Py_True;
+   PointerRNA r_ptr;
+@@ -4784,6 +4802,45 @@ static PyObject *pyrna_struct_id_properties_clear(BPy_StructRNA *self)
+ }
+ 
+ /* ---------------getattr-------------------------------------------- */
++/**
++ * True when reading \a prop of \a ptr could show a value that an owed view layer update would
++ * change, see #bpy_op_update_deferred. Pointers and collections of original data stay valid
++ * without the update, everything else is treated as depending on it.
++ */
++static bool pyrna_prop_read_needs_update(PointerRNA *ptr, PropertyRNA *prop)
++{
++  if (ptr->type == RNA_Depsgraph) {
++    return true;
++  }
++  if (ptr->owner_id && (ptr->owner_id->tag & ID_TAG_COPIED_ON_EVAL)) {
++    return true;
++  }
++  switch (RNA_property_type(prop)) {
++    case PROP_COLLECTION:
++      return false;
++    case PROP_POINTER:
++      return RNA_property_pointer_type(ptr, prop) == RNA_Depsgraph;
++    default:
++      return true;
++  }
++}
++
++/** RNA functions that only touch original data, so an owed update can stay owed. */
++static bool pyrna_func_call_needs_update(const PointerRNA *ptr, FunctionRNA *func)
++{
++  if (ptr->owner_id && (ptr->owner_id->tag & ID_TAG_COPIED_ON_EVAL)) {
++    return true;
++  }
++  const char *id = RNA_function_identifier(func);
++  if (STR_ELEM(id, "new", "link", "append", "add", "select_set")) {
++    return false;
++  }
++  if (STREQ(id, "update") && ptr->type && RNA_struct_is_a(ptr->type, RNA_Mesh)) {
++    return false;
++  }
++  return true;
++}
++
+ static PyObject *pyrna_struct_getattro(BPy_StructRNA *self, PyObject *pyname)
+ {
+   const char *name = PyUnicode_AsUTF8(pyname);
+@@ -4813,6 +4870,10 @@ static PyObject *pyrna_struct_getattro(BPy_StructRNA *self, PyObject *pyname)
+     }
+   }
+   else if ((prop = RNA_struct_find_property(&self->ptr.value(), name))) {
++    if (UNLIKELY(bpy_op_update_deferred) && pyrna_prop_read_needs_update(&self->ptr.value(), prop))
++    {
++      bpy_op_update_deferred_flush();
++    }
+     ret = pyrna_prop_to_py(&self->ptr.value(), prop);
+   }
+   /* RNA function only if callback is declared (no optional functions). */
+@@ -5078,6 +5139,48 @@ static int pyrna_struct_meta_idprop_setattro(PyObject *cls, PyObject *attr, PyOb
+   return PyType_Type.tp_setattro(cls, attr, value);
+ }
+ 
++/**
++ * True when assigning \a name on \a ptr has to wait for an owed view layer update,
++ * see #bpy_op_update_deferred.
++ *
++ * - The update restores animated and driven properties. Running it after the assignment instead
++ *   of before would throw the assigned value away.
++ * - Some setters compute from evaluated data (a parent's world matrix, the bounds).
++ *
++ * Any other assignment leaves the update owed. That is what keeps a loop of "add an object,
++ * then set it up" from re-evaluating the scene on every pass.
++ */
++static bool pyrna_prop_write_needs_update(const PointerRNA *ptr, const char *name)
++{
++  if (ptr->owner_id) {
++    if (ptr->owner_id->tag & ID_TAG_COPIED_ON_EVAL) {
++      return true;
++    }
++    if (BKE_animdata_from_id(ptr->owner_id) != nullptr) {
++      return true;
++    }
++  }
++  if (STRPREFIX(name, "matrix") || STR_ELEM(name, "dimensions", "co_object")) {
++    return true;
++  }
++  /* Types with a setter or update callback that reads world matrices of original objects
++   * (found by scanning the `rna_*.cc` callbacks and what they call). */
++  StructRNA *const types[] = {
++      RNA_HookModifier,
++      RNA_GreasePencilLayer,
++      RNA_Lattice,
++      RNA_RigidBodyWorld,
++      RNA_ParticleHairKey,
++      RNA_PoseBone,
++  };
++  for (StructRNA *type : types) {
++    if (RNA_struct_is_a(ptr->type, type)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ static int pyrna_struct_setattro(BPy_StructRNA *self, PyObject *pyname, PyObject *value)
+ {
+   const char *name = PyUnicode_AsUTF8(pyname);
+@@ -5097,6 +5200,10 @@ static int pyrna_struct_setattro(BPy_StructRNA *self, PyObject *pyname, PyObject
+     return -1;
+   }
+   if (name[0] != '_' && (prop = RNA_struct_find_property(&self->ptr.value(), name))) {
++    if (UNLIKELY(bpy_op_update_deferred) && pyrna_prop_write_needs_update(&self->ptr.value(), name))
++    {
++      bpy_op_update_deferred_flush();
++    }
+     if (!RNA_property_editable_flag(&self->ptr.value(), prop)) {
+       PyErr_Format(PyExc_AttributeError,
+                    "bpy_struct: attribute \"%.200s\" from \"%.200s\" is read-only",
+@@ -5202,6 +5309,9 @@ static PyObject *pyrna_prop_collection_getattro(BPy_PropertyRNA *self, PyObject
+     PointerRNA r_ptr;
+     if (RNA_property_collection_type_get(&self->ptr.value(), self->prop, &r_ptr)) {
+       if ((prop = RNA_struct_find_property(&r_ptr, name))) {
++        if (UNLIKELY(bpy_op_update_deferred) && pyrna_prop_read_needs_update(&r_ptr, prop)) {
++          bpy_op_update_deferred_flush();
++        }
+         ret = pyrna_prop_to_py(&r_ptr, prop);
+ 
+         return ret;
+@@ -5286,6 +5396,7 @@ static int pyrna_prop_collection_setattro(BPy_PropertyRNA *self, PyObject *pynam
+   }
+   if (RNA_property_collection_type_get(&self->ptr.value(), self->prop, &r_ptr)) {
+     if ((prop = RNA_struct_find_property(&r_ptr, name))) {
++      bpy_op_update_ensure();
+       /* pyrna_py_to_prop sets its own exceptions. */
+       return pyrna_py_to_prop(
+           &r_ptr, prop, nullptr, value, "BPy_PropertyRNA - Attribute (setattr):", nullptr);
+@@ -5595,6 +5706,7 @@ PyDoc_STRVAR(
+     "\n" BPY_DOC_ID_PROP_TYPE_NOTE);
+ static PyObject *pyrna_struct_get(BPy_StructRNA *self, PyObject *args)
+ {
++  bpy_op_update_ensure();
+   IDProperty *group, *idprop;
+ 
+   const char *key;
+@@ -5696,6 +5808,7 @@ PyDoc_STRVAR(
+     "      pass blender data to their own C/Python modules.\n");
+ static PyObject *pyrna_struct_as_pointer(BPy_StructRNA *self)
+ {
++  bpy_op_update_ensure();
+   return PyLong_FromVoidPtr(self->ptr->data);
+ }
+ 
+@@ -5998,6 +6111,7 @@ static bool foreach_compat_buffer(RawPropertyType raw_type, int attr_signed, con
+ 
+ static PyObject *foreach_getset(BPy_PropertyRNA *self, PyObject *args, int set)
+ {
++  bpy_op_update_ensure();
+   PyObject *item = nullptr;
+   int i = 0, ok = 0;
+   bool buffer_is_compat;
+@@ -6260,6 +6374,7 @@ static PyObject *pyprop_array_foreach_getset(BPy_PropertyArrayRNA *self,
+                                              PyObject *args,
+                                              const bool do_set)
+ {
++  bpy_op_update_ensure();
+   PyObject *item = nullptr;
+   Py_ssize_t i, seq_size, size;
+   void *array = nullptr;
+@@ -6449,6 +6564,7 @@ static PyObject *pyrna_prop_array_foreach_set(BPy_PropertyArrayRNA *self, PyObje
+  * then return the list's iter function, not especially fast, but convenient for now. */
+ static PyObject *pyrna_prop_array_iter(BPy_PropertyArrayRNA *self)
+ {
++  bpy_op_update_ensure();
+   /* Try get values from a collection. */
+   PyObject *ret;
+   PyObject *iter = nullptr;
+@@ -7007,6 +7123,10 @@ static PyObject *pyrna_func_vectorcall(PyObject *callable,
+     return nullptr;
+   }
+ 
++  if (UNLIKELY(bpy_op_update_deferred) && pyrna_func_call_needs_update(self_ptr, self_func)) {
++    bpy_op_update_deferred_flush();
++  }
++
+ /* For testing. */
+ #if 0
+   {
+diff --git a/source/blender/python/intern/bpy_rna_anim.cc b/source/blender/python/intern/bpy_rna_anim.cc
+index f59777a4..b428fe0b 100644
+--- a/source/blender/python/intern/bpy_rna_anim.cc
++++ b/source/blender/python/intern/bpy_rna_anim.cc
+@@ -42,6 +42,7 @@
+ #include "WM_types.hh"
+ 
+ #include "bpy_capi_utils.hh"
++#include "bpy_operator_function.hh"
+ #include "bpy_rna.hh"
+ #include "bpy_rna_anim.hh"
+ 
+@@ -354,6 +355,8 @@ char pyrna_struct_keyframe_insert_doc[] =
+     "   :rtype: bool\n";
+ PyObject *pyrna_struct_keyframe_insert(BPy_StructRNA *self, PyObject *args, PyObject *kw)
+ {
++  /* Keying reads the current values, visual keying the world matrix. */
++  bpy_op_update_ensure();
+   using namespace blender::animrig;
+   /* args, pyrna_struct_keyframe_parse handles these */
+   const char *path_full = nullptr;

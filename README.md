@@ -28,6 +28,7 @@ Mit Claude Code: in diesem Ordner `claude` starten. `CLAUDE.md` sagt der KI, wie
 | `ROADMAP.md` | was in welcher Welle dazukam |
 | `CLAUDE.md`, `.claude/settings.json` | Anweisungen und Rechte für Claude Code |
 | `tests/` | alle Tests, headless |
+| `source-build/` | wahlweise: Patch, Build-Einstellung und Skripte für ein eigens gebautes Blender 5.2.5 |
 
 ## Prüfen
 
