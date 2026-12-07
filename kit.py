@@ -46,10 +46,13 @@ place: steps can run again.
       ob and count-1 linked copies at random in area (x0, x1, y0, y1); returns them
   ring(ob, count, radius, center=(0,0), face=True)   the same on a circle, turned along it
   modifier(ob, kind, name=None, **settings)   add or set: modifier(ob, "BEVEL", width=0.1)
-Set `result = ...` to get a value back, print() works too.
+One expression returns its value, else set `result = ...`; print() works. Vectors come
+back as lists, floats with 6 digits. Paths are relative to your directory. Warnings about
+your code come on stderr.
 Other commands: start | stop | scene | inspect NAME | look FILE [--frame N] [--fast] |
 render DIR | video DIR FILE | sheet DIR FILE | check [DIR] [--video FILE] | save FILE |
-checkpoint [NAME] | restore NAME | stats. run stops code after --timeout S (600, 0: never).
+checkpoint [NAME] | restore NAME | reset (forget your variables) | stats.
+run stops code after --timeout S (600, 0: never).
 check prints only problems: E must be fixed, W is a hint.
 """
 
