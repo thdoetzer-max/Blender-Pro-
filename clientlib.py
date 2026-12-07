@@ -1755,34 +1755,42 @@ def stop_blender(args, out):
 # the one they had then. The helpers and all other variables stay as they are.
 PATHS = '''\
 def _aif_paths(namespace):
-    """Where variables point to: bpy.data.objects['Ball'], "" for data that was removed."""
-    # The channel's, which does not read data whose ID was removed: that would end Blender.
-    safe = globals().get("_aif", {}).get("_safe_repr")
-    def where(value):
-        if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
-            return None
-        if safe is not None:
-            text = safe(value)
-        elif isinstance(value, bpy.types.ID):
+    """Where variables point to: bpy.data.objects['Ball'], "" for data that was removed; a
+    list of them for a list or tuple. The channel's _safe_paths takes no path of data inside an
+    ID that is gone: that would read freed memory and end Blender."""
+    safe = globals().get("_aif", {}).get("_safe_paths")
+    if safe is None:
+        # No kit loaded yet: the IDs alone.
+        def text(value):
+            if not isinstance(value, bpy.types.ID):
+                return None
             try:
-                text = repr(value)
+                return repr(value)
             except ReferenceError:
                 return ""
-        else:
-            return None
-        if text is None or text.startswith("bpy.data."):
+        found = {}
+        for name, value in namespace.items():
+            if type(value) in (list, tuple):
+                found[name] = [text(item) for item in value]
+            elif isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+                found[name] = text(value)
+    else:
+        found = safe(namespace)
+    def where(text):
+        if text is None or text == "" or text.startswith("bpy.data."):
             return text
-        return "" if text.endswith(" invalid>") or not text else None
+        return "" if text.endswith(" invalid>") else None
     paths = {}
-    for name, value in namespace.items():
-        if type(value) in (list, tuple):
-            found = [where(item) for item in value]
-            if any(text is not None for text in found):
-                paths[name] = found
-        elif where(value) is not None:
-            paths[name] = where(value)
+    for name, text in found.items():
+        if isinstance(text, list):
+            items = [where(item) for item in text]
+            if any(item is not None for item in items):
+                paths[name] = items
+        elif where(text) is not None:
+            paths[name] = where(text)
     return paths
 '''
+
 
 RESTORE = PATHS + '''\
 def _aif_restore(namespace, name, path):

@@ -5366,8 +5366,9 @@ def _cancelled():
 
 def _render_frames(frames, path, budget=None):
     """Render the frames as the PNG files path(frame). The current frame and the output path of
-    the scene are put back afterwards. `budget`: seconds; once the frames so far say that all
-    would take longer, it stops after the frame it rendered. Returns how many it rendered."""
+    the scene are put back afterwards. `budget`: seconds; once the frames after the first say
+    that all would take longer (or half of it is spent), it stops after the frame it rendered.
+    Returns how many it rendered."""
     import time
     scene = bpy.context.scene
     frame_before = scene.frame_current
@@ -5383,8 +5384,13 @@ def _render_frames(frames, path, budget=None):
                 aif_render_frame(frame, path(frame))
                 progress(done + 1, len(frames), "frames")
                 spent = time.monotonic() - began
-                if budget and spent * len(frames) / (done + 1) > budget and \
-                        done + 1 < len(frames):
+                if not done:
+                    # Shaders, the scene's data: the first frame is slower than the rest.
+                    first = spent
+                left = len(frames) - done - 1
+                if budget and left and (
+                        spent > budget / 2 or
+                        done and spent + left * (spent - first) / done > budget):
                     return done + 1
     finally:
         scene.frame_set(frame_before)

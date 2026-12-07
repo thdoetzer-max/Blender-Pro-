@@ -107,11 +107,22 @@ def test_dangling(agent):
                            "items[0].levels]")
     check("restore: variables inside an ID follow, as before", code == 0 and
           out.strip() == '[1,"Extra",8,1]', out + err)
+    agent("run", "-c", "render = bpy.context.scene.render\nrender.resolution_x = 640")
+    agent("checkpoint", "R")
+    agent("run", "-c", "render.resolution_x = 320")
+    agent("restore", "R")
+    code, out, err = agent("run", "-c", "result = render.resolution_x")
+    check("restore: data outside of collections (scene.render) follows", out.strip() == "640",
+          out + err)
     agent("run", "-c", "clear(1)")
+    agent("run", "-c", "gone, tree = material('Gone')\nnode = tree.nodes.new('ShaderNodeEmission')"
+          "\nbpy.data.materials.remove(gone)\nkept = add('cube', flat('K', '#808080'), 'Kept')"
+          "\nbevel = kept.modifiers.new('B', 'BEVEL')\nkept.modifiers.remove(bevel)")
     found = [agent("checkpoint", "D")[0], agent("undo")[0], agent("restore", "D")[0]]
     code, out, err = agent("ping")
-    check("their ID removed: checkpoint, undo, restore work, Blender stays", found == [0, 0, 0]
-          and code == 0 and json.loads(out)["pid"] == pid, "{} {}".format(found, out + err))
+    check("their ID removed, in the step or before; data removed from an object that stays: "
+          "checkpoint, undo, restore work, Blender stays", found == [0, 0, 0] and code == 0 and
+          json.loads(out)["pid"] == pid, "{} {}".format(found, out + err))
 
 
 def main():

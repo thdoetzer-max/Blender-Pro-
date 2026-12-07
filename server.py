@@ -908,8 +908,8 @@ def _namespace_prepare(namespace):
         kit["_progress"] = _progress_set
         # For `client.py undo`, it needs the variables of the agent and the undo history.
         kit["_undo"] = _undo
-        # For checkpoint and restore: where a variable points, without reading freed memory.
-        kit["_safe_repr"] = _safe_repr
+        # For checkpoint and restore: where variables point, without reading freed memory.
+        kit["_safe_paths"] = _safe_paths
 
 
 def _namespace_reset(namespace):
@@ -1182,10 +1182,6 @@ def _step(code, namespace, timeout, request):
         # SIGTERM stopped it, Blender ends now.
         return response
     try:
-        _owners_note(namespace)
-    except Exception as ex:
-        print("AI-first: variables not noted:", repr(ex), file=sys.stderr, flush=True)
-    try:
         if atomic and not response["ok"]:
             response["rollback"] = _rollback(mark, namespace)
             job = _state.running
@@ -1318,62 +1314,206 @@ def _reloaded(ids):
     return False
 
 
-# Data inside an ID that variables of the agent point to (a modifier, a UV map, vertices), by
-# id() of its Python object: (the object, its ID). Noted at the end of the step that made the
-# variable, while the data is valid. Its repr() reads the memory of its ID, freed once the ID is
-# removed (clear(), a file loaded): a checkpoint or an undo that took the path of such a variable
-# would end Blender. The ID's own Python object says when it was removed (ReferenceError).
-_owned = {}
-# Items of a list or tuple of the agent noted, the first so many.
-OWNED_LIST = 1000
+# A collection inside an ID longer than this is not searched for the data of a variable.
+LIVE_MAX = 20000
 
 
-def _owners_note(namespace):
-    """Note the ID of the data inside an ID that the agent's variables point to (_owned)."""
-    kinds = (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)
-    seen = {}
-
-    def note(value):
-        if not isinstance(value, kinds) or isinstance(value, bpy.types.ID):
-            return
-        entry = _owned.get(id(value))
-        if entry is not None and entry[0] is value:
-            seen[id(value)] = entry
-            return
-        try:
-            seen[id(value)] = (value, value.id_data)
-        except (ReferenceError, AttributeError):
-            pass
-
-    for value in list(namespace.values()):
-        if type(value) in (list, tuple):
-            for item in value[:OWNED_LIST]:
-                note(item)
-        else:
-            note(value)
-    _owned.clear()
-    _owned.update(seen)
+def _id_collections(found=[]):
+    """The names of the collections of bpy.data that hold IDs."""
+    if not found:
+        found += [prop.identifier for prop in bpy.types.BlendData.bl_rna.properties
+                  if prop.type == 'COLLECTION' and prop.identifier != "window_managers"]
+    return found
 
 
-def _safe_repr(value):
+def _collections_of(cls, cache={}):
+    """[(name, class of its items)] of the collections of a type of Blender."""
+    if cls not in cache:
+        found = []
+        for prop in cls.bl_rna.properties:
+            if prop.type == 'COLLECTION' and prop.fixed_type is not None:
+                item = getattr(bpy.types, prop.fixed_type.identifier, None)
+                if isinstance(item, type) and not issubclass(item, bpy.types.ID):
+                    found.append((prop.identifier, item))
+        cache[cls] = found
+    return cache[cls]
+
+
+def _live(kinds):
     """
-    repr() of data of Blender, as ``bpy.data.objects['Ball'].modifiers['Bevel']``; "" for data
-    that was removed with its ID; None for data whose ID was not noted (_owned): taking its path
-    could read freed memory. Also called by checkpoint and restore (_aif["_safe_repr"]).
+    ({as_pointer(): the data}, the classes searched) of the types `kinds` that live in the
+    collections of the IDs of the file (a modifier, a node, a UV map, a bone), in the sockets of
+    their nodes and in the bones of the poses of their objects.
     """
-    if not isinstance(value, bpy.types.ID):
-        entry = _owned.get(id(value))
-        if entry is None or entry[0] is not value:
-            return None
-        if entry[1] is not None:
+    found, searched, skipped = {}, set(), set()
+
+    def wanted(cls):
+        return any(issubclass(kind, cls) or issubclass(cls, kind) for kind in kinds)
+
+    def add(item):
+        if isinstance(item, kinds):
             try:
-                entry[1].name
+                found[item.as_pointer()] = item
             except ReferenceError:
-                return ""
-    try:
-        return repr(value)
-    except ReferenceError:
-        return ""
+                pass
+
+    def visit(owner):
+        for name, cls in _collections_of(type(owner)):
+            node = issubclass(cls, bpy.types.Node)
+            if not (wanted(cls) or node):
+                continue
+            try:
+                items = getattr(owner, name)
+            except Exception:
+                skipped.add(cls)
+                continue
+            if len(items) > LIVE_MAX:
+                skipped.add(cls)
+                continue
+            searched.add(cls)
+            for item in items:
+                add(item)
+                if node:
+                    searched.add(bpy.types.NodeSocket)
+                    for socket in list(item.inputs) + list(item.outputs):
+                        add(socket)
+        pose = getattr(owner, "pose", None) if isinstance(owner, bpy.types.Object) else None
+        if pose is not None:
+            searched.update((bpy.types.PoseBone, bpy.types.Constraint))
+            for bone in pose.bones:
+                add(bone)
+                for constraint in bone.constraints:
+                    add(constraint)
+
+    for owner in _ids_all():
+        visit(owner)
+    # A kind is known to be gone only where every collection of it was searched.
+    return found, tuple(searched - skipped)
+
+
+def _ids_all():
+    """Every ID of the file, the embedded ones too (node trees of materials, worlds, lights,
+    the master collection of a scene)."""
+    for name in _id_collections():
+        for owner in getattr(bpy.data, name):
+            yield owner
+            for embedded in (getattr(owner, "node_tree", None),
+                             getattr(owner, "collection", None)):
+                if isinstance(embedded, bpy.types.ID) and embedded.is_embedded_data:
+                    yield embedded
+
+
+def _pointer_offsets(found=[]):
+    """
+    Where the Python object of data of Blender keeps the pointers of its PointerRNA: (owner_id,
+    data), found once on scene.render.views and scene.render (64-bit: 16 and 32); None when not
+    found. Read with ctypes from the Python object itself, they say which ID data belongs to
+    without reading the memory of that ID, which may be freed.
+    """
+    if not found:
+        found.append(None)
+        try:
+            import ctypes
+            import sys
+
+            scene = bpy.data.scenes[0]
+            size = ctypes.sizeof(ctypes.c_void_p)
+            places = []
+            for value in (scene.render.views, scene.render):
+                raw = ctypes.string_at(id(value), sys.getsizeof(value))
+
+                def at(address):
+                    wanted = address.to_bytes(size, sys.byteorder)
+                    return [i for i in range(0, len(raw) - size + 1, size)
+                            if raw[i:i + size] == wanted]
+                places.append((at(scene.as_pointer()), at(scene.render.as_pointer())))
+            (owner, data), (owner_struct, data_struct) = places
+            if owner and len(data) == 1 and owner[0] != data[0] and \
+                    owner_struct[:1] == owner[:1] and data_struct[:1] == data:
+                found[0] = (owner[0], data[0])
+        except Exception:
+            pass
+    return found[0]
+
+
+def _owner(value):
+    """The address of the ID that data of Blender belongs to, read from its Python object; None
+    when _pointer_offsets found none."""
+    offsets = _pointer_offsets()
+    if offsets is None:
+        return None
+    import ctypes
+    import sys
+
+    size = ctypes.sizeof(ctypes.c_void_p)
+    raw = ctypes.string_at(id(value), offsets[0] + size)
+    return int.from_bytes(raw[offsets[0]:offsets[0] + size], sys.byteorder)
+
+
+def _safe_texts(values):
+    """
+    repr() of each value that is data of Blender, as ``bpy.data.objects['Ball'].modifiers['S']``;
+    "" for data that was removed; None for anything else, and where that cannot be known. repr()
+    of data inside an ID reads the memory of the ID, freed once it was removed (clear(), a file
+    loaded): that would end Blender. So of such data first only its type, its address and the
+    address of its ID are read (_owner), which read no memory of Blender: data of a kind that
+    lives in a collection (a modifier, a node) is taken where it lives now (_live); other data
+    (scene.render, a collection like mesh.vertices) only while its ID is there.
+    """
+    inner = [value for value in values if isinstance(value, (bpy.types.bpy_struct,
+             bpy.types.bpy_prop_collection)) and not isinstance(value, bpy.types.ID)]
+    kinds = tuple({type(value) for value in inner if isinstance(value, bpy.types.bpy_struct)})
+    live, searched = _live(kinds) if kinds else ({}, ())
+    ids = {owner.as_pointer() for owner in _ids_all()} if inner else set()
+    texts = []
+    for value in values:
+        text = None
+        if isinstance(value, bpy.types.ID):
+            try:
+                text = repr(value)
+            except ReferenceError:
+                text = ""
+        elif isinstance(value, bpy.types.bpy_struct) and isinstance(value, searched):
+            try:
+                same = live.get(value.as_pointer())
+            except ReferenceError:
+                # Removed by a call that invalidated it (modifiers.remove(it)).
+                same = None
+            text = repr(same) if same is not None and type(same) is type(value) else ""
+        elif isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            owner = _owner(value)
+            if owner is not None:
+                if owner == 0 or owner in ids:
+                    try:
+                        text = repr(value)
+                    except ReferenceError:
+                        text = ""
+                else:
+                    text = ""
+        texts.append(text)
+    return texts
+
+
+def _safe_paths(namespace):
+    """
+    {variable: repr, or a list of them for a list or tuple} of the agent's variables that point
+    to data of Blender (_safe_texts: "" removed, None unknown). For checkpoint and restore
+    (_aif["_safe_paths"]) and undo.
+    """
+    kinds = (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)
+    names, values = [], []
+    for name, value in list(namespace.items()):
+        if type(value) in (list, tuple):
+            items = [item for item in value if isinstance(item, kinds)]
+            if items:
+                names.append((name, len(values), len(value)))
+                values += list(value)
+        elif isinstance(value, kinds):
+            names.append((name, len(values), None))
+            values.append(value)
+    texts = _safe_texts(values)
+    return {name: texts[at] if count is None else texts[at:at + count]
+            for name, at, count in names}
 
 
 def _paths(namespace):
@@ -1382,10 +1522,9 @@ def _paths(namespace):
     Blender, as ``bpy.data.objects['Ball']``; a list of them (None for other items) for a list
     or tuple. Taken before the scene goes back, which frees the data that changed.
     """
-    def where(value):
-        if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
-            return None
-        text = _safe_repr(value)
+    texts = _safe_paths(namespace)
+
+    def where(value, text):
         if not text:
             # Removed before, nothing to point to; or its path cannot be taken safely.
             return None
@@ -1394,13 +1533,14 @@ def _paths(namespace):
         return text, isinstance(value, bpy.types.ID)
 
     paths = {}
-    for name, value in namespace.items():
+    for name, text in texts.items():
+        value = namespace[name]
         if type(value) in (list, tuple):
-            found = [where(item) for item in value]
+            found = [where(item, part) for item, part in zip(value, text)]
             if any(found):
                 paths[name] = found
         else:
-            found = where(value)
+            found = where(value, text)
             if found:
                 paths[name] = found
     return paths
