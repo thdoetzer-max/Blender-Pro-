@@ -142,7 +142,8 @@ Run again, each changes what has its name: no copies.
       [(position 0-1, color), ...]
   ink(ob, width=0.03)   dark outline around a mesh object; again: the new width
   material(name)   (material, node tree) with the tree emptied, to build your own nodes
-A material made again with its name is rebuilt in place, its objects keep it.
+A material made again with its name is rebuilt in place, its objects keep it. A helper's
+mat takes a material, the name of one, or a color: "#c0392b" gets a pbr() of it.
 ## textures: image files and patterns into a material
   texture(mat_or_name, path, kind="color", projection="UV", scale=1.0)   image file into the
       material: kind color, roughness metal normal bump alpha (read as data); projection
@@ -258,7 +259,9 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   sheet DIR FILE [--count 8] [--columns 4] [--width 320]   rendered frames in one picture
   check [DIR] [--video FILE] [--frames N]   quality gate: the scene, rendered frames and their
       video; prints only problems, E must be fixed, W is a hint; --frames: how many there are
-## assets: import, export, deliver
+## assets: import, export, deliver, recipes
+  recipe [NAME] [--to FILE]   tested code to start a common scene from: turntable drop wave
+      night product title cloth path; prints it and the commands after it; --to: writes it
   load(path, size=None, ground=True, at=(0,0,0), name=None)   a model file in: obj stl ply fbx
       glb gltf usd usdz abc, or the objects of a .blend; under an empty, the largest side
       size, its middle over at, standing on the ground; returns the empty
@@ -504,10 +507,28 @@ def _aim_point(target):
     return Vector(target)
 
 
+def _mat(mat):
+    """The material mat stands for: a material, None, the name of one, or a color ("#c0392b",
+    (r, g, b)) that gets a lit material of that color. Else one line on what works."""
+    if mat is None or isinstance(mat, bpy.types.Material):
+        return mat
+    if isinstance(mat, str) and bpy.data.materials.get(mat) is not None:
+        return bpy.data.materials[mat]
+    try:
+        col(mat)
+    except (ValueError, TypeError):
+        raise TypeError("mat {!r} is no material: give pbr(\"Name\", \"#rrggbb\"), flat(...), "
+                        "the name of a material there is, or a color".format(mat)) from None
+    return pbr(mat if isinstance(mat, str) else "Color " + " ".join(
+        "{:.3g}".format(c) for c in mat), mat)
+
+
 def finish(mat, smooth=True, name=None):
     """Give the object that an operator just added its material and name."""
     ob = bpy.context.active_object
-    ob.data.materials.append(mat)
+    mat = _mat(mat)
+    if mat is not None:
+        ob.data.materials.append(mat)
     _smooth(ob.data, smooth)
     if name:
         _replace(name, ob)
@@ -534,6 +555,8 @@ def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=N
     if kind not in _ADD:
         raise ValueError("no kind {!r}, kinds: {:s}".format(kind, " ".join(_ADD)))
     operator, smooth_default = _ADD[kind]
+    # Before the operator: a wrong mat leaves no object behind.
+    mat = _mat(mat)
     _object_mode()
     getattr(bpy.ops.mesh, operator)(location=loc, rotation=_radians(rot), **op)
     ob = finish(mat, smooth_default if smooth is None else smooth, name)
@@ -551,13 +574,15 @@ def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=N
 def text(body, mat, name=None, loc=(0, 0, 0), rot=(90, 0, 0), size=1.0, extrude=0.05,
          align="CENTER"):
     """3D text. Standing up by default, so that a camera on the -Y side can read it."""
+    mat = _mat(mat)
     data = bpy.data.curves.new(name or "Text", 'FONT')
     data.body = body
     data.size = size
     data.extrude = extrude
     data.align_x = align.upper()
     data.align_y = 'CENTER'
-    data.materials.append(mat)
+    if mat is not None:
+        data.materials.append(mat)
     ob = bpy.data.objects.new(name or "Text", data)
     bpy.context.collection.objects.link(ob)
     if name:
@@ -1577,6 +1602,7 @@ def mesh(name, verts, faces=(), edges=(), mat=None, loc=(0, 0, 0)):
     bm.to_mesh(data)
     bm.free()
     data.update()
+    mat = _mat(mat)
     if mat is not None:
         data.materials.append(mat)
     ob = bpy.data.objects.new(name, data)
@@ -1796,6 +1822,7 @@ def _shape_object(name, data, mat, loc=(0, 0, 0), rot=(0, 0, 0)):
     """A new object of the data in the active collection, with the material. An object of that
     name is replaced, so a step that runs again makes no Name.001."""
     _object_mode()
+    mat = _mat(mat)
     if mat is not None:
         data.materials.append(mat)
     ob = bpy.data.objects.new(name, data)

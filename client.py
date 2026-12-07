@@ -57,6 +57,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import warnings
 
@@ -291,6 +292,148 @@ class Reference:
         return "no topic or name {:s}; {:s}".format(
             name, "see " + " ".join(close) if close else "topics: " + " ".join(self.listed()))
 
+
+# Recipes: code to start a common scene from, each tested (tests/test_recipes.py). name: (what it
+# makes, the code, the commands after it).
+RECIPE_FILM = ("check; look out/look.jpg; render out/frames; video out/frames out/film.mp4; "
+               "check out/frames --video out/film.mp4; sheet out/frames out/sheet.jpg")
+RECIPE_STILL = "check; look out/look.jpg; still out/{:s}.png"
+RECIPES = {
+    'turntable': ('an object on a table, the camera circles it once; 48 frames', '''\
+clear(48)
+render_setup(640, 360, samples=16, engine="AUTO")
+hdri("studio")
+table = add("cylinder", pbr("Wood", "#6b4a2e", roughness=0.6), "Table", radius=1.2, depth=0.1)
+vase = lathe("Vase", [(0, 0), (0.35, 0.02), (0.45, 0.35), (0.22, 0.85), (0.3, 1.15), (0, 1.15)],
+             pbr("Glaze", "#2c6e8f", roughness=0.15))
+place_on(vase, table)
+turntable([vase], height=0.35)
+frame(["Vase", "Table"], frames="all")
+''', RECIPE_FILM),
+    'drop': ('rigid bodies: a ball falls on a stack of boxes, they tumble; 48 frames', '''\
+clear(48)
+render_setup(640, 360, samples=16, engine="AUTO")
+light("SUN", "Sun", 3, rot=(50, 0, 30))
+world("#9fb4c8", 0.6)
+ground = add("plane", pbr("Floor", "#7a7a7a"), "Ground", size=30)
+collider(ground)
+for i in range(3):
+    box = add("cube", pbr("Crate", "#b5562f"), "Box%d" % i, loc=(0, 0, 0.5 + i * 1.02), size=1)
+    rigid(box, shape="BOX")
+ball = add("sphere", pbr("Ball", "#2f63b5"), "Ball", loc=(0.35, 0, 6), radius=0.45)
+rigid(ball, shape="SPHERE", mass=8)
+camera((0, -14, 4), (0, 0, 2.8))
+bake()
+''', 'track Ball --step 12; ' + RECIPE_FILM),
+    'wave': ('a rigged arm waves from the elbow; 48 frames', '''\
+clear(48)
+render_setup(640, 360, samples=16, engine="AUTO")
+add("plane", pbr("Floor", "#d8d2c8"), "Ground", size=20)
+arm = add("cylinder", pbr("Skin", "#d9a27e"), "Arm", loc=(0, 0, 1.2), radius=0.15, depth=2.4,
+          vertices=16)
+op("mesh.subdivide", arm, number_cuts=12)
+skeleton = rig(arm, [("Lower", (0, 0, 0), (0, 0, 1.2)),
+                     ("Upper", (0, 0, 1.2), (0, 0, 2.4), "Lower")])
+for when, angle in ((1, -30), (24, 50), (48, -30)):
+    pose(skeleton, "Upper", frame=when, rot=(angle, 0, 0))
+camera((7, -2, 2), (0, 0, 1.3))
+lights("studio", arm)
+''', RECIPE_FILM),
+    'night': ('a street lamp that glows at night: a still with bloom and a vignette', '''\
+clear(1)
+render_setup(640, 360, samples=32, engine="AUTO")
+hdri("night", 0.4)
+add("plane", pbr("Asphalt", "#2a2a2e", roughness=0.8), "Ground", size=30)
+tube("Pole", [(0, 0, 0), (0, 0, 3.2), (0.5, 0, 3.6)], 0.06,
+     pbr("Iron", "#30343a", metallic=1, roughness=0.4))
+add("sphere", pbr("Glow", "#ffe2a8", emission="#ffe2a8", strength=25), "Lamp",
+    loc=(0.5, 0, 3.45), radius=0.18)
+light("POINT", "Bulb", 300, loc=(0.5, 0, 3.2))
+camera((3.5, -6, 1.8), (0.2, 0, 2))
+post(bloom=1.2, vignette=0.4)
+''', RECIPE_STILL.format('night')),
+    'product': ('a product shot: a bottle on a backdrop, soft lights, shallow focus; a still', '''\
+clear(1)
+render_setup(800, 800, samples=32, engine="AUTO")
+add("plane", pbr("Backdrop", "#e8e4de", roughness=0.9), "Ground", size=20)
+lathe("Bottle", [(0, 0), (0.3, 0), (0.32, 0.05), (0.32, 0.9), (0.12, 1.1), (0.12, 1.3),
+                 (0, 1.3)], pbr("Glass", "#3a7d5c", roughness=0.1))
+add("cylinder", pbr("Cap", "#c9a227", metallic=1, roughness=0.3), "Cap", loc=(0, 0, 1.36),
+    radius=0.13, depth=0.12)
+camera((2.2, -3.2, 1.2), (0, 0, 0.65), lens=60)
+frame(["Bottle", "Cap"])
+lights("product", "Bottle")
+focus(target="Bottle", fstop=4)
+''', RECIPE_STILL.format('product')),
+    'title': ('a gold 3D title turns into view; 48 frames', '''\
+clear(48)
+render_setup(640, 360, samples=16, engine="AUTO")
+world("#101820", 0.3)
+title = text("HELLO", pbr("Gold", "#d4a73a", metallic=1, roughness=0.25), "Title", size=1,
+             extrude=0.1)
+key(title, 1, rot_z=-70)
+key(title, 36, rot_z=0, interp="BEZIER")
+camera((0, -6, 0.4), (0, 0, 0.35))
+lights("studio", title)
+frame(["Title"], frames="all")
+''', RECIPE_FILM),
+    'cloth': ('a cloth falls and drapes over a ball; 40 frames', '''\
+clear(40)
+render_setup(640, 360, samples=16, engine="AUTO")
+hdri("studio")
+ground = add("plane", pbr("Floor", "#8a8a8a"), "Ground", size=20)
+collider(ground)
+ball = add("sphere", pbr("Ball", "#b5562f"), "Ball", loc=(0, 0, 0.8), radius=0.8)
+collider(ball)
+drape = add("grid", pbr("Cloth", "#dfe3f0", roughness=0.8), "Cloth", loc=(0, 0, 2.2), size=3,
+            x_subdivisions=40, y_subdivisions=40)
+cloth(drape, "cotton")
+camera((0, -7, 3), (0, 0, 0.8))
+bake()
+''', 'track Cloth --step 10; ' + RECIPE_FILM),
+    'path': ('a car drives along a curved road; 72 frames', '''\
+clear(72)
+render_setup(640, 360, samples=16, engine="AUTO")
+sky(elevation=40)
+add("plane", pbr("Grass", "#5d8a3a", roughness=0.9), "Ground", size=40)
+points = [(-8, -2), (-3, 3), (3, -3), (8, 2)]
+paint = pbr("Paint", "#f2f2f2")
+road = curve("Road", [(x, y, 0.35) for x, y in points], paint)
+tube("Line", [(x, y, 0.04) for x, y in points], 0.04, paint)
+car = add("cube", pbr("Car", "#c0392b", roughness=0.3), "Car", scale=(0.9, 0.45, 0.35))
+follow(car, road)
+camera((0, -16, 9), (0, 0, 0))
+''', 'track Car --step 24; ' + RECIPE_FILM),
+}
+
+
+def recipe_text(name):
+    """The code of a recipe with what it makes and the commands before and after it."""
+    what, code, then = RECIPES[name]
+    then = textwrap.fill(then, 92, initial_indent="#   ", subsequent_indent="#   ",
+                         break_on_hyphens=False)
+    return ("# recipe {:s}: {:s}.\n# A new scene first: run -c \"bpy.ops.wm.read_homefile("
+            "use_factory_startup=True)\".\n# Change what you need, then run it. After it:\n"
+            "{:s}\n{:s}").format(name, what, then, code)
+
+
+def show_recipe(name, to, out):
+    """`recipe`: the list, or the code of one, also written to `to`. Returns the exit code."""
+    if not name:
+        width = max(len(n) for n in RECIPES)
+        out("Recipes, code to start from: recipe NAME [--to out/step.py]\n" + "\n".join(
+            "  {:<{:d}s}  {:s}".format(n, width, RECIPES[n][0]) for n in RECIPES))
+        return 0
+    key = name.strip().lower()
+    if key not in RECIPES:
+        out("No recipe {:s}, there are: {:s}".format(name, " ".join(RECIPES)), sys.stderr)
+        return 1
+    text = recipe_text(key)
+    if to:
+        with open(target(to), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    out(text.rstrip("\n") + ("\n# written to {:s}: run {:s}".format(to, to) if to else ""))
+    return 0
 
 def show_help(names, out):
     """`help`: the core, or each topic or entry named. Returns the exit code, 1 when a name
@@ -1070,6 +1213,9 @@ def build_parser():
                                "takes")
     commands.add_parser("help", help="the core reference; or topics, helpers and commands "
                         "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
+    recipe = commands.add_parser("recipe", help="code to start a common scene from")
+    recipe.add_argument("name", nargs="?", help="no name: the list")
+    recipe.add_argument("--to", metavar="FILE", help="write the code to FILE too")
     commands.add_parser("scene", help="short summary of the scene")
     stats = commands.add_parser("stats", help="what the session cost the agent so far")
     stats.add_argument("--reset", action="store_true", help="then count from zero")
@@ -1262,7 +1408,7 @@ def command(args, blender, out, stdin):
     name = args.command
     # What Blender prints by itself ("Info: Saved ...") is of no use to the agent.
     blender.output = lambda text: None
-    if name == "help":
+    if name in ("help", "recipe"):
         # Printed already, Blender or not: here it is only counted.
         return args.help_exit, 0
     elif name == "ping":
@@ -1927,6 +2073,8 @@ def run_batch(args, blender, out, stdin):
         out.full = getattr(sub, "full", None)
         if sub.command == "help":
             code, more = show_help(sub.names, out), 0
+        elif sub.command == "recipe":
+            code, more = show_recipe(sub.name, sub.to, out), 0
         else:
             try:
                 code, more = command(sub, blender, out, stdin)
@@ -1954,10 +2102,12 @@ def main(argv=None, stdin=None):
     if args.command == "help":
         # From kit.py, so it works without a Blender. One that runs counts it in `stats`.
         args.help_exit = show_help(args.names, out)
+    if args.command == "recipe":
+        args.help_exit = show_recipe(args.name, args.to, out)
     try:
         blender = Blender(pid=args.pid)
     except (RuntimeError, OSError) as ex:
-        if args.command == "help":
+        if args.command in ("help", "recipe"):
             return args.help_exit
         print(ex, file=sys.stderr)
         return 2
