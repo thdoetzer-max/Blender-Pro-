@@ -216,9 +216,16 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
       engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video);
       flat_colors: no tone mapping, the colors as chosen
-  render DIR [--start N] [--end N] [--every N] [--missing]   the frames as DIR/0001.png ...;
-      --every N: every Nth only, a quick look; --missing: the frames without a file
-  video DIR FILE   cut the rendered frames into an H.264 video
+  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate]   the frames as
+      DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the frames
+      without a file; --estimate: how long it would take, from one small frame
+  video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an
+      H.264 video; Q lossless high medium low; FILE: a sound (wav, mp3) underneath
+  still FILE [--frame N] [--transparent]   one frame at full size to deliver: .png .jpg .exr
+      .webp .tif; --transparent: no background (png exr webp tif)
+  film(transparent=None, motion_blur=None, time_limit=None, denoise=None)   picture settings,
+      None leaves one as it is; time_limit: seconds a frame may take, EEVEE and Cycles
+  gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
 ## compositing: effects on the rendered picture; no helpers yet, use bpy
 ## check: see the scene and find problems
   scene   short summary of the scene
@@ -3313,6 +3320,56 @@ def bake():
 
 
 # -----------------------------------------------------------------------------
+# Wave 12, output: film settings in one call, the GPU when there is one. The commands still,
+# render --estimate and video --fps/--quality/--audio use the functions at the end of the file.
+
+def film(transparent=None, motion_blur=None, time_limit=None, denoise=None):
+    """Settings of the picture, each left as it is when None: transparent background (PNG and
+    EXR keep it; an H.264 video shows black there), motion_blur, time_limit seconds a frame may
+    take (0: none; EEVEE and Cycles), denoise (Cycles). Returns them as they are now."""
+    scene = bpy.context.scene
+    render = scene.render
+    if transparent is not None:
+        render.film_transparent = bool(transparent)
+    if motion_blur is not None:
+        render.use_motion_blur = bool(motion_blur)
+    if time_limit is not None:
+        for engine in (scene.eevee, getattr(scene, "cycles", None)):
+            if engine is not None and hasattr(engine, "time_limit"):
+                engine.time_limit = float(time_limit)
+    if denoise is not None and hasattr(scene, "cycles"):
+        scene.cycles.use_denoising = bool(denoise)
+    return {"transparent": render.film_transparent, "motion_blur": render.use_motion_blur,
+            "time_limit": scene.eevee.time_limit if hasattr(scene.eevee, "time_limit") else None,
+            "denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None}
+
+
+def gpu():
+    """Cycles on the GPU when the machine has one (OPTIX CUDA HIP METAL ONEAPI), else on the
+    CPU. Returns the kind used: "CUDA", or "CPU"."""
+    scene = bpy.context.scene
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is not None:
+        prefs = addon.preferences
+        for kind in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:
+                continue
+            prefs.get_devices()
+            devices = [device for device in prefs.devices if device.type == kind]
+            if devices:
+                for device in devices:
+                    device.use = True
+                scene.cycles.device = 'GPU'
+                return kind
+        prefs.compute_device_type = 'NONE'
+    if hasattr(scene, "cycles"):
+        scene.cycles.device = 'CPU'
+    return "CPU"
+
+
+# -----------------------------------------------------------------------------
 # Used by the commands of client.py
 
 def _num(value):
@@ -3682,11 +3739,78 @@ def aif_sheet(directory, path, count=8, columns=4, width=320):
     return aif_save_image(sheet, path)
 
 
-def aif_encode(directory, video, fps=None):
+# File formats of a still, by the ending of its name.
+_STILL_FORMATS = {".png": 'PNG', ".jpg": 'JPEG', ".jpeg": 'JPEG', ".exr": 'OPEN_EXR',
+                  ".webp": 'WEBP', ".tif": 'TIFF', ".tiff": 'TIFF'}
+
+
+def aif_still(path, frame=None, transparent=False):
+    """One frame at the full size of the render into path, the format by its ending: a picture
+    to deliver, not to look at. Returns [width, height]."""
+    ending = os.path.splitext(path)[1].lower()
+    if ending not in _STILL_FORMATS:
+        raise ValueError("a still is {:s}, not {!r}".format(
+            " ".join(sorted(set(_STILL_FORMATS))), ending or path))
+    scene = bpy.context.scene
+    render = scene.render
+    image = render.image_settings
+    changes = []
+    if hasattr(image, "media_type"):
+        changes.append((image, "media_type", 'IMAGE'))
+    changes += [(image, "file_format", _STILL_FORMATS[ending]), (render, "filepath", path),
+                (render, "film_transparent", bool(transparent or render.film_transparent))]
+    now = scene.frame_current
+    with _changed(changes):
+        # Alpha where the format has it: a transparent PNG with RGB only would be black there.
+        if _STILL_FORMATS[ending] in ('PNG', 'OPEN_EXR', 'WEBP', 'TIFF'):
+            image.color_mode = 'RGBA' if render.film_transparent else 'RGB'
+        else:
+            image.color_mode = 'RGB'
+        scene.frame_set(now if frame is None else frame)
+        try:
+            bpy.ops.render.render(write_still=True)
+        finally:
+            scene.frame_set(now)
+    size = render.resolution_percentage / 100
+    return [int(render.resolution_x * size), int(render.resolution_y * size)]
+
+
+def aif_estimate(start=None, end=None, every=1):
+    """How long render would take: one frame in the middle, at a quarter of the size, timed,
+    times 16 for the full size, times the frames. Returns [seconds a frame, frames]."""
+    import tempfile
+    import time
+    scene = bpy.context.scene
+    render = scene.render
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+    frames = len(range(start, end + 1, every))
+    with tempfile.TemporaryDirectory() as directory, _png(render.image_settings), _changed([
+            (render, "filepath", os.path.join(directory, "estimate.png")),
+            (render, "resolution_percentage", max(1, render.resolution_percentage // 4))]):
+        now = scene.frame_current
+        scene.frame_set((start + end) // 2)
+        try:
+            began = time.perf_counter()
+            bpy.ops.render.render(write_still=True)
+            took = time.perf_counter() - began
+        finally:
+            scene.frame_set(now)
+    # Render time grows with the pixels, a quarter of the size is a 16th of them; a part of the
+    # time does not grow (shaders, scene): this is an upper estimate.
+    return [round(took * 16, 2), frames]
+
+
+def aif_encode(directory, video, fps=None, quality="high", audio=None):
     """Cut the frames into an H.264 video inside Blender, in the size of the frames. Needs a
-    Blender with FFmpeg."""
+    Blender with FFmpeg. quality lossless high medium low; audio: a sound file underneath."""
     if not bpy.app.build_options.codec_ffmpeg:
         raise RuntimeError("This Blender was built without FFmpeg")
+    rates = {"lossless": 'LOSSLESS', "high": 'HIGH', "medium": 'MEDIUM', "low": 'LOW'}
+    if quality not in rates:
+        raise ValueError("quality is {:s}, not {!r}".format(" ".join(rates), quality))
+    if audio is not None and not os.path.isfile(audio):
+        raise FileNotFoundError("no sound file {:s}".format(audio))
     source = bpy.context.scene
     names = _frames_of_scene(directory)
     width, height = _picture_size(os.path.join(directory, names[0]))
@@ -3713,7 +3837,10 @@ def aif_encode(directory, video, fps=None):
         image.file_format = 'FFMPEG'
         scene.render.ffmpeg.format = 'MPEG4'
         scene.render.ffmpeg.codec = 'H264'
-        scene.render.ffmpeg.constant_rate_factor = 'HIGH'
+        scene.render.ffmpeg.constant_rate_factor = rates[quality]
+        if audio is not None:
+            editor.strips.new_sound("Sound", audio, 2, 1)
+            scene.render.ffmpeg.audio_codec = 'AAC'
         scene.render.filepath = video
         bpy.ops.render.render(animation=True, scene=scene.name)
     finally:

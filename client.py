@@ -1048,10 +1048,21 @@ def build_parser():
                         help="every Nth frame only, for a quick look")
     render.add_argument("--missing", action="store_true",
                         help="only the frames without a file, to go on after a stop")
+    render.add_argument("--estimate", action="store_true",
+                        help="how long it would take, from one small frame; renders nothing")
+
+    still = commands.add_parser("still", help="one frame at full size, to deliver")
+    still.add_argument("file", help=".png .jpg .exr .webp .tif")
+    still.add_argument("--frame", type=int)
+    still.add_argument("--transparent", action="store_true", help="no background")
 
     video = commands.add_parser("video", help="cut rendered frames into an H.264 video")
     video.add_argument("directory")
     video.add_argument("file")
+    video.add_argument("--fps", type=float, help="frames per second, the scene's by default")
+    video.add_argument("--quality", choices=("lossless", "high", "medium", "low"),
+                       default="high")
+    video.add_argument("--audio", metavar="FILE", help="a sound file underneath")
 
     sheet = commands.add_parser("sheet", help="several frames in one small picture")
     sheet.add_argument("directory")
@@ -1094,6 +1105,15 @@ def target(path):
     path = os.path.abspath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     return path
+
+
+def duration(seconds):
+    """0.4 s, 12 s, 3.5 min, 1.2 h."""
+    if seconds < 60:
+        return "{:.2g} s".format(seconds) if seconds < 10 else "{:.0f} s".format(seconds)
+    if seconds < 3600:
+        return "{:.2g} min".format(seconds / 60)
+    return "{:.2g} h".format(seconds / 3600)
 
 
 def no_folder(path, out):
@@ -1184,6 +1204,16 @@ def command(args, blender, out, stdin):
             args.name, args.grep, args.full), kit=True)
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
+    elif name == "render" and args.estimate:
+        seconds, frames = blender.run("result = _aif['aif_estimate']({!r}, {!r}, {:d})".format(
+            args.start, args.end, args.every), kit=True, timeout=0)
+        out("about {:s} a frame, {:s} for {:d} frames".format(
+            duration(seconds), duration(seconds * frames), frames))
+    elif name == "still":
+        width, height = blender.run("result = _aif['aif_still']({!r}, {!r}, {!r})".format(
+            target(args.file), args.frame, args.transparent), kit=True, timeout=0)
+        # A picture to deliver: the agent need not read it, it is not counted as one.
+        out("{:s} {:d}x{:d}".format(args.file, width, height))
     elif name == "render":
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)
@@ -1196,8 +1226,9 @@ def command(args, blender, out, stdin):
     elif name == "video":
         if no_folder(args.directory, out):
             return 1, 0
-        frames = blender.run("result = _aif['aif_encode']({!r}, {!r})".format(
-            os.path.abspath(args.directory), target(args.file)), kit=True)
+        frames = blender.run("result = _aif['aif_encode']({!r}, {!r}, {!r}, {!r}, {!r})".format(
+            os.path.abspath(args.directory), target(args.file), args.fps, args.quality,
+            args.audio and os.path.abspath(args.audio)), kit=True, timeout=0)
         out("{:s}, {:d} frames".format(args.file, frames))
     elif name == "sheet":
         if no_folder(args.directory, out):

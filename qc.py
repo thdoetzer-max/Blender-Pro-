@@ -698,6 +698,16 @@ def qc_scene():
                       "{:s}; bake() sets the range".format(scene.frame_end, ", ".join(
                           "{:s} at {:d}".format(owner, end) for owner, end in short[:4]))])
 
+    cycles = getattr(scene, "cycles", None)
+    if (scene.render.engine == 'CYCLES' and cycles is not None and cycles.samples > 1000 and
+            not cycles.time_limit):
+        found.append(["W", "slow-render", "Cycles at {:d} samples without a time limit: minutes "
+                      "a frame; render_setup(samples=128) or film(time_limit=S), "
+                      "render --estimate".format(cycles.samples)])
+    if scene.render.film_transparent:
+        found.append(["W", "transparent", "the film is transparent: PNG frames keep it, an H.264 "
+                      "video shows black behind; film(transparent=False) for a video"])
+
     default = [ob.name for ob in objects if _DEFAULT_NAME.match(ob.name)]
     if len(default) >= 3:
         found.append(["W", "default-names", "{:d} objects still have default names: {:s}".format(
