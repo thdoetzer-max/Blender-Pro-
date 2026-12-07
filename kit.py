@@ -160,6 +160,11 @@ A texture again into the same input replaces the one before.
       kind: SUN POINT SPOT AREA; target (x, y, z) or an object aims it; **data sets the
       light: size=, spot_size=, ...
   world(color, strength=1)   background color, it lights the scene too
+  lights(style="studio", target=None, strength=1.0)   lights placed and aimed by the size
+      of target (None: the subjects), as bright for a coin as for a house; style studio
+      product outdoor night; replaced when run again
+  exposure(target=0.45, width=48)   set the view exposure so the picture's mean is about
+      target: test renders, small; returns the stops
   hdri(name="studio", strength=1.0, rot=0)   world lit by an HDRI Blender ships: city
       courtyard forest interior night studio sunrise sunset; or an image file; rot: degrees
   sky(elevation=35, rotation=0, strength=1.0)   physical daylight sky with its sun, shadows
@@ -167,8 +172,16 @@ A texture again into the same input replaces the one before.
 ## camera: cameras and what they see
   camera(loc, target, lens=35, ortho=None, name="Camera")   scene camera that looks at
       target (point or object); ortho: orthographic with that scale
-  frame(objects=None, cam=None, margin=0.1)   move the camera along its view until the
-      objects (names too) just fit; None: all but big planes
+  frame(objects=None, cam=None, margin=0.1, frames=None)   move the camera along its view
+      until the objects (names too) just fit; None: all but big planes; frames="all": fit
+      them at every frame, for what moves
+  aim(ob, target)   turn a camera, light or object to look at a point or object
+  focus(cam=None, target=None, fstop=2.8)   depth of field, sharp at target (object or
+      meters, None: the subjects); smaller fstop, more blur; fstop=None: off
+  turntable(objects=None, turns=1, cam=None, height=0.3, lens=50)   the camera circles the
+      objects over the frame range, even speed, a clean loop
+  follow(ob, path, frames=None, turn=True)   ob moves along the curve path from start to end
+      over frames (start, end); turn: faces where it goes
   cut(frame, cam)   cam is the scene camera from frame on
 ## animation: keyframes
   key(ob, frame, *paths, interp="LINEAR", **values)   set values and keyframe them:
@@ -856,11 +869,36 @@ def _aim(cam):
     return None
 
 
-def frame(objects=None, cam=None, margin=0.1):
+def _frame_points(scene, objects, frames):
+    """World corners of the boxes of the objects: at the current frame, or at the frames given
+    ("all": the first, the last and 10 between), the frame put back after."""
+    if frames is None:
+        frames = [scene.frame_current]
+    elif frames == "all":
+        span = scene.frame_end - scene.frame_start
+        frames = sorted({scene.frame_start + round(i * span / 11) for i in range(12)})
+    now = scene.frame_current
+    points = []
+    try:
+        for number in frames:
+            if number != scene.frame_current:
+                scene.frame_set(number)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            points += [ob.matrix_world @ Vector(corner)
+                       for ob in (o.evaluated_get(depsgraph) for o in objects)
+                       for corner in ob.bound_box]
+    finally:
+        if scene.frame_current != now:
+            scene.frame_set(now)
+    return points
+
+
+def frame(objects=None, cam=None, margin=0.1, frames=None):
     """Move the camera along its view until the boxes of the objects (at the current frame) just
     fit into the picture, with `margin` of its width and height free at each side. The camera
     keeps its direction: a tracking camera moves on the line to its target, and stops before
-    it. An orthographic camera gets a new scale."""
+    it. An orthographic camera gets a new scale. frames "all" or [numbers]: the boxes at those
+    frames, so something that moves stays in the picture all the way."""
     if not 0 <= margin < 0.5:
         raise ValueError("margin is a share of the picture, 0 to 0.5")
     scene = bpy.context.scene
@@ -878,8 +916,7 @@ def frame(objects=None, cam=None, margin=0.1):
     # The orientation that the constraints give, in view coordinates: the camera looks along -Z.
     view = cam.evaluated_get(depsgraph).matrix_world.normalized()
     to_view = view.inverted()
-    points = [to_view @ (ob.matrix_world @ Vector(corner))
-              for ob in (o.evaluated_get(depsgraph) for o in objects) for corner in ob.bound_box]
+    points = [to_view @ point for point in _frame_points(scene, objects, frames)]
     if not points:
         raise ValueError("frame() has no objects to fit")
     data = cam.data
@@ -2731,6 +2768,224 @@ def sky(elevation=35, rotation=0, strength=1.0):
     # The background of Workbench (look --fast): a clear sky.
     world.color = col("#8fb0dc")
     return world
+
+
+# -----------------------------------------------------------------------------
+# Wave 8, light and camera: a light rig sized to its subject, aiming, depth of field, a
+# turntable, following a path, and exposure from a test render. The agent guesses energies and
+# Euler angles otherwise: a 500 W light is too dark for a house and burns a coin out.
+
+# Lights of a style: (name, kind, azimuth, elevation, share of the key's irradiance, color).
+# Azimuth in degrees around the subject, 0 the side the camera looks from, positive to its left.
+_RIG = {
+    "studio": (("Key", 'AREA', 45, 40, 1.0, "#fff4e8"), ("Fill", 'AREA', -60, 20, 0.35, "#e8f0ff"),
+               ("Rim", 'AREA', 160, 45, 0.6, "#ffffff")),
+    "product": (("Key", 'AREA', 30, 50, 1.0, "#ffffff"), ("Fill", 'AREA', -45, 25, 0.5, "#ffffff"),
+                ("Top", 'AREA', 0, 89, 0.6, "#ffffff")),
+    "outdoor": (("Sun", 'SUN', 35, 50, 1.0, "#fff1dc"), ("Sky Fill", 'AREA', -120, 60, 0.25,
+                                                         "#bcd4ff")),
+    "night": (("Moon", 'AREA', 60, 35, 0.35, "#9fb6ff"), ("Lamp", 'POINT', -40, 15, 0.6,
+                                                          "#ffb46b")),
+}
+# Irradiance of the key on the subject, in W/m2: as bright as sun(3) in the Standard view.
+_RIG_KEY = 3.0
+# Lights stand this many radii of the subject away: far enough for even light, near for shadow.
+_RIG_DISTANCE = 3.0
+
+
+def _cam_bounds(objects):
+    """(center, radius) of the world boxes of the objects (names too); None: the subjects that
+    frame() takes."""
+    scene = bpy.context.scene
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if objects is None:
+        objects = _subjects(scene, depsgraph)
+    if isinstance(objects, (str, bpy.types.Object)):
+        objects = [objects]
+    objects = [bpy.data.objects[o] if isinstance(o, str) else o for o in objects]
+    points = [ob.matrix_world @ Vector(corner)
+              for ob in (o.evaluated_get(depsgraph) for o in objects) for corner in ob.bound_box]
+    if not points:
+        raise ValueError("no objects to light or frame: add some first")
+    low = Vector([min(p[i] for p in points) for i in range(3)])
+    high = Vector([max(p[i] for p in points) for i in range(3)])
+    return (low + high) / 2, max(1e-3, (high - low).length / 2)
+
+
+def aim(ob, target):
+    """Turn ob (camera, light, anything) so it looks at target, a point or an object: its -Z
+    axis, as cameras and lights look. A tracking constraint moves its target instead."""
+    point = _aim_point(target)
+    for con in ob.constraints:
+        if con.type in {'TRACK_TO', 'DAMPED_TRACK'} and con.target and not con.mute:
+            if con.target.type == 'EMPTY':
+                con.target.location = point
+                bpy.context.view_layer.update()
+                return ob
+    bpy.context.view_layer.update()
+    direction = point - ob.matrix_world.translation
+    if direction.length < 1e-9:
+        raise ValueError("{:s} is at the point it should look at".format(ob.name))
+    ob.rotation_mode = 'XYZ'
+    ob.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+    # So that code right after reads the new direction in matrix_world.
+    bpy.context.view_layer.update()
+    return ob
+
+
+def lights(style="studio", target=None, strength=1.0):
+    """Lights for the subject: placed around it by its size, aimed at it, as bright on it
+    whatever its size. style studio (key, fill, rim), product (soft, from above), outdoor (a
+    sun and the blue of the sky) or night. Lights of the names of the style are replaced.
+    Returns them."""
+    if style not in _RIG:
+        raise ValueError("no style {!r}, use: {:s}".format(style, " ".join(_RIG)))
+    center, radius = _cam_bounds(target)
+    scene = bpy.context.scene
+    # The side the camera looks from, so the key comes from the front, not from behind.
+    view = (scene.camera.matrix_world.translation - center) if scene.camera else Vector((0, -1, 0))
+    front = math.atan2(view.y, view.x)
+    distance = _RIG_DISTANCE * radius
+    made = []
+    for name, kind, azimuth, elevation, share, color in _RIG[style]:
+        turn, rise = front + math.radians(azimuth), math.radians(elevation)
+        loc = center + distance * Vector((math.cos(turn) * math.cos(rise),
+                                          math.sin(turn) * math.cos(rise), math.sin(rise)))
+        irradiance = _RIG_KEY * share * strength
+        if kind == 'SUN':
+            # A sun is given as irradiance already.
+            ob = light(kind, name, irradiance, loc=loc, color=color, target=center)
+        elif kind == 'POINT':
+            # A point light of P watts gives P / (4 pi d^2) at distance d.
+            ob = light(kind, name, irradiance * 4 * math.pi * distance ** 2, loc=loc,
+                       color=color, target=center, shadow_soft_size=0.2 * radius)
+        else:
+            # An area light of P watts gives about P / (pi d^2) in front of it.
+            ob = light(kind, name, irradiance * math.pi * distance ** 2, loc=loc, color=color,
+                       target=center, size=radius)
+        made.append(ob)
+    return made
+
+
+def focus(cam=None, target=None, fstop=2.8):
+    """Depth of field: cam (the scene camera by default) is sharp at target, an object or a
+    distance in meters, and blurs what is nearer or farther; smaller fstop, more blur.
+    fstop=None turns it off. Returns the camera."""
+    cam = cam or bpy.context.scene.camera
+    if cam is None or cam.type != 'CAMERA':
+        raise RuntimeError("no camera: make one with camera(...)")
+    dof = cam.data.dof
+    if fstop is None:
+        dof.use_dof = False
+        return cam
+    dof.use_dof = True
+    dof.aperture_fstop = fstop
+    if isinstance(target, (bpy.types.Object, str)):
+        dof.focus_object = bpy.data.objects[target] if isinstance(target, str) else target
+    else:
+        dof.focus_object = None
+        if target is None:
+            center, _radius = _cam_bounds(None)
+            target = (center - cam.matrix_world.translation).length
+        dof.focus_distance = float(target)
+    return cam
+
+
+def turntable(objects=None, turns=1, cam=None, height=0.3, lens=50):
+    """The camera goes around the objects (None: the subjects of frame()) once per `turns`
+    over the frame range, at the same speed, with no frame twice where it loops. The camera
+    rides on an empty "Turntable" at their middle; without one a camera is made that frames
+    them. Returns the camera."""
+    scene = bpy.context.scene
+    center, radius = _cam_bounds(objects)
+    if cam is None:
+        cam = scene.camera
+    if cam is None:
+        distance = 2.5 * radius / math.tan(math.radians(25))
+        cam = camera(center + Vector((0, -distance, distance * height)), center, lens=lens)
+        frame(objects, cam)
+    pivot = bpy.data.objects.new("Turntable", None)
+    bpy.context.collection.objects.link(pivot)
+    pivot = _replace("Turntable", pivot)
+    pivot.location = center
+    bpy.context.view_layer.update()
+    world = cam.matrix_world.copy()
+    cam.parent = pivot
+    cam.matrix_parent_inverse = pivot.matrix_world.inverted()
+    cam.matrix_world = world
+    frames = scene.frame_end - scene.frame_start + 1
+    # The last frame stops one step before the first again: a loop shows no frame twice.
+    end = 2 * math.pi * turns * (frames - 1) / max(1, frames)
+    key(pivot, scene.frame_start, rotation_euler=(0, 0, 0))
+    key(pivot, scene.frame_end, rotation_euler=(0, 0, end))
+    return cam
+
+
+def follow(ob, path, frames=None, turn=True):
+    """ob goes along the curve path (an object or name) from its start to its end over the
+    frames (start, end), the scene's range by default, at even speed; turn: its Y axis points
+    where it goes, Z up. Returns ob."""
+    scene = bpy.context.scene
+    path = bpy.data.objects[path] if isinstance(path, str) else path
+    if path.type != 'CURVE':
+        raise ValueError("{:s} is no curve: make one with curve(...)".format(path.name))
+    start, end = frames or (scene.frame_start, scene.frame_end)
+    con = next((c for c in ob.constraints if c.type == 'FOLLOW_PATH'), None) or \
+        ob.constraints.new('FOLLOW_PATH')
+    con.target = path
+    con.use_fixed_location = True
+    con.use_curve_follow = turn
+    con.forward_axis = 'FORWARD_Y'
+    con.up_axis = 'UP_Z'
+    path.data.use_path = True
+    # The constraint adds the path's place to ob's own: ob starts at the origin.
+    ob.location = (0, 0, 0)
+    con.offset_factor = 0.0
+    con.keyframe_insert("offset_factor", frame=start)
+    con.offset_factor = 1.0
+    con.keyframe_insert("offset_factor", frame=end)
+    for fcurve in _fcurves(ob):
+        if fcurve.data_path.endswith("offset_factor"):
+            for point in fcurve.keyframe_points:
+                point.interpolation = 'LINEAR'
+    return ob
+
+
+def exposure(target=0.45, width=48):
+    """Set the exposure of the view so the picture's mean brightness is about target (0 to 1):
+    renders it small with the scene's engine a few times. Returns the exposure in stops."""
+    import tempfile
+    import numpy as np
+    scene = bpy.context.scene
+    render = scene.render
+    keep = (render.filepath, render.resolution_percentage)
+    stops = before = scene.view_settings.exposure
+    with tempfile.TemporaryDirectory() as directory:
+        png = os.path.join(directory, "exposure.png")
+        try:
+            render.resolution_percentage = max(1, min(100, math.ceil(
+                100 * width / render.resolution_x)))
+            for _round in range(4):
+                with _png(render.image_settings):
+                    render.filepath = png
+                    bpy.ops.render.render(write_still=True)
+                pixels = aif_pixels(png)[:, :, :3]
+                mean = float((pixels @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
+                if abs(mean - target) < 0.02:
+                    break
+                # The view's curve is about a power of 1 / 2.2: twice the light is about 1.37
+                # times the brightness. Steps are capped, a nearly black start overshoots else.
+                step = 2.2 * math.log2(target / mean)
+                stops = max(-10.0, min(10.0, stops + max(-3.0, min(3.0, step))))
+                scene.view_settings.exposure = stops
+            if mean < 0.5 * target:
+                # Black, or nearly: more stops only make noise bright. Put the exposure back.
+                scene.view_settings.exposure = before
+                raise RuntimeError("too little light to expose: the picture stays at {:.3f} "
+                                   "even at {:+g} stops, add lights".format(mean, stops))
+        finally:
+            render.filepath, render.resolution_percentage = keep
+    return stops
 
 
 # -----------------------------------------------------------------------------
