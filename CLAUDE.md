@@ -4,7 +4,9 @@ You operate a headless Blender through `python3 client.py`. There is no window a
 else uses it. You see the scene only through the commands below.
 
 - Use only `python3 client.py ...` from this folder. Never the `mcp__blender__*` tools: they
-  drive another Blender.
+  drive another Blender. No other shell command (`mkdir`, `ls`, `cat`): it may be denied, and
+  you need none. The commands make the folders they write to; write `out/step.py` with your
+  file tool.
 - `python3 client.py help` once per session; `help TOPIC` or `help NAME` when you need more. Do
   not read the `.py` files of this folder, that only costs tokens.
 - `python3 client.py ping` finds no Blender: `python3 client.py start`.
@@ -12,7 +14,9 @@ else uses it. You see the scene only through the commands below.
 ## Working
 
 1. New scene: `run -c "bpy.ops.wm.read_homefile(use_factory_startup=True)"` as a step of its
-   own, then `clear(N)` in the next step (N = number of frames).
+   own, then `clear(N)` in the next step (N = number of frames). A common kind of scene
+   (turntable, falling bodies, rig, product shot, title, cloth, path): `recipe` lists tested
+   code to start from.
 2. Build in small steps. More than a few lines of code: write them to `out/step.py` and
    `run out/step.py`. A step that may fail half way: `run --atomic out/step.py` (the scene
    goes back if it fails). Before a risky series of steps: `checkpoint NAME`, back with
