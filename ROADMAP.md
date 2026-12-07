@@ -12,20 +12,20 @@ sessions, checkpoints, timeout, frame, inspect, look --fast, server/client/kit/q
 
 | Wave | Area | Items (each with a failing-without check) | Files |
 |---|---|---|---|
-| 3 | Review | independent bug hunt over all files, fixes, end-to-end scene built only through `client.py` | all |
-| 5 | Gaps | top items of the gap analysis: API lookup (`doc`, `ops`), full-size `still`, import/export | client, kit |
-| 6 | Modelling | `mod()` for bevel/array/mirror/solidify/subsurf/boolean, curves and tubes, bmesh extrude/inset, `drop()` onto the ground, `place(on=, side=)` | kit |
-| 7 | Materials | image textures, procedural noise/voronoi/brick, UV unwrap, HDRI world, bake to image | kit |
-| 8 | Light and camera | three-point light for a target, sun and sky, depth of field, orbit/dolly/path moves, framing over the whole animation | kit |
-| 9 | Animation | follow path, cyclic and noisy F-curves, easing presets, shape keys; qc: pops, too fast, keys outside the range | kit, qc |
-| 10 | Rigging | armature from a bone list, automatic weights, pose and keyframe bones, simple cycles | kit |
-| 11 | Physics | rigid body, cloth, particles, bake inside the timeout; qc: unbaked or stale caches | kit, qc |
-| 12 | Output | transparent background, EXR/WebP/JPEG, presets, render time estimate, Cycles denoise, audio in the video, WebM | client, kit |
-| 13 | Compositing | glare, colour grading, vignette, depth fog with the 5.x compositor API | kit |
-| 14 | Assets | glTF/FBX/OBJ/USD/STL export, import with scale and centre normalised, link from .blend libraries, pack files | client, kit |
-| 15 | Verification | `expect` for numeric scene facts, compare a frame with a reference, occupancy and silhouette numbers; qc: floating, sunk, intersecting objects | qc, client |
-| 16 | Tokens | measure every command's output, shorter REFERENCE, batch several commands in one call, per-command stats | client, kit |
-| 17 | Recovery | automatic checkpoint before risky steps, restart a crashed Blender and restore, hard timeout for C calls by process restart, memory limit | client, server |
-| 18 | Parallel | several headless Blenders, split frames across them, merge, keep order | client |
-| 19 | Compatibility | Blender 4.4/4.5 LTS to 5.x, Windows and macOS paths, `doctor` command, test matrix over bpy versions | all |
-| 20 | Evaluation | scene briefs as benchmark, scripted agent runs measuring success, tokens and time; independent final verification | tests |
+| 3 | Bugs | output format forced to PNG for look/render; video size from the frames; even sizes; only frames of the range in video/sheet, qc `extra-frames`; a killed client cancels its step, `run` default timeout under the agent's 120 s; restore finds checkpoints of a crashed Blender; `world()`/`frame()` edge cases; engine list not from the dynamic enum; `key()` nested paths and one index; linked images; no upsampling in look; world positions in scene/inspect; harness reads Blender's output; end-to-end scene only through `client.py` | all |
+| 5 | Discovery | `api` (properties, defaults, enums, node sockets, operator parameters, find, deprecated), rename hints and did-you-mean for keys, `help TOPIC` with a core-only reference, `undo [N]`, `run --atomic`, scene diff after `run` | client, kit, server |
+| 6 | Modelling | `op()`/`ctx()` context-safe operators, `apply()`, `uv()`, `edit(ob)` bmesh, `mesh(verts, faces)`, `boolean()`, `lathe`/`extrude`/`tube`, bundled node-group assets, linked `dup()`, `place_on()` | kit |
+| 7 | Materials | `nodes NAME` as text, `link("A.out -> B.in")`, image textures, `hdri(name)` from Blender's own studio lights, `sky()`; qc `no-uv` | kit, qc |
+| 8 | Light and camera | `lights(style, target)` sized to the subject, `aim()`, `focus()`, `turntable()`, `follow()`, `frame(frames='all')`, `exposure()` | kit |
+| 9 | Animation | `fcurves()`/`loop()`/`shake()` on 5.x channelbags, `track NAME` numbers per frame; qc `motion-ends`, `keys-outside` | kit, qc, client |
+| 10 | Rigging | `rig(ob, bones)` with automatic weights, `pose()`; qc `unweighted` | kit, qc |
+| 11 | Physics | `rigid()`, `cloth()`, `collider()`, `bake()`; frame jumps show baked state; qc `sim-unbaked`, `sim-range` | kit, qc |
+| 12 | Output | `still FILE`, transparent/motion blur/denoise/time limit, `video --fps --crf --audio`, `render --estimate`, engine benchmark and `engine='auto'`, `gpu()`; qc `slow-render`, `transparent-video` | client, kit, qc |
+| 13 | Compositing | `post(bloom, vignette, grain, contrast)` with the 5.x compositor | kit |
+| 14 | Assets | `import FILE --size --ground`, `export FILE` with a round trip, `append`, `deliver` (pack, relative paths, manifest); qc `external-file` | client, kit, qc |
+| 15 | Verification | `visible` (coverage and occlusion per object), `imgstats`, `diff A B`, `pick X Y`, `measure A B`, `look --views`; qc `duplicate`, `floating`, `sunk`, `intersect`, `z-fight`, `mesh-health`, `light-inside`, `size-outlier`, `clip`, `cut-off`, `leaves-view`, `tiny-subject` | qc, kit, client |
+| 16 | Tokens | `do "cmd; cmd"` batch, every command's output measured and cut, `look --crop`, `look --shading` | client, kit |
+| 17 | Recovery | crash recovery at `start`, detached renders with `jobs`/`wait`, live progress of long steps | client, server |
+| 18 | Parallel | frames split across several headless Blenders, merged in order | client |
+| 19 | Compatibility | missing GPU context reported, Blender 4.4/4.5 and 5.x, Windows/macOS paths, `doctor`, bpy version matrix | all |
+| 20 | Evaluation | scene briefs as benchmark, scripted agent runs (success, tokens, time), independent final verification | tests |
