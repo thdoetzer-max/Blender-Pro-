@@ -2,8 +2,8 @@
   "permissions": {
     "allow": [
       "Bash(python3 client.py *)",
-      "Bash(./blender.sh)",
-      "Edit(out/**)"
+      "Edit(out/**)",
+      "Write(out/**)"
     ],
     "deny": [
       "mcp__blender",
