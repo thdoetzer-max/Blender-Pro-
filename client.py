@@ -242,6 +242,10 @@ class Blender:
 
     def request(self, **request):
         request.setdefault("token", self.session["token"])
+        if request.get("type") == "exec" and "cwd" not in request:
+            # Relative paths in the code then mean what they mean in the agent's shell.
+            with contextlib.suppress(OSError):
+                request["cwd"] = os.getcwd()
         self.sock.settimeout(self.wait(request.get("timeout")))
         self.requests += 1
         self.stream.write(json.dumps(request).encode("utf-8") + b"\n")
@@ -286,25 +290,28 @@ class Blender:
                 loaded = False
             if not loaded:
                 self.load_kit()
-            # One line in front of the code, trim_error() takes it out of the line numbers again.
-            guard = 'if globals().get("_aif_kit") != {!r}: raise NameError("aif-kit-missing")\n'
-            response = self.request(type="exec", code=guard.format(version) + code,
-                                    timeout=timeout)
+            # Blender runs the code only with these helpers loaded, else it says aif-kit-missing.
+            response = self.request(type="exec", code=code, timeout=timeout, kit=version)
             if not response.get("ok") and "aif-kit-missing" in response.get("error", ""):
                 # Blender lost the helpers, for example because another client replaced them.
                 self.load_kit()
-                response = self.request(type="exec", code=guard.format(version) + code,
-                                        timeout=timeout)
+                response = self.request(type="exec", code=code, timeout=timeout, kit=version)
         else:
             response = self.request(type="exec", code=code, timeout=timeout)
-        if not response.get("ok"):
-            raise BlenderError(response.get("error", "unknown error"))
+        # Also from code that failed: what it printed before shows how far it got.
         if response.get("stdout"):
             self.output(response["stdout"])
+        if response.get("stderr"):
+            self.output_error(response["stderr"])
+        if not response.get("ok"):
+            raise BlenderError(response.get("error", "unknown error"))
         return response.get("result")
 
     def output(self, text):
         sys.stdout.write(text)
+
+    def output_error(self, text):
+        sys.stderr.write(cap(text))
 
 
 # -----------------------------------------------------------------------------
@@ -693,6 +700,7 @@ def build_parser():
                      help="stop the code after S seconds, 0 for no limit (600)")
     run.add_argument("--full", action="store_true", help="do not shorten long output")
     run.add_argument("file", nargs="?", help="file with Python code, '-' or nothing for stdin")
+    commands.add_parser("reset", help="forget your variables, keep bpy and the helpers")
 
     look = commands.add_parser("look", help="small picture of one frame")
     look.add_argument("file")
@@ -753,19 +761,26 @@ def command(args, blender, out, stdin):
                 with open(args.file, encoding="utf-8") as fh:
                     code = fh.read()
             extra = len(code)
-        printed = []
-        blender.output = printed.append
+        printed, warned = [], []
+        blender.output, blender.output_error = printed.append, warned.append
+        short = (lambda text: text) if args.full else cap
         try:
             result = blender.run(code, kit=True, timeout=args.timeout)
         except BlenderError as ex:
-            out(cap("".join(printed)) if not args.full else "".join(printed))
-            out(trim_error(str(ex), shift=1), sys.stderr)
+            out(short("".join(printed)))
+            out(short("".join(warned)), sys.stderr)
+            out(short(trim_error(str(ex))), sys.stderr)
             return 1, extra
+        out(short("".join(warned)), sys.stderr)
         text = "".join(printed)
         if result is not None:
             text += json.dumps(result, separators=(",", ":"))
-        out(text if args.full else cap(text))
+        out(short(text))
         return 0, extra
+    elif name == "reset":
+        response = blender.request(type="reset")
+        if not response.get("ok"):
+            raise BlenderError(response.get("error", "unknown error"))
     elif name == "scene":
         out(blender.run("result = _aif['aif_scene']()", kit=True))
     elif name == "look":
