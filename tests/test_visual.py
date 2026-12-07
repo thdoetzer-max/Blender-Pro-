@@ -1,5 +1,6 @@
 """Visual regression: scenes made by the helpers and recipes, rendered small with fixed
-settings, compared with the reference pictures in tests/refs. A change of a helper that
+settings, compared with the reference pictures in tests/refs (tests/refs/4 for Blender 4.x,
+which renders bloom and the sky otherwise). A change of a helper that
 changes what a scene looks like fails here, with a picture of the change.
 
     python3 tests/test_visual.py /path/to/blender [--update]   # or a Python with bpy
@@ -180,6 +181,8 @@ def main():
         os.makedirs(out)
         os.chdir(work)
         shutil.rmtree(FAILED, ignore_errors=True)
+        # Blender 4.x renders bloom and the sky of a world otherwise: references of its own.
+        refs = REFS if get("result = bpy.app.version >= (5, 0, 0)") else os.path.join(REFS, "4")
         try:
             new_scene(1)
             cli("run", "-c", INKED)
@@ -193,9 +196,9 @@ def main():
                 picture, text = render(name, out)
                 if not check("{:s}: renders".format(name), picture is not None, text[-300:]):
                     continue
-                reference = os.path.join(REFS, name + ".png")
+                reference = os.path.join(refs, name + ".png")
                 if update or not os.path.isfile(reference):
-                    os.makedirs(REFS, exist_ok=True)
+                    os.makedirs(refs, exist_ok=True)
                     shutil.copy(picture, reference)
                     check("{:s}: reference written".format(name), True, reference)
                     continue
