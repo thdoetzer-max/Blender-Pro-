@@ -1,5 +1,5 @@
 """Tests for output (wave 12): still, render --estimate, video --fps --quality --audio, film(),
-gpu() and the quality checks slow-render and transparent.
+use_gpu() and the quality checks slow-render and transparent.
 
     python3 tests/test_output.py /path/to/blender       # or a Python with the bpy module
 
@@ -132,8 +132,8 @@ def test_film_and_gpu():
     check("a transparent film: W transparent (the video would be black behind)",
           "W transparent" in gate()[1], str(gate()))
     get("film(transparent=False, motion_blur=False, time_limit=0)")
-    found = get('result = [gpu(), bpy.context.scene.cycles.device]')
-    check("gpu(): the GPU when there is one, here the CPU, said so",
+    found = get('result = [use_gpu(), bpy.context.scene.cycles.device]')
+    check("use_gpu(): the GPU when there is one, here the CPU, said so",
           isinstance(found, list) and found[1] in ("CPU", "GPU") and
           (found[0] == "CPU") == (found[1] == "CPU"), str(found))
 
@@ -150,7 +150,7 @@ def test_help():
     code, text = cli("help", "render")
     check("help render: still, film, gpu, and the new options of render and video",
           code == 0 and all(word in text for word in (
-              "\n  still FILE", "\n  film(", "\n  gpu(", "--estimate", "--fps N", "--audio FILE")),
+              "\n  still FILE", "\n  film(", "\n  use_gpu(", "--estimate", "--fps N", "--audio FILE")),
           text[:200])
 
 

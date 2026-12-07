@@ -30,6 +30,14 @@ def main():
     both = sorted(top_level_names("kit.py") & top_level_names("qc.py"))
     check("kit.py and qc.py define no name twice, qc.py would replace the one of kit.py",
           not both, ", ".join(both))
+    # The agent's code imports Blender's modules by these names: a helper of the same name
+    # would be taken by `import gpu`, and the helper's name by the module.
+    modules = {"bpy", "bmesh", "mathutils", "gpu", "gpu_extras", "blf", "aud", "bl_math",
+               "idprop", "imbuf", "freestyle", "bpy_extras", "bl_ui", "addon_utils"}
+    public = {name for name in top_level_names("kit.py") | top_level_names("qc.py")
+              if not name.startswith("_")}
+    check("no helper has the name of a module of Blender the agent imports",
+          not public & modules, ", ".join(sorted(public & modules)))
     tests = sorted("tests/" + name for name in os.listdir(os.path.join(ROOT, "tests"))
                    if name.endswith(".py"))
     for name in ["client.py", "server.py", "kit.py", "qc.py", "noui.py"] + tests:

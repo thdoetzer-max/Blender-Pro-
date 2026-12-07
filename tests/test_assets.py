@@ -55,6 +55,25 @@ def test_export():
           code == 1 and "can not export '.dae'" in text, text.strip()[-90:])
 
 
+# A model file with one object named Stool.
+EXPORT_NAMED = ('clear(1)\nadd("cube", None, "Stool", size=0.5)\n'
+                'bpy.ops.object.select_all(action="DESELECT")\n'
+                'bpy.data.objects["Stool"].select_set(True)\n'
+                'bpy.ops.export_scene.gltf(filepath=os.path.abspath("out/named.glb"), '
+                'use_selection=True)')
+
+
+def test_import_named():
+    get(EXPORT_NAMED)
+    new_scene()
+    code, text = cli("import", "out/named.glb", "--name", "Stool")
+    found = get('result = sorted((o.name, o.parent.name if o.parent else None, o.type) '
+                'for o in bpy.data.objects)')
+    check("--name of an object in the file: the empty takes it, the object stays named apart",
+          code == 0 and found == [["Stool", None, "EMPTY"], ["Stool mesh", "Stool", "MESH"]],
+          "{} {}".format(text.strip(), found))
+
+
 def test_import():
     new_scene()
     code, text = cli("import", "out/table.obj", "--size", "2")
@@ -74,10 +93,15 @@ def test_import():
     found = get('result = sorted({s.material.name.split(".")[0] for o in '
                 'bpy.data.objects["Desk"].children_recursive for s in o.material_slots if s.material})')
     check("a glb brings its materials", found == ["Steel", "Wood"], str(found))
+    first = get('result = len(bpy.data.objects["table"].children_recursive)')
     code, text = cli("import", "out/table.obj", "--size", "2")
     found = get('result = sorted(o.name for o in bpy.data.objects if o.parent is None)')
     check("import again with the same name replaces it: one table", found == ["Desk", "table"],
           str(found))
+    again = get('result = len(bpy.data.objects["table"].children_recursive)')
+    check("and what came in the first time goes with it: no second model in its place",
+          code == 0 and again == first and text.startswith("table: 2 objects"),
+          "{} -> {}: {}".format(first, again, text.strip()))
     get('bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath("out/props.blend"), copy=True)')
     new_scene()
     found = get('root = load("out/props.blend", name="Props")\n'
@@ -128,7 +152,7 @@ def main():
         os.makedirs(work)
         os.chdir(work)
         try:
-            for test in (test_export, test_import, test_deliver, test_help):
+            for test in (test_export, test_import, test_import_named, test_deliver, test_help):
                 test()
         finally:
             os.chdir(HERE)

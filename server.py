@@ -759,7 +759,11 @@ def _step(code, namespace, timeout, request):
     except Exception as ex:
         # Never a reason not to run the step.
         print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
+    kept = _helpers_kept(namespace)
     response = _code_answer(code, namespace, timeout)
+    lost = _helpers_lost(namespace, kept)
+    if lost:
+        response["stderr"] = response.get("stderr", "") + lost
     if _state.quit:
         # SIGTERM stopped it, Blender ends now.
         return response
@@ -780,6 +784,39 @@ def _step(code, namespace, timeout, request):
     except Exception as ex:
         print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
     return response
+
+
+def _helpers_kept(namespace):
+    """Names of the agent's namespace that are the helpers of kit.py and qc.py still."""
+    import types
+
+    kit = namespace.get("_aif")
+    if not isinstance(kit, dict):
+        return set()
+    return {name for name, value in kit.items() if not name.startswith("_") and
+            isinstance(value, types.FunctionType) and namespace.get(name) is value}
+
+
+def _helpers_lost(namespace, kept):
+    """
+    A line on helpers that a step made the agent's own (``for frame in ...`` takes frame()), so
+    the step that calls one later does not fail on "'int' object is not callable" unexplained.
+    Empty when there are none.
+    """
+    kit = namespace.get("_aif")
+    if not isinstance(kit, dict):
+        return ""
+    lost = sorted(name for name in kept if namespace.get(name) is not kit.get(name))
+    if not lost:
+        return ""
+    if len(lost) == 1:
+        name = lost[0]
+        what = ("your {:s}".format(type(namespace[name]).__name__) if name in namespace else
+                "gone")
+        return "note: {0:s} is {1:s} now, no longer the helper {0:s}(); back: {0:s} = " \
+               "_aif[\"{0:s}\"]\n".format(name, what)
+    return "note: {:s} are yours now, no longer the helpers; back: {:s} = _aif[\"{:s}\"]\n".format(
+        ", ".join(lost), lost[0], lost[0])
 
 
 def _undo_clean():
@@ -1204,10 +1241,42 @@ def _hints(exc, code, error):
         match = re.match(r"RuntimeError: Operator bpy\.ops\.(\w+\.\w+)\.poll\(\)", message)
         if match:
             hints.append(_tried(_hint_poll, match.group(1)))
+    match = re.match(r"TypeError: '(\w+)' object is not callable", message)
+    if match and not fix:
+        hints.append(_tried(_hint_shadowed, exc, match.group(1), code))
     # Python names one close attribute itself, at the end of its message in the trace.
     suggested = re.findall(r"Did you mean: '(\w+)'\?", error[-500:])
     hints.append(_tried(_hint_close, exc, message, code, fix, suggested))
     return [line for line in hints if line][:HINTS_MAX]
+
+
+def _hint_shadowed(exc, kind, code):
+    """
+    The helper the agent's code called that is a variable of the agent now (``frame = 24`` in a
+    step before): its name and how to get it back. None when the call is not to one.
+    """
+    import re
+
+    namespace = _state.namespace if _state is not None else None
+    kit = namespace.get("_aif") if namespace is not None else None
+    if not isinstance(kit, dict):
+        return None
+    # The line of the agent's code where it failed: its last frame in the trace.
+    number, trace = None, exc.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code.co_filename == CODE_NAME:
+            number = trace.tb_lineno
+        trace = trace.tb_next
+    lines = code.splitlines()
+    if number is None or not 0 < number <= len(lines):
+        return None
+    line = lines[number - 1]
+    for name in re.findall(r"\b([A-Za-z_]\w*)\s*\(", line):
+        value = namespace.get(name)
+        if callable(kit.get(name)) and value is not kit[name] and type(value).__name__ == kind:
+            return "hint: {0:s} is your {1:s}, no longer the helper {0:s}(): {0:s} = " \
+                   "_aif[\"{0:s}\"]".format(name, kind)
+    return None
 
 
 def _tried(function, *args):

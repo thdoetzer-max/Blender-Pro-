@@ -232,7 +232,7 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
       .webp .tif; --transparent: no background (png exr webp tif)
   film(transparent=None, motion_blur=None, time_limit=None, denoise=None)   picture settings,
       None leaves one as it is; time_limit: seconds a frame may take, Cycles (EEVEE 5.3+)
-  gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
+  use_gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
 ## compositing: effects on the rendered picture
   post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0)   effects in every frame, look
       and still: bloom glow round bright parts (1 is clear), vignette darker corners 0-1,
@@ -3376,7 +3376,7 @@ def film(transparent=None, motion_blur=None, time_limit=None, denoise=None):
             "denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None}
 
 
-def gpu():
+def use_gpu():
     """Cycles on the GPU when the machine has one (OPTIX CUDA HIP METAL ONEAPI), else on the
     CPU. Returns the kind used: "CUDA", or "CPU"."""
     scene = bpy.context.scene
@@ -3540,7 +3540,7 @@ def load(path, size=None, ground=True, at=(0, 0, 0), name=None):
     """Bring a model file in: obj stl ply fbx glb gltf usd usdz abc, or the objects of a .blend.
     Its objects go under an empty named name (the file's name), scaled so the largest side is
     size (None: as it came), its middle over `at`, standing on z = at's z when ground. A name
-    that exists is replaced. Returns the empty."""
+    that exists is replaced, with what came in under it. Returns the empty."""
     full = os.path.abspath(path)
     if not os.path.isfile(full):
         raise FileNotFoundError("no file {:s}".format(path))
@@ -3563,6 +3563,14 @@ def load(path, size=None, ground=True, at=(0, 0, 0), name=None):
     if not new:
         raise RuntimeError("{:s} brought no objects in".format(path))
     name = name or os.path.splitext(os.path.basename(full))[0]
+    old = bpy.data.objects.get(name)
+    if old is not None and old not in before:
+        # It came in with the file, with the name the empty takes: it stays, named apart.
+        old.name = "{:s} {:s}".format(name, old.type.lower())
+    elif old is not None:
+        # An earlier load of that name: what came in then goes with it, else it would stay
+        # under the new empty, a second model in the same place.
+        _remove(list(old.children_recursive))
     root = bpy.data.objects.new(name, None)
     bpy.context.collection.objects.link(root)
     root = _replace(name, root)
