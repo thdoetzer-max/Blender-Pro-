@@ -1034,6 +1034,21 @@ def build_parser():
     track.add_argument("--end", type=int)
     track.add_argument("--step", type=positive)
 
+    importer = commands.add_parser("import", help="a model file in, scaled and on the ground")
+    importer.add_argument("file")
+    importer.add_argument("--size", type=float, help="the largest side, in meters")
+    importer.add_argument("--at", default="0,0,0", metavar="X,Y,Z")
+    importer.add_argument("--name")
+    importer.add_argument("--no-ground", action="store_true", help="leave its height as it is")
+
+    exporter = commands.add_parser("export", help="objects into a model file, read back")
+    exporter.add_argument("file")
+    exporter.add_argument("--objects", metavar="PATTERN", help="names, * and ? work")
+    exporter.add_argument("--no-modifiers", action="store_true")
+
+    deliver = commands.add_parser("deliver", help="a .blend with all its files packed in")
+    deliver.add_argument("file")
+
     api = commands.add_parser("api", help="the Python API of this Blender, not as remembered")
     api.add_argument("name", nargs="+", help="TYPE[.PROP], a node type, op MODULE.NAME or "
                      "find TEXT")
@@ -1198,6 +1213,29 @@ def command(args, blender, out, stdin):
             args.name, args.start, args.end, args.step), kit=True)
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
+    elif name == "import":
+        try:
+            at = tuple(float(v) for v in args.at.split(","))
+        except ValueError:
+            at = ()
+        if len(at) != 3:
+            out("--at is X,Y,Z, like 0,0,0", sys.stderr)
+            return 1, 0
+        out(blender.run("result = _aif['aif_import']({!r}, {!r}, {!r}, {!r}, {!r})".format(
+            args.file, args.size, not args.no_ground, at, args.name), kit=True, timeout=0))
+    elif name == "export":
+        target(args.file)
+        # Relative, as the agent typed it: Blender runs in the agent's directory, and the line
+        # it reads back is shorter.
+        out(blender.run("result = _aif['aif_export']({!r}, {!r}, {!r})".format(
+            args.file, args.objects, not args.no_modifiers), kit=True, timeout=0))
+    elif name == "deliver":
+        if not args.file.lower().endswith(".blend"):
+            out("deliver writes a .blend file", sys.stderr)
+            return 1, 0
+        target(args.file)
+        out(blender.run("result = _aif['aif_deliver']({!r})".format(args.file), kit=True,
+                        timeout=0))
     elif name == "api":
         # Looked up in the Blender that runs: Blender 5 renamed much that the agent remembers.
         found, text = blender.run("result = _aif['aif_api']({!r}, {!r}, {!r})".format(

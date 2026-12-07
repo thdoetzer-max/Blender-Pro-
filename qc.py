@@ -708,6 +708,20 @@ def qc_scene():
         found.append(["W", "transparent", "the film is transparent: PNG frames keep it, an H.264 "
                       "video shows black behind; film(transparent=False) for a video"])
 
+    if bpy.data.filepath:
+        home = os.path.dirname(bpy.path.abspath("//"))
+        outside = sorted(os.path.basename(data.filepath) for data in
+                         list(bpy.data.images) + list(bpy.data.fonts) + list(bpy.data.sounds)
+                         if data.users and getattr(data, "filepath", "") and
+                         not data.filepath.startswith("<") and data.library is None and
+                         not getattr(data, "packed_file", None) and
+                         getattr(data, "source", 'FILE') in {'FILE', 'SEQUENCE', 'MOVIE'} and
+                         not os.path.abspath(bpy.path.abspath(data.filepath)).startswith(
+                             home + os.sep))
+        if outside:
+            found.append(["W", "external-file", "files outside the folder of the .blend, lost when "
+                          "it moves: " + _names(outside) + "; deliver FILE packs them"])
+
     default = [ob.name for ob in objects if _DEFAULT_NAME.match(ob.name)]
     if len(default) >= 3:
         found.append(["W", "default-names", "{:d} objects still have default names: {:s}".format(

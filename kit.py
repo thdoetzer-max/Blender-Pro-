@@ -240,7 +240,15 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   sheet DIR FILE [--count 8] [--columns 4] [--width 320]   rendered frames in one picture
   check [DIR] [--video FILE] [--frames N]   quality gate: the scene, rendered frames and their
       video; prints only problems, E must be fixed, W is a hint; --frames: how many there are
-## assets: import, export, append; no helpers yet, use bpy
+## assets: import, export, deliver
+  load(path, size=None, ground=True, at=(0,0,0), name=None)   a model file in: obj stl ply fbx
+      glb gltf usd usdz abc, or the objects of a .blend; under an empty, the largest side
+      size, its middle over at, standing on the ground; returns the empty
+  import FILE [--size S] [--at X,Y,Z] [--name N] [--no-ground]   load() as a command, one
+      line on what came in
+  export FILE [--objects PATTERN] [--no-modifiers]   objects to obj stl ply fbx glb gltf usd
+      usdz abc, modifiers applied; read back and compared, one line
+  deliver FILE   save a .blend with every image, font and sound packed in: it opens anywhere
 ## recovery: go back, stopped steps, crashes
   checkpoint [NAME]   keep the scene as it is now; no NAME: list them
   restore NAME   back to a checkpoint, your variables follow; old:NAME: of a crashed Blender
@@ -3426,6 +3434,119 @@ def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
 
 
 # -----------------------------------------------------------------------------
+# Wave 14, assets: files in and out. Import operators of Blender 5 have new names (wm.obj_import,
+# not import_scene.obj), imported models come at any scale, and an export that leaves things
+# out (selection, modifiers) says nothing. load() and the commands import, export and deliver
+# put each in one call that also says what came in or went out.
+
+# Importer and exporter by the ending of a file: (operator, keywords) of bpy.ops.
+_IMPORT = {".obj": ("wm.obj_import", {}), ".stl": ("wm.stl_import", {}),
+           ".ply": ("wm.ply_import", {}), ".fbx": ("import_scene.fbx", {}),
+           ".glb": ("import_scene.gltf", {}), ".gltf": ("import_scene.gltf", {}),
+           ".usd": ("wm.usd_import", {}), ".usda": ("wm.usd_import", {}),
+           ".usdc": ("wm.usd_import", {}), ".usdz": ("wm.usd_import", {}),
+           ".abc": ("wm.alembic_import", {})}
+_EXPORT = {".obj": ("wm.obj_export", {"export_selected_objects": True,
+                                       "apply_modifiers": True}),
+           ".stl": ("wm.stl_export", {"export_selected_objects": True, "apply_modifiers": True}),
+           ".ply": ("wm.ply_export", {"export_selected_objects": True, "apply_modifiers": True}),
+           ".fbx": ("export_scene.fbx", {"use_selection": True, "use_mesh_modifiers": True}),
+           ".glb": ("export_scene.gltf", {"use_selection": True, "export_format": 'GLB',
+                                          "export_apply": True}),
+           ".gltf": ("export_scene.gltf", {"use_selection": True,
+                                           "export_format": 'GLTF_SEPARATE', "export_apply": True}),
+           ".usd": ("wm.usd_export", {"selected_objects_only": True}),
+           ".usdc": ("wm.usd_export", {"selected_objects_only": True}),
+           ".usda": ("wm.usd_export", {"selected_objects_only": True}),
+           ".usdz": ("wm.usd_export", {"selected_objects_only": True}),
+           ".abc": ("wm.alembic_export", {"selected": True})}
+
+
+def _asset_op(name):
+    module, _dot, op_name = name.partition(".")
+    return getattr(getattr(bpy.ops, module), op_name)
+
+
+def _asset_box(obs):
+    """(low, high) corners of the world boxes of the objects as they render."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points = [ob.matrix_world @ Vector(corner) for ob in (o.evaluated_get(depsgraph) for o in obs)
+              for corner in ob.bound_box if _has_surface(ob)]
+    if not points:
+        return Vector(), Vector()
+    return (Vector([min(p[i] for p in points) for i in range(3)]),
+            Vector([max(p[i] for p in points) for i in range(3)]))
+
+
+def _asset_facts(obs):
+    """Objects, faces, materials and size of what came in or goes out, in one short line."""
+    meshes = [ob for ob in obs if ob.type == 'MESH']
+    faces = sum(len(ob.data.polygons) for ob in meshes)
+    materials = {slot.material.name for ob in obs for slot in ob.material_slots if slot.material}
+    low, high = _asset_box(obs)
+    size = high - low
+    return "{:d} objects, {:s} faces, {:d} materials, {:s} x {:s} x {:s}".format(
+        len(obs), "{:.1f}k".format(faces / 1000) if faces >= 10000 else str(faces),
+        len(materials), _num(size.x), _num(size.y), _num(size.z))
+
+
+def load(path, size=None, ground=True, at=(0, 0, 0), name=None):
+    """Bring a model file in: obj stl ply fbx glb gltf usd usdz abc, or the objects of a .blend.
+    Its objects go under an empty named name (the file's name), scaled so the largest side is
+    size (None: as it came), its middle over `at`, standing on z = at's z when ground. A name
+    that exists is replaced. Returns the empty."""
+    full = os.path.abspath(path)
+    if not os.path.isfile(full):
+        raise FileNotFoundError("no file {:s}".format(path))
+    ending = os.path.splitext(full)[1].lower()
+    if ending != ".blend" and ending not in _IMPORT:
+        raise ValueError("can not import {!r}: {:s} .blend".format(
+            ending, " ".join(sorted(_IMPORT))))
+    _object_mode()
+    before = set(bpy.data.objects)
+    if ending == ".blend":
+        with bpy.data.libraries.load(full, link=False) as (source, into):
+            into.objects = list(source.objects)
+        for ob in into.objects:
+            if ob is not None and ob.name not in bpy.context.collection.objects:
+                bpy.context.collection.objects.link(ob)
+    else:
+        operator, settings = _IMPORT[ending]
+        _asset_op(operator)(filepath=full, **settings)
+    new = [ob for ob in bpy.data.objects if ob not in before]
+    if not new:
+        raise RuntimeError("{:s} brought no objects in".format(path))
+    name = name or os.path.splitext(os.path.basename(full))[0]
+    root = bpy.data.objects.new(name, None)
+    bpy.context.collection.objects.link(root)
+    root = _replace(name, root)
+    bpy.context.view_layer.update()
+    for ob in new:
+        if ob.parent is None:
+            world = ob.matrix_world.copy()
+            ob.parent = root
+            ob.matrix_world = world
+    bpy.context.view_layer.update()
+    low, high = _asset_box(new)
+    side = max(high - low)
+    if size and side > 0:
+        root.scale = (size / side,) * 3
+    bpy.context.view_layer.update()
+    low, high = _asset_box(new)
+    middle = (low + high) / 2
+    goal = Vector(at)
+    root.location += Vector((goal.x - middle.x, goal.y - middle.y,
+                             (goal.z - low.z) if ground else 0.0))
+    bpy.context.view_layer.update()
+    return root
+
+
+def _asset_tree(root):
+    """root and everything below it."""
+    return [root] + list(root.children_recursive)
+
+
+# -----------------------------------------------------------------------------
 # Used by the commands of client.py
 
 def _num(value):
@@ -3575,6 +3696,107 @@ def aif_track(pattern, start=None, end=None, step=None, limit=24):
     if len(obs) > 4:
         lines.append("... and {:d} more objects".format(len(obs) - 4))
     return [True, "\n".join(lines)]
+
+
+def aif_import(path, size=None, ground=True, at=(0, 0, 0), name=None):
+    """The import command: load(), then one line on what came in."""
+    root = load(path, size, ground, at, name)
+    obs = [ob for ob in _asset_tree(root) if ob is not root]
+    low, _high = _asset_box(obs)
+    return "{:s}: {:s}{:s}".format(root.name, _asset_facts(obs),
+                                   ", on the ground" if ground else "")
+
+
+def _asset_counts(obs, unit):
+    """What an export must keep: mesh objects, points of the shape as rendered (places in the
+    world, rounded to unit: formats split vertices at seams, glTF and FBX do, the shape stays),
+    materials."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    meshes = [ob for ob in obs if ob.type == 'MESH']
+    points = set()
+    for ob in meshes:
+        shown = ob.evaluated_get(depsgraph)
+        mesh = shown.to_mesh()
+        matrix = shown.matrix_world
+        points.update(tuple(round(c / unit) for c in matrix @ v.co) for v in mesh.vertices)
+        shown.to_mesh_clear()
+    materials = {slot.material.name.split(".")[0] for ob in meshes for slot in ob.material_slots
+                 if slot.material}
+    return len(meshes), len(points), len(materials)
+
+
+# What a format keeps of (meshes, points, materials): STL and PLY write one mesh without
+# materials, Alembic keeps no materials.
+_KEEPS = {".stl": (False, True, False), ".ply": (False, True, False),
+          ".abc": (True, True, False)}
+
+
+def aif_export(path, pattern=None, modifiers=True):
+    """The export command: the objects (all, or those whose names match the pattern) into a
+    file by its ending, then read back into the file and compared, and what was read removed
+    again. Returns one line."""
+    import fnmatch
+    ending = os.path.splitext(path)[1].lower()
+    if ending not in _EXPORT:
+        raise ValueError("can not export {!r}: {:s}".format(ending, " ".join(sorted(_EXPORT))))
+    scene = bpy.context.scene
+    obs = [ob for ob in scene.objects if ob.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META',
+                                                     'EMPTY', 'ARMATURE', 'LIGHT', 'CAMERA'}
+           and (pattern is None or fnmatch.fnmatchcase(ob.name, pattern))]
+    if pattern is not None:
+        # The objects named and what hangs below them.
+        obs = list({o for ob in obs for o in [ob] + list(ob.children_recursive)})
+    if not any(ob.type == 'MESH' for ob in obs):
+        raise ValueError("nothing to export{:s}: no mesh".format(
+            "" if pattern is None else " matches " + pattern))
+    operator, settings = _EXPORT[ending]
+    settings = dict(settings)
+    if not modifiers:
+        for key in ("apply_modifiers", "use_mesh_modifiers", "export_apply"):
+            if key in settings:
+                settings[key] = False
+    low, high = _asset_box(obs)
+    unit = max(1e-6, (high - low).length * 1e-4)
+    sent = _asset_counts(obs, unit)
+    with ctx(obs):
+        _asset_op(operator)(filepath=path, **settings)
+    # Read back: what came in is compared and removed, with its data.
+    before = set(bpy.data.objects)
+    datas = {kind: set(getattr(bpy.data, kind)) for kind in ("meshes", "materials", "images",
+                                                            "cameras", "lights", "actions")}
+    _object_mode()
+    _asset_op(_IMPORT[ending][0])(filepath=path, **_IMPORT[ending][1])
+    came = [ob for ob in bpy.data.objects if ob not in before]
+    back = _asset_counts(came, unit)
+    bpy.data.batch_remove(came)
+    for kind, known in datas.items():
+        extra = [d for d in getattr(bpy.data, kind) if d not in known and d.users == 0]
+        if extra:
+            bpy.data.batch_remove(extra)
+    facts = "{:s}: {:d} meshes, {:d} points, {:d} materials".format(path, *sent)
+    keeps = _KEEPS.get(ending, (True, True, True))
+    if all(a == b for a, b, kept in zip(sent, back, keeps) if kept):
+        lost = [what for what, kept in zip(("meshes", "points", "materials"), keeps) if not kept]
+        return facts + "; read back the same" + (" ({:s} keeps no {:s})".format(
+            ending[1:], " or ".join(m for m in lost if m == "materials") or "objects apart")
+            if lost else "")
+    return facts + "; read back {:d} meshes, {:d} points, {:d} materials: check it".format(*back)
+
+
+def aif_deliver(path):
+    """Pack the files the scene uses into the .blend, make the paths relative, save it: one
+    file that opens anywhere. Returns one line with what it holds."""
+    import bpy as _bpy
+    with contextlib.suppress(RuntimeError):
+        _bpy.ops.file.pack_all()
+    _bpy.ops.wm.save_as_mainfile(filepath=path, relative_remap=True)
+    with contextlib.suppress(RuntimeError):
+        _bpy.ops.file.make_paths_relative()
+        _bpy.ops.wm.save_mainfile()
+    packed = sum(1 for data in list(_bpy.data.images) + list(_bpy.data.fonts) +
+                 list(_bpy.data.sounds) if getattr(data, "packed_file", None))
+    return "{:s}: {:d} objects, {:d} files packed, {:.1f} MB".format(
+        path, len(_bpy.data.objects), packed, os.path.getsize(path) / 1e6)
 
 
 def aif_inspect(pattern, limit=8):
