@@ -219,10 +219,11 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
       engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video);
       flat_colors: no tone mapping, the colors as chosen
-  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach]   the
+  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]]   the
       frames as DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the
       frames without a file; --estimate: how long it would take, from one small frame;
-      --detach: in a second Blender, the scene as it is now, this one stays free
+      --detach N: in N more Blenders (1), the scene as it is now, each every Nth frame;
+      this one stays free
   jobs [--cancel ID]   renders in the background: frames done, time a frame, time left
   wait [ID] [--timeout 100]   until the jobs are done, at most so long; says how far they are
   video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an

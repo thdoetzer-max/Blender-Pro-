@@ -1105,8 +1105,8 @@ def build_parser():
                         help="only the frames without a file, to go on after a stop")
     render.add_argument("--estimate", action="store_true",
                         help="how long it would take, from one small frame; renders nothing")
-    render.add_argument("--detach", action="store_true",
-                        help="in a second Blender in the background: jobs, wait")
+    render.add_argument("--detach", nargs="?", const=1, type=positive, metavar="N",
+                        help="in N Blenders in the background (1), each every Nth frame")
 
     jobs = commands.add_parser("jobs", help="renders in the background")
     jobs.add_argument("--cancel", metavar="ID")
@@ -1390,6 +1390,9 @@ try:
         with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
             exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
     scene = bpy.context.scene
+    if JOB.get("threads"):
+        scene.render.threads_mode = 'FIXED'
+        scene.render.threads = JOB["threads"]
     began = time.time()
     with kit["_png"](scene.render.image_settings):
         for frame in JOB["frames"]:
@@ -1426,28 +1429,45 @@ def detach_render(args, blender, out):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     number = 1 + max([int(m.group(1)) for m in (re.match(r"render-(\d+)\.json$", n)
                                                  for n in os.listdir(folder)) if m] or [0])
-    job_id = "render-{:d}".format(number)
     directory = os.path.abspath(args.directory)
     os.makedirs(directory, exist_ok=True)
-    blend = os.path.join(folder, job_id + ".blend")
+    first = os.path.join(folder, "render-{:d}.blend".format(number))
     frames = blender.run("result = _aif['aif_detach']({!r}, {!r}, {!r}, {!r}, {:d}, {!r})".format(
-        directory, blend, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
-    job = dict(id=job_id, frames=frames, directory=directory, shown=args.directory, blend=blend,
-               state=os.path.join(folder, job_id + ".json"), here=HERE, started=time.time())
-    script = os.path.join(folder, job_id + ".py")
-    with open(script, "w", encoding="utf-8") as fh:
-        fh.write(JOB_SCRIPT.format(job=json.dumps(job)))
-    with open(job["state"], "w", encoding="utf-8") as fh:
-        json.dump(dict(id=job_id, state="starting", done=0, total=len(frames),
-                       directory=args.directory, started=job["started"]), fh)
-    command = [executable, script] if blender.session.get("module") else \
-        [executable, "-b", "--factory-startup", "--python", script]
-    process, _output = launch(command, folder)
-    # In a file of its own: the job writes its state file meanwhile.
-    with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
-        fh.write(str(process.pid))
-    out("{:s}: {:d} frames to {:s} in the background; jobs, wait".format(
-        job_id, len(frames), args.directory))
+        directory, first, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
+    parts = max(1, min(args.detach, len(frames)))
+    # Threads shared out: N Blenders that each take every core would only wait for each other.
+    threads = max(1, (os.cpu_count() or 1) // parts) if parts > 1 else 0
+    names = []
+    for part in range(parts):
+        job_id = "render-{:d}".format(number + part)
+        blend = os.path.join(folder, job_id + ".blend")
+        if blend != first:
+            # A copy each: a job removes its copy when it ends, while others may still load.
+            shutil.copyfile(first, blend)
+        # Every Nth frame, so each part has some of the start and of the end of the film.
+        mine = frames[part::parts]
+        job = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
+                   blend=blend, state=os.path.join(folder, job_id + ".json"), here=HERE,
+                   started=time.time(), threads=threads)
+        script = os.path.join(folder, job_id + ".py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(JOB_SCRIPT.format(job=json.dumps(job)))
+        with open(job["state"], "w", encoding="utf-8") as fh:
+            json.dump(dict(id=job_id, state="starting", done=0, total=len(mine),
+                           directory=args.directory, started=job["started"]), fh)
+        command = [executable, script] if blender.session.get("module") else \
+            [executable, "-b", "--factory-startup", "--python", script]
+        process, _output = launch(command, folder)
+        # In a file of its own: the job writes its state file meanwhile.
+        with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
+            fh.write(str(process.pid))
+        names.append(job_id)
+    if parts == 1:
+        out("{:s}: {:d} frames to {:s} in the background; jobs, wait".format(
+            names[0], len(frames), args.directory))
+    else:
+        out("{:s} to {:s}: {:d} frames in {:d} parts to {:s} in the background; jobs, "
+            "wait".format(names[0], names[-1], len(frames), parts, args.directory))
     return 0
 
 
