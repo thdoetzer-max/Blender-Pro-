@@ -1519,6 +1519,7 @@ def _directory_private(directory):
 
 
 def _server_start(state):
+    import sys
     import json
     import os
     import secrets
@@ -1564,6 +1565,10 @@ def _server_start(state):
             "token": state.token,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "blender": bpy.app.version_string,
+            # What runs this Blender, for renders in a second one (render --detach): the Blender
+            # executable, or the Python that has the bpy module.
+            "executable": bpy.app.binary_path or sys.executable,
+            "module": not bpy.app.binary_path,
         }
         # Only readable by the current user, it contains the token.
         path_temp = state.session_path + ".tmp"

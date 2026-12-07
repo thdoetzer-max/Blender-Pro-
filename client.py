@@ -1105,6 +1105,15 @@ def build_parser():
                         help="only the frames without a file, to go on after a stop")
     render.add_argument("--estimate", action="store_true",
                         help="how long it would take, from one small frame; renders nothing")
+    render.add_argument("--detach", action="store_true",
+                        help="in a second Blender in the background: jobs, wait")
+
+    jobs = commands.add_parser("jobs", help="renders in the background")
+    jobs.add_argument("--cancel", metavar="ID")
+
+    wait = commands.add_parser("wait", help="until the background renders are done")
+    wait.add_argument("id", nargs="?")
+    wait.add_argument("--timeout", type=float, default=100.0, metavar="S")
 
     still = commands.add_parser("still", help="one frame at full size, to deliver")
     still.add_argument("file", help=".png .jpg .exr .webp .tif")
@@ -1302,6 +1311,12 @@ def command(args, blender, out, stdin):
             args.name, args.grep, args.full), kit=True)
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
+    elif name == "render" and args.detach:
+        return detach_render(args, blender, out), 0
+    elif name == "jobs":
+        return show_jobs(blender, out, args.cancel), 0
+    elif name == "wait":
+        return wait_jobs(blender, out, args.id, args.timeout), 0
     elif name == "render" and args.estimate:
         seconds, frames = blender.run("result = _aif['aif_estimate']({!r}, {!r}, {:d})".format(
             args.start, args.end, args.every), kit=True, timeout=0)
@@ -1350,6 +1365,176 @@ def command(args, blender, out, stdin):
             out("{:s} {:s}: {:s}".format(level, code, text))
         return (1 if any(level == "E" for level, _code, _text in found) else 0), 0
     return 0, 0
+
+
+# The second Blender of render --detach: opens the copy of the scene, renders frame after frame,
+# writes how far it is after each, stops when its cancel file appears.
+JOB_SCRIPT = r'''
+import json, os, sys, time, traceback
+import bpy
+JOB = json.loads({job!r})
+
+def write(**state):
+    state.update(id=JOB["id"], total=len(JOB["frames"]), pid=os.getpid(),
+                 directory=JOB["shown"], started=JOB["started"])
+    with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(JOB["state"] + ".tmp", JOB["state"])
+
+done = 0
+try:
+    write(state="running", done=0)
+    bpy.ops.wm.open_mainfile(filepath=JOB["blend"])
+    kit = {{"__name__": "aif_kit"}}
+    for name in ("kit.py", "qc.py"):
+        with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
+            exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
+    scene = bpy.context.scene
+    began = time.time()
+    with kit["_png"](scene.render.image_settings):
+        for frame in JOB["frames"]:
+            if os.path.exists(JOB["state"] + ".cancel"):
+                write(state="cancelled", done=done, seconds=time.time() - began)
+                break
+            kit["aif_render_frame"](frame, os.path.join(JOB["directory"], "%04d.png" % frame))
+            done += 1
+            write(state="running", done=done, seconds=time.time() - began)
+        else:
+            write(state="done", done=done, seconds=time.time() - began)
+except BaseException:
+    write(state="failed", done=done, error=traceback.format_exc().strip().split("\n")[-1])
+finally:
+    try:
+        os.remove(JOB["blend"])
+    except OSError:
+        pass
+'''
+
+
+def jobs_dir(blender):
+    return os.path.join(session_dir(), "jobs-" + blender.key())
+
+
+def detach_render(args, blender, out):
+    """render --detach: a second Blender renders the scene as it is now. Returns the exit code."""
+    executable = blender.session.get("executable")
+    if not executable:
+        out("This Blender did not say what runs it: start it again with python3 client.py start",
+            sys.stderr)
+        return 1
+    folder = jobs_dir(blender)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    number = 1 + max([int(m.group(1)) for m in (re.match(r"render-(\d+)\.json$", n)
+                                                 for n in os.listdir(folder)) if m] or [0])
+    job_id = "render-{:d}".format(number)
+    directory = os.path.abspath(args.directory)
+    os.makedirs(directory, exist_ok=True)
+    blend = os.path.join(folder, job_id + ".blend")
+    frames = blender.run("result = _aif['aif_detach']({!r}, {!r}, {!r}, {!r}, {:d}, {!r})".format(
+        directory, blend, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
+    job = dict(id=job_id, frames=frames, directory=directory, shown=args.directory, blend=blend,
+               state=os.path.join(folder, job_id + ".json"), here=HERE, started=time.time())
+    script = os.path.join(folder, job_id + ".py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(JOB_SCRIPT.format(job=json.dumps(job)))
+    with open(job["state"], "w", encoding="utf-8") as fh:
+        json.dump(dict(id=job_id, state="starting", done=0, total=len(frames),
+                       directory=args.directory, started=job["started"]), fh)
+    command = [executable, script] if blender.session.get("module") else \
+        [executable, "-b", "--factory-startup", "--python", script]
+    process, _output = launch(command, folder)
+    # In a file of its own: the job writes its state file meanwhile.
+    with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
+        fh.write(str(process.pid))
+    out("{:s}: {:d} frames to {:s} in the background; jobs, wait".format(
+        job_id, len(frames), args.directory))
+    return 0
+
+
+def job_states(blender):
+    folder = jobs_dir(blender)
+    states = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if re.match(r"render-\d+\.json$", name):
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                    states.append(json.load(fh))
+            except (OSError, ValueError):
+                continue
+    for state in states:
+        if not state.get("pid"):
+            with contextlib.suppress(OSError, ValueError):
+                with open(os.path.join(folder, state["id"] + ".pid"), encoding="utf-8") as fh:
+                    state["pid"] = int(fh.read())
+        # A job whose process ended without saying so has died.
+        if state.get("state") in ("starting", "running") and state.get("pid") and \
+                not pid_alive(state["pid"]):
+            state["state"] = "failed"
+            state.setdefault("error", "the render process ended without finishing")
+    return sorted(states, key=lambda state: int(state["id"].split("-")[1]))
+
+
+def job_line(state):
+    done, total = state.get("done", 0), state.get("total", 0)
+    seconds = state.get("seconds") or 0
+    if state["state"] == "done":
+        return "{:s}: done, {:d} frames in {:s} to {:s}".format(
+            state["id"], done, duration(seconds), state.get("directory", "?"))
+    if state["state"] == "failed":
+        return "{:s}: failed at {:d}/{:d}: {:s}".format(state["id"], done, total,
+                                                       state.get("error", "?"))
+    if state["state"] == "cancelled":
+        return "{:s}: cancelled at {:d}/{:d}".format(state["id"], done, total)
+    line = "{:s}: {:d}/{:d} frames".format(state["id"], done, total)
+    if done:
+        each = seconds / done
+        line += ", {:s} a frame, about {:s} left".format(duration(each),
+                                                         duration(each * (total - done)))
+    return line
+
+
+def show_jobs(blender, out, cancel=None):
+    states = job_states(blender)
+    if cancel is not None:
+        state = next((s for s in states if s["id"] == cancel), None)
+        if state is None:
+            out("No job {:s}, there are: {:s}".format(
+                cancel, " ".join(s["id"] for s in states) or "none"), sys.stderr)
+            return 1
+        if state["state"] in ("starting", "running"):
+            open(os.path.join(jobs_dir(blender), cancel + ".json.cancel"), "w").close()
+            if state.get("pid") and pid_alive(state["pid"]):
+                with contextlib.suppress(OSError):
+                    os.kill(state["pid"], signal.SIGTERM)
+            for _ in range(50):
+                if not state.get("pid") or not pid_alive(state["pid"]):
+                    break
+                time.sleep(0.1)
+            state["state"] = "cancelled"
+            with open(os.path.join(jobs_dir(blender), cancel + ".json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(state, fh)
+        out(job_line(state))
+        return 0
+    out("\n".join(job_line(state) for state in states) or "no jobs")
+    return 0
+
+
+def wait_jobs(blender, out, job_id=None, timeout=100.0):
+    """Until the job (or all) is done, at most `timeout` seconds: under the 120 s an agent's
+    tool waits. Says how far they are."""
+    end = time.monotonic() + timeout
+    while True:
+        states = [s for s in job_states(blender) if job_id is None or s["id"] == job_id]
+        if job_id is not None and not states:
+            out("No job {:s}".format(job_id), sys.stderr)
+            return 1
+        running = [s for s in states if s["state"] in ("starting", "running")]
+        if not running or time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    out("\n".join(job_line(state) for state in states) or "no jobs")
+    return 1 if any(s["state"] == "failed" for s in states) else 0
 
 
 def batch_parts(text):

@@ -33,6 +33,8 @@ else uses it. You see the scene only through the commands below.
   the first that fails). Numbers before pictures: `visible`, `imgstats`, `measure`, `track`.
 - `run` stops code after 100 s (`--timeout S`, 0 = no limit), before your tool gives up at
   120 s. A stopped step leaves Blender usable, the scene as far as the code got.
+- A render longer than your tool waits: `render out/frames --detach`, then `wait` (100 s at
+  most, says how far it is) until done; `jobs` shows them. Meanwhile Blender stays free.
 - A command your tool killed stops its step (a render between frames); the next command says
   `previous step stopped: ...`. Continue a render with `render DIR --missing`.
 - Blender crashed: `start` names the checkpoints to `restore NAME` and its output file.

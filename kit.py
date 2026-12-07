@@ -219,9 +219,12 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
       engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video);
       flat_colors: no tone mapping, the colors as chosen
-  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate]   the frames as
-      DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the frames
-      without a file; --estimate: how long it would take, from one small frame
+  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach]   the
+      frames as DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the
+      frames without a file; --estimate: how long it would take, from one small frame;
+      --detach: in a second Blender, the scene as it is now, this one stays free
+  jobs [--cancel ID]   renders in the background: frames done, time a frame, time left
+  wait [ID] [--timeout 100]   until the jobs are done, at most so long; says how far they are
   video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an
       H.264 video; Q lossless high medium low; FILE: a sound (wav, mp3) underneath
   still FILE [--frame N] [--transparent]   one frame at full size to deliver: .png .jpg .exr
@@ -4369,6 +4372,18 @@ def aif_render(directory, start=None, end=None, every=1, missing=False):
               if not (missing and os.path.exists(path(frame)))]
     _render_frames(frames, path)
     return len(frames)
+
+
+def aif_detach(directory, blend, start=None, end=None, every=1, missing=False):
+    """For render --detach: the scene as it is now saved to blend (a copy, the open file stays),
+    and the frames to render. Returns the list of frames."""
+    scene = bpy.context.scene
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+    frames = [frame for frame in range(start, end + 1, every) if not (
+        missing and os.path.exists(os.path.join(directory, "{:04d}.png".format(frame))))]
+    bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+    return frames
 
 
 def aif_preview(path, count=8, columns=4, width=240):
