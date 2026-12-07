@@ -221,10 +221,10 @@ A texture again into the same input replaces the one before.
   bake()   compute every simulation over the frames and keep it; run again after changes
 Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake() first.
 ## render: settings and output
-  render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO")
-      engine: AUTO (EEVEE on a real GPU, else Cycles: EEVEE on a software GPU takes 3 to 30
-      s a frame), EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even
-      (video); flat_colors: no tone mapping, the colors as chosen
+  render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO",
+      device="CPU")   engine: AUTO (EEVEE on a real GPU, else Cycles: EEVEE on a software GPU
+      takes 3 to 30 s a frame), EEVEE, CYCLES (denoised) or WORKBENCH; device GPU: Cycles
+      on the GPU or an error; sizes rounded up to even (video); flat_colors: no tone mapping
   render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]]   the
       frames as DIR/0001.png ...; --every N: every Nth only, a quick look; --missing: the
       frames without a file; --estimate: how long it would take, from one small frame;
@@ -1115,16 +1115,29 @@ def _engine(scene, engine, samples):
     else:
         raise RuntimeError("this Blender has no " + name.title())
     if name == "CYCLES":
-        # A GPU can not be counted on in a headless Blender.
+        # A GPU can not be counted on in a headless Blender: render_setup(device="GPU").
         scene.cycles.device = 'CPU'
         scene.cycles.samples = samples
         import _cycles
         scene.cycles.use_denoising = bool(getattr(_cycles, "with_openimagedenoise", False))
 
 
-def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO"):
+def _device(scene, device):
+    """Cycles on the CPU or the GPU (OptiX, CUDA, HIP, Metal, oneAPI: the best there is)."""
+    kind = str(device).upper()
+    if kind not in ("CPU", "GPU"):
+        raise ValueError("no device {!r}, use CPU or GPU".format(device))
+    if kind == "GPU" and use_gpu() == "CPU":
+        raise RuntimeError("no GPU for Cycles in this Blender (doctor lists its devices): "
+                           "render_setup(..., device=\"CPU\")")
+    scene.cycles.device = kind
+
+
+def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO",
+                 device="CPU"):
     scene = bpy.context.scene
     _engine(scene, engine, samples)
+    _device(scene, device)
     # Even: H.264 takes no odd width or height, and the frames are rendered before the video.
     scene.render.resolution_x = 2 * math.ceil(width / 2)
     scene.render.resolution_y = 2 * math.ceil(height / 2)

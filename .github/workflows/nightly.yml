@@ -1,0 +1,59 @@
+# Every test against Blender's daily builds: the next version (alpha) and the newest stable
+# branch, as the Blender program rather than the bpy module; and on ARM Linux. What the next
+# Blender changes shows here first. Not on every push: a daily build changes every day, red here
+# means Blender moved, not that a commit broke something. tests/daily_build.py takes the build.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main, "ccr-*", "claude/**"]
+    paths: [".github/workflows/nightly.yml", "tests/daily_build.py"]
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  daily:
+    name: daily ${{ matrix.cycle }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, arch: x86_64, cycle: any}
+          - {os: ubuntu-latest, arch: x86_64, cycle: stable}
+          - {os: ubuntu-24.04-arm, arch: arm64, cycle: any}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Libraries Blender loads
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libx11-6 libxrender1 libxxf86vm1 \
+            libxfixes3 libxi6 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libglx-mesa0 \
+            libgl1-mesa-dri libgomp1
+      - name: The newest daily build
+        id: build
+        run: python tests/daily_build.py --arch ${{ matrix.arch }} --cycle ${{ matrix.cycle }} --dir "$RUNNER_TEMP/blender" >> "$GITHUB_OUTPUT"
+      - name: doctor
+        if: steps.build.outputs.blender != ''
+        continue-on-error: true
+        run: python client.py doctor --blender "${{ steps.build.outputs.blender }}"
+      - name: tests (Blender ${{ steps.build.outputs.version }})
+        if: steps.build.outputs.blender != ''
+        run: python -u tests/run_all.py "${{ steps.build.outputs.blender }}"
+        env:
+          PYTHONIOENCODING: utf-8
+      - name: Pictures of failed visual tests
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: failed-daily-${{ matrix.cycle }}-${{ matrix.arch }}
+          path: tests/refs/failed/

@@ -48,7 +48,7 @@ def test_wheel(base, blender):
         names = set(archive.namelist())
         entry = [archive.read(n).decode() for n in names if n.endswith("entry_points.txt")]
     package = {"blender_ai_first/" + n for n in ("clientlib.py", "server.py", "kit.py", "qc.py",
-                                                 "noui.py", "CLAUDE.md",
+                                                 "CLAUDE.md",
                                                  ".claude/settings.json")}
     check("it holds the code side by side, CLAUDE.md and the settings, no tests",
           package <= names and not any("/tests/" in n or n.startswith("tests/") for n in names),

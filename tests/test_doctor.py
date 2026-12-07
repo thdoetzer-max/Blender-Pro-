@@ -95,6 +95,19 @@ def test_lines():
     check("cycles: its GPU devices, no denoiser",
           cycles["cycles"] == ("ok", "CPU with 8 cores, no denoiser; GPU: OPTIX NVIDIA GeForce "
                                      "RTX 4070"), str(cycles["cycles"]))
+    rendered = levels(facts(info=dict(devices=["OPTIX NVIDIA GeForce RTX 4070"]),
+                            probe=dict(cycles_gpu=dict(kind="OPTIX NVIDIA GeForce RTX 4070",
+                                                       seconds=0.41))))["cycles"]
+    broken = levels(facts(info=dict(devices=["CUDA NVIDIA GeForce GTX 680"]),
+                          probe=dict(cycles_gpu=dict(kind="CUDA NVIDIA GeForce GTX 680",
+                                                     error="RuntimeError: CUDA error: no kernel "
+                                                           "image is available"))))["cycles"]
+    check("a GPU of Cycles that renders its test frame: ok, the time, device GPU",
+          rendered[0] == "ok" and rendered[1].endswith('(renders, 0.41 s: render_setup(..., '
+                                                       'device="GPU"))'), str(rendered))
+    check("one that does not: W cycles with the error, device CPU",
+          broken[0] == "W" and "no kernel image" in broken[1] and 'device="CPU"' in broken[1],
+          str(broken))
     soft = levels(facts(probe=dict(gpu=dict(backend="OPENGL", renderer="llvmpipe (LLVM 20)",
                                             device="SOFTWARE"))))["gpu"]
     check("a software GPU: W, EEVEE slow, what renders faster",
@@ -373,7 +386,7 @@ def test_crash_hint():
 
 def test_help():
     code, text = cli("help", "doctor")
-    check("help doctor: the entry", code == 0 and text.startswith("doctor [--blender PATH]   "),
+    check("help doctor: the entry", code == 0 and text.startswith("doctor [--blender PATH] [--fix]   "),
           text[:120])
     code, text = cli("help")
     check("help: doctor among the commands", " doctor" in text.split("More:")[0], text[-400:])

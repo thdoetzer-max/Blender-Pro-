@@ -32,7 +32,7 @@ from harness import ROOT, check, finish  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 # What the agent gets of this folder: the files CLAUDE.md names and the settings of the project.
-SHIPPED = ("CLAUDE.md", "client.py", "clientlib.py", "server.py", "kit.py", "qc.py", "noui.py")
+SHIPPED = ("CLAUDE.md", "client.py", "clientlib.py", "server.py", "kit.py", "qc.py")
 SETTINGS = os.path.join(ROOT, ".claude", "settings.json")
 NEW = 'bpy.ops.wm.read_homefile(use_factory_startup=True)'
 CHAIR = ('clear(1)\n'

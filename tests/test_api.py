@@ -289,7 +289,9 @@ def test_reload():
     alive = cli("ping")[0] == 0
     check("api after a file was read: find and a type with pointers of add-ons, Blender lives",
           alive and code == 0 and code_wm == 0 and "AssetMetaData.tags: AssetTag[]" in lines and
-          not starting(lines_wm, "addon_tags"), "alive %s; %s" % (alive, short(lines)))
+          # The extensions add-on defines it; its type is named, not read from the freed one.
+          all(": " in line for line in lines_wm if line.startswith("addon_tags")),
+          "alive %s; %s" % (alive, short(lines)))
     code, lines = api("Scene.cycles", "--grep", "samples")
     check("a pointer an add-on defined leads to its type: Scene.cycles",
           code == 0 and lines[0].startswith("Scene.cycles -> CyclesRenderSettings") and

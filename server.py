@@ -2100,7 +2100,6 @@ def serve():
     print("AI-first: channel on 127.0.0.1:{:d}, session file {:s}".format(
         state.port, state.session_path,
     ), flush=True)
-    _noui()
     _undo_watch()
     _quiet_install()
     job = None
@@ -2141,24 +2140,6 @@ def _undo_watch():
 
     if "undo_stack" not in bpy.types.WindowManager.bl_rna.properties:
         bpy.app.handlers.load_post.append(undo_loaded)
-
-
-def _noui():
-    """
-    Remove Blender's user interface, nobody sees it here (noui.py, next to this file).
-    """
-    import os
-    import sys
-
-    try:
-        directory = os.path.dirname(os.path.abspath(__file__))
-        if directory not in sys.path:
-            sys.path.append(directory)
-        import noui
-        noui.strip()
-    except Exception as ex:
-        # The channel works with the interface too.
-        print("AI-first: the user interface stays:", ex, flush=True)
 
 
 if __name__ == "__main__":

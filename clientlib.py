@@ -2095,6 +2095,9 @@ try:
     if JOB.get("threads"):
         scene.render.threads_mode = 'FIXED'
         scene.render.threads = JOB["threads"]
+    if scene.render.engine == 'CYCLES' and scene.cycles.device == 'GPU':
+        # The GPU is a preference of Blender, not saved in the file: chosen again here.
+        kit["use_gpu"]()
     began = time.time()
     with kit["_png"](scene.render.image_settings):
         for frame in JOB["frames"]:
@@ -2338,20 +2341,39 @@ try:
                         renderer=gpu.platform.renderer_get(),
                         device=gpu.platform.device_type_get(),
                         seconds=round(time.time() - began, 2)))
+    drawing = True
 except Exception as ex:
     say("AIF-GPU", dict(error="{}: {}".format(type(ex).__name__, ex)))
-    raise SystemExit(0)
+    drawing = False
 
 # Drawing too: a GPU context can open and its shaders still end Blender (Mesa 26 on Windows).
-began = time.time()
-try:
+if drawing:
+    began = time.time()
+    try:
+        scene = bpy.context.scene
+        scene.render.engine = "BLENDER_WORKBENCH"
+        scene.render.resolution_x = scene.render.resolution_y = 8
+        bpy.ops.render.render()
+        say("AIF-DRAW", dict(seconds=round(time.time() - began, 2)))
+    except Exception as ex:
+        say("AIF-DRAW", dict(error="{}: {}".format(type(ex).__name__, ex)))
+
+# A GPU of Cycles renders a small frame: listed is not the same as working (drivers).
+if facts.get("devices"):
     scene = bpy.context.scene
-    scene.render.engine = "BLENDER_WORKBENCH"
-    scene.render.resolution_x = scene.render.resolution_y = 8
-    bpy.ops.render.render()
-    say("AIF-DRAW", dict(seconds=round(time.time() - began, 2)))
-except Exception as ex:
-    say("AIF-DRAW", dict(error="{}: {}".format(type(ex).__name__, ex)))
+    scene.render.engine = "CYCLES"
+    scene.render.resolution_x = scene.render.resolution_y = 32
+    scene.cycles.samples = 4
+    scene.cycles.device = "GPU"
+    found = kit["use_gpu"]() if "use_gpu" in kit else "CPU"
+    began = time.time()
+    try:
+        if found == "CPU":
+            raise RuntimeError("use_gpu() found none")
+        bpy.ops.render.render()
+        say("AIF-CYCLES", dict(kind=found, seconds=round(time.time() - began, 2)))
+    except Exception as ex:
+        say("AIF-CYCLES", dict(kind=found, error="{}: {}".format(type(ex).__name__, ex)))
 '''
 
 
@@ -2376,7 +2398,8 @@ def probe_blender(executable, module):
             return dict(error=ex.strerror or str(ex))
     facts, rest = dict(code=code), []
     for line in text.decode("utf-8", "replace").splitlines():
-        for tag, key in (("AIF-DOCTOR ", "blender"), ("AIF-GPU ", "gpu"), ("AIF-DRAW ", "draw")):
+        for tag, key in (("AIF-DOCTOR ", "blender"), ("AIF-GPU ", "gpu"), ("AIF-DRAW ", "draw"),
+                         ("AIF-CYCLES ", "cycles_gpu")):
             if line.startswith(tag):
                 with contextlib.suppress(ValueError):
                     facts[key] = json.loads(line[len(tag):])
@@ -2676,13 +2699,20 @@ def probe_lines(executable, probe, cores, gpu_off=None):
     if notes:
         lines.append(("W", "versions", "for your code in Blender {:s}: {:s}".format(
             info.get("version", "?"), "; ".join(notes))))
+    rendered = probe.get("cycles_gpu") or {}
     if info.get("cycles"):
         lines.append(("W", "cycles", "devices not known: " + info["cycles"]))
+    elif rendered.get("error"):
+        lines.append(("W", "cycles", "CPU with {:d} cores; the GPU {:s} does not render ({:s}): "
+                      "render_setup(..., device=\"CPU\"), and see to its driver".format(
+                          cores, ", ".join(info.get("devices") or []), rendered["error"])))
     else:
         devices = info.get("devices") or []
-        lines.append(("ok", "cycles", "CPU with {:d} cores{:s}; {:s}".format(
+        lines.append(("ok", "cycles", "CPU with {:d} cores{:s}; {:s}{:s}".format(
             cores, ", OpenImageDenoise" if info.get("oidn") else ", no denoiser",
-            "GPU: " + ", ".join(devices) if devices else "no GPU device")))
+            "GPU: " + ", ".join(devices) if devices else "no GPU device",
+            " (renders, {:g} s: render_setup(..., device=\"GPU\"))".format(rendered["seconds"])
+            if "seconds" in rendered else "")))
     gpu = probe.get("gpu")
     kind, why = gpu_trouble(probe)
     if kind == "context":

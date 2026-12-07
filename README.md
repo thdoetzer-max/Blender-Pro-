@@ -14,7 +14,8 @@ python3 client.py stop
 ```
 
 Mit Claude Code: in diesem Ordner `claude` starten. `CLAUDE.md` sagt der KI, wie sie arbeitet,
-`.claude/settings.json` erlaubt ihr `python3 client.py` ohne Rückfrage.
+`.claude/settings.json` erlaubt ihr `python3 client.py` ohne Rückfrage. Der Client braucht
+Python 3.8 oder neuer (ein älteres sagt das in einer Zeile); Blender bringt sein eigenes mit.
 
 Als Paket, Blender als bpy-Modul samt FFmpeg dabei, und ein Arbeitsordner für die KI:
 
@@ -45,7 +46,6 @@ Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
 | `server.py` | der Kanal in Blender (`blender -b --python server.py` oder `python3 server.py` mit `bpy`) |
 | `kit.py` | Hilfsfunktionen, die der Client einmal in Blender lädt |
 | `qc.py` | Qualitätsprüfung für Szene, Bilder und Video |
-| `noui.py` | entfernt beim Start Blenders Oberfläche, die headless niemand sieht |
 | `ROADMAP.md` | was in welcher Welle dazukam |
 | `pyproject.toml`, `Dockerfile` | Paket und Container |
 | `CLAUDE.md`, `.claude/settings.json` | Anweisungen und Rechte für Claude Code |
@@ -83,10 +83,14 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
   Wer das Token hat, führt beliebigen Code als dieser Benutzer aus.
 - Lange C-Aufrufe (Rendern, Backen) lassen sich vom Timeout nicht unterbrechen.
 - Die Qualitätsprüfung findet kaputte Bilder, keine hässlichen.
-- Windows und macOS laufen in der CI (`.github/workflows/tests.yml`, GitHub Actions, bpy 5.3).
-  Ein Windows-Rechner ohne GPU hat kein OpenGL 4.3: EEVEE, Workbench, `look` und `sheet`
-  brauchen dort Mesa llvmpipe (`opengl32.dll` und `libgallium_wgl.dll` neben `python.exe` bzw.
-  `blender.exe`), `doctor` meldet das als `E gpu`. SIGTERM, SIGPIPE und Ordnerrechte gibt es
+- Windows und macOS laufen in der CI (`.github/workflows/tests.yml`, GitHub Actions, bpy 5.3),
+  jede Nacht auch die Daily Builds von Blender (nächste Version, neueste stabile, x86_64 und
+  ARM-Linux: `.github/workflows/nightly.yml`). Ein Windows-Rechner ohne GPU hat kein OpenGL
+  4.3; Mesa (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll` neben `python.exe` bzw.
+  `blender.exe`, `GALLIUM_DRIVER=d3d12`) zeichnet dort auf der CPU. Mesas llvmpipe (LLVM 22)
+  lässt Blender dort bei EEVEE und Workbench abstürzen: `doctor` meldet das als `E gpu`,
+  `doctor --fix` merkt es sich, dann rendert Cycles an ihrer Stelle (ebenso `start --no-gpu`
+  und jedes Blender ohne GPU-Kontext). SIGTERM, SIGPIPE und Ordnerrechte gibt es
   unter Windows nicht, ihre Tests laufen dort nicht. Nicht getestet: Blender 4.x als Programm
   statt als bpy-Modul. `doctor` warnt bei einer ungetesteten Version.
 - Blender 4.2 bis 4.5 stürzen ab, wenn ein zweiter Python-Thread läuft, während Operatoren

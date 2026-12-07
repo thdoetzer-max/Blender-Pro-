@@ -40,7 +40,7 @@ def main():
           not public & modules, ", ".join(sorted(public & modules)))
     tests = sorted("tests/" + name for name in os.listdir(os.path.join(ROOT, "tests"))
                    if name.endswith(".py"))
-    for name in ["client.py", "clientlib.py", "server.py", "kit.py", "qc.py", "noui.py"] + tests:
+    for name in ["client.py", "clientlib.py", "server.py", "kit.py", "qc.py"] + tests:
         with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
             source = fh.read()
         try:
@@ -57,7 +57,30 @@ def main():
           "not run: %s, missing: %s" % (sorted(files - set(run_all.TESTS)),
                                         sorted(set(run_all.TESTS) - files)))
     test_python()
+    test_daily_build()
     return finish()
+
+
+def test_daily_build():
+    """The nightly CI takes the newest daily build for Linux and the architecture."""
+    import daily_build
+
+    def build(version, arch="x86_64", cycle="alpha", mtime=1, platform="linux", end=".tar.xz"):
+        return dict(version=version, architecture=arch, release_cycle=cycle, file_mtime=mtime,
+                    platform=platform, file_name="blender-{}-{}{}".format(version, arch, end))
+
+    builds = [build("5.3.1", cycle="stable"), build("5.4.0", mtime=1), build("5.4.0", mtime=5),
+              build("5.10.0", platform="windows"), build("5.4.0", end=".tar.xz.sha256", mtime=9),
+              build("5.3.2", arch="aarch64", cycle="candidate")]
+    newest = daily_build.pick(builds, "x86_64")
+    check("daily_build: the highest version for Linux x86_64, of it the newest file",
+          newest is builds[2], str(newest))
+    check("--cycle stable: the newest stable one; arm64 finds aarch64; none: None",
+          daily_build.pick(builds, "x86_64", "stable") is builds[0] and
+          daily_build.pick(builds, "arm64") is builds[5] and
+          daily_build.pick(builds, "arm64", "stable") is None)
+    check("5.10 is newer than 5.4", daily_build.version_of(dict(version="5.10.0")) >
+          daily_build.version_of(dict(version="5.4.0")))
 
 
 def test_python():

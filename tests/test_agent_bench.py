@@ -159,7 +159,7 @@ def main():
         check("the folder of the agent holds CLAUDE.md, client.py and its files, the settings; "
               "no tests, no out/ as in a fresh clone",
               calls and {"CLAUDE.md", "client.py", "clientlib.py", "kit.py", "qc.py", "server.py",
-                         "noui.py", ".claude"} <= set(calls[0]["files"]) and
+                         ".claude"} <= set(calls[0]["files"]) and
               "tests" not in calls[0]["files"] and "out" not in calls[0]["files"] and
               calls[0]["claude"] == ["settings.json"],
               str(calls[:1]))
