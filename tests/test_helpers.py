@@ -26,7 +26,7 @@ DATA = ('result = {kind: sorted(d.name for d in getattr(bpy.data, kind)) for kin
 
 def get(code):
     """The result of the code, or "ERROR: ..." with what went wrong."""
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         return "ERROR: " + text.strip().replace("\n", " | ")
     try:
@@ -37,7 +37,7 @@ def get(code):
 
 def error(code):
     """What the agent reads when the code fails: (exit code, text)."""
-    return cli("run", "-c", code)
+    return cli("run", "--quiet", "-c", code)
 
 
 def close(a, b, tolerance=1e-3):

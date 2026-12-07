@@ -120,7 +120,7 @@ def cli(*argv, stdin=None):
 
 
 def run(code, _what=""):
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         raise RuntimeError(text)
     return text
@@ -157,7 +157,7 @@ def test_client(directory):
                                      r"ValueError: no kind 'teapot', kinds: [a-z ]+\n", text),
           text.strip().replace("\n", " | "))
     run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_summary = 7")
-    code, text = cli("run", "-c",
+    code, text = cli("run", "--quiet", "-c",
                      "result = toon('Shadow Test', '#ffffff', '#000000').name")
     check("variables of the agent named like helpers do not break the other helpers",
           code == 0 and text == '"Shadow Test"\n', text.strip())
@@ -170,7 +170,7 @@ def test_client(directory):
           text.strip().replace("\n", " | "))
     run("for name in ('col', 'key', 'material', 'camera', 'flat', 'aif_summary'):\n"
         "    globals()[name] = _aif[name]")
-    code, text = cli("run", "-c",
+    code, text = cli("run", "--quiet", "-c",
                      "result = flat('Back', '#ffffff').name")
     check("and it can get the helper back", code == 0 and text == '"Back"\n', text.strip())
     code, text = cli("save", "quiet.blend")

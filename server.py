@@ -39,6 +39,12 @@ Code that runs longer than ``"timeout"`` seconds is stopped with an error, so a 
 not cost the scene (no limit when it is missing or 0). With ``"kit": VERSION`` the code runs only
 when the helper kit of client.py is loaded in that version, else the error is ``KIT_MISSING``.
 
+``"step": true`` makes the code a step of the agent (``client.py run``): Blender's own undo
+history keeps the scene after it, so ``_aif["_undo"](N)`` (``client.py undo N``) can go back.
+``"changes"`` of the answer says in one line what it added, removed and moved, unless
+``"quiet"``. With ``"atomic"`` a step that fails or is stopped leaves the scene as it was before
+it, ``"rollback"`` of the answer says so.
+
 A client that hangs up before its answer (killed by the time limit of the agent's tool, say) has its
 code stopped like a timeout, or not run at all while it still waits: nobody reads that answer, and
 the next request must not wait behind it. The next answer has a ``"note"`` that says so.
@@ -66,10 +72,20 @@ RESULT_SIZE_MAX = 100000
 CODE_NAME = "<ai-first>"
 # The answer to code that needs the helper kit when it is not loaded, client.py loads it then.
 KIT_MISSING = "aif-kit-missing"
+# Undo steps Blender keeps, two per step of the agent (before and after it): about 50 steps that
+# `undo` can go back, queries included. Blender shares the data a step did not change with the
+# steps before: an undo step that changed nothing costs about 0.1 MB in a scene of 2000 objects.
+UNDO_STEPS = 100
+# The name of an undo step that keeps the scene after a step of the agent, then its number.
+# `undo` counts only these, Blender's own and the other ones of server.py are passed over.
+UNDO_STEP = "aif step "
+# Names in the line on what a step changed, more are counted.
+CHANGES_NAMES_MAX = 4
 
 
 class _State:
     __slots__ = (
+        "clean",
         "closed",
         "home",
         "jobs",
@@ -77,6 +93,7 @@ class _State:
         "namespace",
         "note",
         "port",
+        "pushes",
         "quit",
         "running",
         "session_path",
@@ -90,6 +107,9 @@ class _State:
         import threading
         import time
 
+        # The undo step after the last step of the agent while nothing else ran since: the scene
+        # is still that one, `undo` starts from it. None once code ran that is no step.
+        self.clean = None
         # Set when the channel is closed, requests are not accepted anymore.
         self.closed = False
         # The directory Blender started in. Requests without "cwd" run there.
@@ -101,6 +121,8 @@ class _State:
         # One line for the next answer: the step before was stopped, its client had left.
         self.note = ""
         self.port = 0
+        # Undo steps pushed so far, each is named after its number.
+        self.pushes = 0
         # Set by a quit request or SIGTERM, Blender ends once the answer is sent.
         self.quit = False
         # The job that runs on the main thread now, None in between.
@@ -476,6 +498,8 @@ def _namespace_prepare(namespace):
     kit = namespace.get("_aif")
     if isinstance(kit, dict):
         kit["_cancelled"] = _cancelled
+        # For `client.py undo`, it needs the variables of the agent and the undo history.
+        kit["_undo"] = _undo
 
 
 def _namespace_reset(namespace):
@@ -517,7 +541,13 @@ def _code_run(request):
     if error:
         return {"ok": False, "error": error}
     try:
-        return _code_answer(code, namespace, timeout)
+        if request.get("step"):
+            return _step(code, namespace, timeout, request)
+        try:
+            return _code_answer(code, namespace, timeout)
+        finally:
+            # It may have changed the scene: `undo` keeps it before it goes back.
+            _state.clean = None
     finally:
         _directory_leave()
 
@@ -613,6 +643,330 @@ def _result_value(namespace, value):
         # What an operator returns when it did its work: nothing to say.
         return None
     return value
+
+
+# -----------------------------------------------------------------------------
+# Steps of the agent: undo, rollback, what a step changed (main thread)
+#
+# Blender's own undo works headless: an undo step keeps the scene in memory, sharing the data
+# that did not change with the step before. Measured with the bpy module of Blender 5.3: a push
+# takes 0.5 ms in the start scene, 10 ms with 2000 objects; going back one step 3 ms and 100 to
+# 200 ms. A copy of the file per step (save_as_mainfile) would take 25 ms to write and 340 ms to
+# open with 2000 objects, so Blender's undo it is.
+
+def _undo_history():
+    """Blender's undo history, None while it is empty: at the start, after a file was loaded."""
+    stack = bpy.context.window_manager.undo_stack
+    return stack if stack is not None and len(stack.steps) else None
+
+
+def _undo_push(step=False):
+    """
+    Keep the scene as it is now in Blender's undo history, ``step``: after a step of the agent.
+    Returns the name of that undo step, None when Blender can not, without a window.
+    """
+    edit = bpy.context.preferences.edit
+    if edit.undo_steps != UNDO_STEPS:
+        # Blender keeps 32, the queries of the agent are steps too. Again after the agent's code
+        # reset the preferences.
+        edit.undo_steps = UNDO_STEPS
+    _state.pushes += 1
+    name = "{:s}{:d}".format(UNDO_STEP if step else "aif ", _state.pushes)
+    try:
+        with bpy.context.temp_override(**_context_override()):
+            bpy.ops.ed.undo_push(message=name)
+    except (RuntimeError, TypeError):
+        return None
+    return name
+
+
+def _step(code, namespace, timeout, request):
+    """
+    Run a step of the agent (``client.py run``), then keep the scene after it in the undo
+    history, also after an error: `_undo` can take it back. An "atomic" step that fails or is
+    stopped is taken back at once. The answer says in "changes" what the step changed.
+    """
+    import sys
+
+    atomic = bool(request.get("atomic"))
+    mark = before = None
+    try:
+        # The scene before the step: an atomic step that fails goes back to it. Blender writes
+        # into an undo step which data changed since the one before (an undo too, a command that
+        # is no step, the step before) and forgets it then. So the one after the step differs
+        # from this one only in what the step did: `undo` sees exactly whether it changed
+        # something. So it is needed right after a step too: two undo steps per step, 1 ms in
+        # all, 20 ms with 2000 objects.
+        # Set again after the step. Not after a rollback: going back leaves marks of its own.
+        _state.clean = None
+        mark = _undo_push()
+        before = _snapshot()
+    except Exception as ex:
+        # Never a reason not to run the step.
+        print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
+    response = _code_answer(code, namespace, timeout)
+    if _state.quit:
+        # SIGTERM stopped it, Blender ends now.
+        return response
+    try:
+        if atomic and not response["ok"]:
+            response["rollback"] = _rollback(mark, namespace)
+            job = _state.running
+            if job is not None and job["left"] is not None and _state.note:
+                # Its client left, the next answer says what became of the step.
+                _state.note += " " + response["rollback"]
+            if response["rollback"].startswith("(rolled back"):
+                return response
+        _state.clean = _undo_push(step=True)
+        if before is not None and not request.get("quiet"):
+            changes = _changes(before, _snapshot())
+            if changes:
+                response["changes"] = changes
+    except Exception as ex:
+        print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
+    return response
+
+
+def _undo_clean():
+    """The name of the undo step the scene still is, after a step of the agent; else None."""
+    stack = _undo_history()
+    if _state.clean is None or stack is None or stack.active is None:
+        return None
+    return _state.clean if stack.active.name == _state.clean else None
+
+
+def _rollback(mark, namespace):
+    """
+    Back to the undo step ``mark``: the scene before an atomic step that failed. Returns the line
+    for the agent, in parentheses.
+    """
+    stack = _undo_history()
+    if mark is None:
+        return "(not rolled back: Blender has no undo history here)"
+    if stack is None or not any(step.name == mark for step in stack.steps):
+        return "(not rolled back: the step loaded a file)"
+    paths = _paths(namespace)
+    # The scene the step left: Blender goes back from an undo step to the one before.
+    _undo_push()
+    try:
+        with bpy.context.temp_override(**_context_override()):
+            for _step_back in range(len(stack.steps)):
+                stack = bpy.context.window_manager.undo_stack
+                if stack.active is None or stack.active.name == mark:
+                    break
+                bpy.ops.ed.undo()
+    except RuntimeError as ex:
+        return "(not rolled back: {!s})".format(ex).replace("\n", " ")
+    finally:
+        gone = _repoint(namespace, paths)
+    return "(rolled back{:s})".format(
+        "; variables now invalid: " + ", ".join(gone) if gone else "")
+
+
+def _undo(count=1):
+    """
+    ``client.py undo N``: back N steps of the agent that changed the scene. Steps that changed
+    nothing, as queries, are passed over: going back over one, Blender reloads no data-block,
+    so references to all of them stay valid. Over a change it reloads those that changed. The
+    other undo steps in between (`_step`) are passed over too.
+    Returns [steps taken back, the line for the agent].
+    """
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("undo takes a whole number of 1 or more, not {!r}".format(count))
+    namespace = _state.namespace
+    nothing = "Nothing to undo: the history starts when Blender starts or loads a file"
+    if _undo_history() is None:
+        return [0, nothing]
+    before = _snapshot()
+    paths = _paths(namespace)
+    if not _undo_clean():
+        # The scene as it is now, with what commands that are no step changed since the last
+        # step. Going back from it takes those back, that does not count.
+        _undo_push()
+    undone = 0
+    with bpy.context.temp_override(**_context_override()):
+        for _step_back in range(UNDO_STEPS + 2):
+            stack = bpy.context.window_manager.undo_stack
+            if undone == count or stack is None or stack.active_index < 1:
+                break
+            step = stack.active.name.startswith(UNDO_STEP)
+            # A step in edit mode keeps the mesh being edited, no data-block: a change.
+            edit = stack.active.type != 'GLOBAL_UNDO'
+            ids = _ids() if step else ()
+            try:
+                bpy.ops.ed.undo()
+            except RuntimeError:
+                break
+            if step and (edit or _reloaded(ids)):
+                undone += 1
+    gone = _repoint(namespace, paths)
+    if not undone:
+        return [0, nothing]
+    changes = _changes(before, _snapshot())
+    return [undone, "undid {:s} step{:s}{:s}{:s}{:s}".format(
+        "{:d} of {:d}".format(undone, count) if undone < count else str(undone),
+        "s" if count > 1 else "", ", no more history" if undone < count else "",
+        ": " + changes if changes else "",
+        "; variables now invalid: " + ", ".join(gone) if gone else "",
+    )]
+
+
+def _ids():
+    """All data-blocks of the file."""
+    return [
+        item
+        for prop in bpy.types.BlendData.bl_rna.properties if prop.type == 'COLLECTION'
+        for item in getattr(bpy.data, prop.identifier)
+    ]
+
+
+def _reloaded(ids):
+    """
+    True when an undo step changed the data-blocks ``ids``: it reloaded one of them, which makes
+    the old reference invalid, or added or removed some.
+    """
+    if len(_ids()) != len(ids):
+        return True
+    for item in ids:
+        try:
+            item.name
+        except ReferenceError:
+            return True
+    return False
+
+
+def _paths(namespace):
+    """
+    {variable: (path, points to an ID)} of the variables of the agent that point to data of
+    Blender, as ``bpy.data.objects['Ball']``; a list of them (None for other items) for a list
+    or tuple. Taken before the scene goes back, which frees the data that changed.
+    """
+    def where(value):
+        if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            return None
+        try:
+            text = repr(value)
+        except ReferenceError:
+            # Removed before, nothing to point to.
+            return None
+        if not text.startswith("bpy.data."):
+            return None
+        return text, isinstance(value, bpy.types.ID)
+
+    paths = {}
+    for name, value in namespace.items():
+        if type(value) in (list, tuple):
+            found = [where(item) for item in value]
+            if any(found):
+                paths[name] = found
+        else:
+            found = where(value)
+            if found:
+                paths[name] = found
+    return paths
+
+
+def _repoint(namespace, paths):
+    """
+    After the scene went back: the variables of `_paths` point to the data of their path again,
+    like after ``client.py restore``. Returns the names of those whose data is not there
+    anymore. A reference to an ID then raises ReferenceError when used; one to data inside an
+    ID becomes None, its memory may be gone.
+    """
+    gone = []
+
+    def again(found, value):
+        if not found:
+            return value, False
+        path, is_id = found
+        try:
+            return eval(path, {"bpy": bpy}), False
+        except Exception:
+            return (value if is_id else None), True
+
+    for name, found in paths.items():
+        if name not in namespace:
+            continue
+        value = namespace[name]
+        if isinstance(found, list):
+            pairs = [again(item, old) for item, old in zip(found, value)]
+            items = [item for item, _dead in pairs]
+            if type(value) is list:
+                value[:] = items
+            else:
+                namespace[name] = tuple(items)
+            dead = any(dead for _item, dead in pairs)
+        else:
+            namespace[name], dead = again(found, value)
+        if dead:
+            gone.append(name)
+    return gone
+
+
+def _snapshot():
+    """
+    What `_changes` compares: {object name: its local transform as bytes}, the names of the
+    materials. 0.5 ms for 2000 objects. The local transform is right without an update of the
+    depsgraph, the world matrix only after one.
+    """
+    import array
+
+    objects = bpy.data.objects
+    names = objects.keys()
+    matrices = array.array("f", bytes(64 * len(names)))
+    objects.foreach_get("matrix_basis", matrices)
+    data = matrices.tobytes()
+    return (
+        {name: data[64 * index:64 * (index + 1)] for index, name in enumerate(names)},
+        bpy.data.materials.keys(),
+    )
+
+
+def _changes(before, after):
+    """
+    One line on what changed between two `_snapshot`: "+ Crate, Lamp; - Cube; ~ 3 moved;
+    + material Wood", "" for nothing. New names like Crate.001 next to a Crate are copies, mostly
+    of a step that ran twice: the line says so.
+    """
+    import re
+
+    def names(found):
+        text = ", ".join(found[:CHANGES_NAMES_MAX])
+        if len(found) > CHANGES_NAMES_MAX:
+            text += " +{:d} more".format(len(found) - CHANGES_NAMES_MAX)
+        return text
+
+    def added(old, new, kind, data):
+        """The parts on the names that came and went, of objects or materials."""
+        old_set, new_set = set(old), set(new)
+        came = [name for name in new if name not in old_set]
+        copies = []
+        for name in came:
+            match = re.fullmatch(r"(.+)\.\d{3,}", name)
+            # Copies that kit.py makes on purpose (scatter, ring) are marked.
+            if match and match.group(1) in new_set and data[name].get("aif_copy_of") is None:
+                copies.append(name)
+        parts = []
+        came = [name for name in came if name not in copies]
+        if came:
+            parts.append("+ " + kind + names(came))
+        if copies:
+            parts.append("+ {:s}{:s} (cop{:s}: step ran twice?)".format(
+                kind, names(copies), "ies" if len(copies) > 1 else "y"))
+        went = [name for name in old if name not in new_set]
+        if went:
+            parts.append("- " + kind + names(went))
+        return parts
+
+    objects, materials = before
+    objects_now, materials_now = after
+    parts = added(list(objects), list(objects_now), "", bpy.data.objects)
+    moved = sum(1 for name, matrix in objects_now.items()
+                if name in objects and objects[name] != matrix)
+    if moved:
+        parts.append("~ {:d} moved".format(moved))
+    parts += added(materials, materials_now, "material ", bpy.data.materials)
+    return "; ".join(parts)
 
 
 def _request_execute(request):
