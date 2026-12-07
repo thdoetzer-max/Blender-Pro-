@@ -150,7 +150,7 @@ def _world_light(world):
     return strength.default_value * max(color.default_value[:3])
 
 
-def _animated(scene):
+def _scene_animated(scene):
     """True when something can change between frames: a key, driver, simulation or video."""
     if any(ob.particle_systems or ob.rigid_body or
            any(mod.type in _SIMULATIONS for mod in ob.modifiers) for ob in bpy.data.objects):
@@ -274,7 +274,7 @@ def qc_scene():
     if lost:
         found.append(["E", "missing-file", "files are missing: " + _names(lost)])
 
-    if scene.frame_end > scene.frame_start and not _animated(scene):
+    if scene.frame_end > scene.frame_start and not _scene_animated(scene):
         found.append(["W", "no-animation", "{:d} frames but nothing is animated".format(
             scene.frame_end - scene.frame_start + 1)])
 
