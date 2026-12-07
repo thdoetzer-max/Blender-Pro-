@@ -11,12 +11,15 @@ From the shell, one command per step of the agent:
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
     python3 client.py inspect "Ball*"           # facts about objects, defaults left out
+    python3 client.py preview motion.jpg        # 8 frames in one picture, fast, nothing rendered
     python3 client.py render frames/            # all frames
+    python3 client.py render frames/ --every 4  # a quick look, --missing fills in the rest
     python3 client.py video frames/ film.mp4
     python3 client.py sheet frames/ sheet.jpg   # several frames in one small picture
     python3 client.py check frames/ --video film.mp4   # quality gate, prints only problems
     python3 client.py save film.blend
     python3 client.py stats                     # what this session cost the agent so far
+    python3 client.py stats --reset             # the same, then from zero
     python3 client.py checkpoint before-light   # keep the scene as it is now
     python3 client.py restore before-light      # and go back to it
     python3 client.py stop
@@ -33,12 +36,13 @@ As a module:
 The code runs inside Blender on the main thread. The value of the variable `result` comes back.
 
 Everything here is made to cost an agent few tokens: helpers live in kit.py and are loaded into
-Blender once, loops over frames run here, answers are short, error traces are cut down to the
+Blender once, a command is one request, answers are short, error traces are cut down to the
 lines of the agent. `stats` counts what the agent wrote and read, so savings can be measured.
 """
 import argparse
 import ast
 import contextlib
+import difflib
 import hashlib
 import json
 import os
@@ -50,6 +54,7 @@ import socket
 import subprocess
 import sys
 import time
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE = os.path.join(HERE, "server.py")
@@ -63,6 +68,9 @@ START_TIMEOUT = 120.0
 # How long a Blender that runs may take to answer `start`, or to quit.
 ANSWER_TIMEOUT = 30.0
 CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# The Python of Blender 5.1 and newer, older ones run 3.11. Python syntax only grows: a client on
+# this Python or a newer one rejects no code that Blender would run.
+BLENDER_PYTHON = (3, 13)
 
 
 def session_dir():
@@ -202,13 +210,53 @@ def trim_error(error, shift=0):
     return "\n".join(lines)
 
 
-def cap(text, limit=OUTPUT_LIMIT):
-    """Long output would cost the agent more than it is worth, keep the start and the end."""
+def command_error(error):
+    """What went wrong in a command other than `run`. The agent wrote none of its code, so the
+    lines of that code and of kit.py would only mislead it: the message is all it gets."""
+    return "\n".join(line for line in trim_error(error).split("\n")
+                     if not re.match(r"line \d+ of (your code|kit\.py|qc\.py)", line))
+
+
+def syntax_error(code):
+    """One line on a mistake in the syntax of the code, and the line of the code with a caret
+    when it is short. None for valid code. Checked here, so a typo costs no request to Blender.
+
+    Its line numbers are those of the errors that Blender finds when the code runs.
+    """
+    if sys.version_info < BLENDER_PYTHON:
+        # An older Python here could reject what Blender runs. Blender finds the mistake then.
+        return None
+    try:
+        with warnings.catch_warnings():
+            # Blender would print them to its own output only, where the agent never sees them.
+            warnings.simplefilter("ignore")
+            compile(code, "<ai-first>", "exec")
+    except SyntaxError as ex:
+        where = "line {:d} of your code".format(ex.lineno) if ex.lineno else "your code"
+        text = "{:s}: {:s}: {:s}".format(where, type(ex).__name__, ex.msg)
+        source = (ex.text or "").rstrip()
+        shown = source.lstrip()
+        if shown and len(shown) <= 100 and ex.offset:
+            column = max(0, ex.offset - 1 - (len(source) - len(shown)))
+            text += "\n    {:s}\n    {:s}^".format(shown, " " * column)
+        return text
+    except ValueError:
+        # A null byte, on a Python that does not call that a SyntaxError. Blender says it.
+        return None
+    return None
+
+
+def cap(text, limit=OUTPUT_LIMIT, full=True):
+    """Long output would cost the agent more than it is worth, keep the start and the end.
+
+    `full`: the command has --full, which shows all.
+    """
     if len(text) <= limit:
         return text
     head, tail = limit * 2 // 3, limit // 3
-    return "{:s}\n... {:d} characters left out, --full shows all ...\n{:s}".format(
-        text[:head].rstrip(), len(text) - head - tail, text[-tail:].lstrip())
+    return "{:s}\n... {:d} characters left out{:s} ...\n{:s}".format(
+        text[:head].rstrip(), len(text) - head - tail, ", --full shows all" if full else "",
+        text[-tail:].lstrip())
 
 
 class BlenderError(RuntimeError):
@@ -352,6 +400,11 @@ class Usage:
             json.dump(dict(data, session=self.session), fh)
         remove_leftovers(os.path.dirname(self.path))
 
+    def reset(self):
+        """From zero, for a fresh measurement."""
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"session": self.session}, fh)
+
     def text(self):
         data = self.read()
         return ("{commands:d} commands, {written:d} characters written, {read:d} characters read, "
@@ -361,14 +414,21 @@ class Usage:
 
 
 class Output:
-    """Prints and counts what the agent gets to read."""
+    """Prints and counts what the agent gets to read.
 
-    def __init__(self):
+    `full`: None for a command without --full, else whether it was given.
+    """
+
+    def __init__(self, full=None):
+        self.full = full
         self.read = 0
         self.pictures = 0
         self.pixels = 0
 
     def __call__(self, text, stream=None):
+        # Errors are cut like other output: a huge trace or message must not flood the agent.
+        if stream is not None and not self.full:
+            text = cap(text, full=self.full is not None)
         if text and not text.endswith("\n"):
             text += "\n"
         self.read += len(text)
@@ -682,8 +742,30 @@ def checkpoint(args, blender, out):
     return 0
 
 
+class Parser(argparse.ArgumentParser):
+    """A mistake in a command costs the agent one short line, not a block of usage."""
+
+    def error(self, message):
+        match = re.match(r"argument command: invalid choice: '?(.*?)'? \(choose from (.*)\)$",
+                         message)
+        if match:
+            close = difflib.get_close_matches(match.group(1),
+                                              re.findall(r"[\w-]+", match.group(2)), 1)
+            message = "unknown command {:s}{:s}".format(
+                match.group(1), ", did you mean {:s}?".format(close[0]) if close else "")
+        self.exit(2, "{:s}: {:s}; see python3 client.py help\n".format(self.prog, message))
+
+
+def positive(text):
+    """A whole number of 1 or more. Checked here, Blender would fail with a long trace."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("{:s} is less than 1".format(text))
+    return value
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = Parser(prog="client.py", description=__doc__.split("\n")[0])
     parser.add_argument("--pid", type=int, help="process ID of the Blender to talk to")
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="start a headless Blender, unless one runs")
@@ -692,7 +774,8 @@ def build_parser():
     commands.add_parser("ping", help="state of Blender")
     commands.add_parser("help", help="the helpers that `run` code can use")
     commands.add_parser("scene", help="short summary of the scene")
-    commands.add_parser("stats", help="what the session cost the agent so far")
+    stats = commands.add_parser("stats", help="what the session cost the agent so far")
+    stats.add_argument("--reset", action="store_true", help="then count from zero")
 
     run = commands.add_parser("run", help="run Python code in Blender")
     run.add_argument("-c", "--code", help="Python code to run")
@@ -705,8 +788,15 @@ def build_parser():
     look = commands.add_parser("look", help="small picture of one frame")
     look.add_argument("file")
     look.add_argument("--frame", type=int)
-    look.add_argument("--width", type=int, default=480)
+    look.add_argument("--width", type=positive, default=480)
     look.add_argument("--fast", action="store_true", help="Workbench, solid colors: the layout")
+
+    preview = commands.add_parser("preview", help="frames of the animation in one small "
+                                  "picture, fast like look --fast, nothing else rendered")
+    preview.add_argument("file")
+    preview.add_argument("--count", type=positive, default=8)
+    preview.add_argument("--columns", type=positive, default=4)
+    preview.add_argument("--width", type=positive, default=240, help="of one frame")
 
     inspect = commands.add_parser("inspect", help="facts about objects, defaults left out")
     inspect.add_argument("name", help="object name, * and ? work")
@@ -715,6 +805,10 @@ def build_parser():
     render.add_argument("directory")
     render.add_argument("--start", type=int)
     render.add_argument("--end", type=int)
+    render.add_argument("--every", type=positive, default=1, metavar="N",
+                        help="every Nth frame only, for a quick look")
+    render.add_argument("--missing", action="store_true",
+                        help="only the frames without a file, to go on after a stop")
 
     video = commands.add_parser("video", help="cut rendered frames into an H.264 video")
     video.add_argument("directory")
@@ -723,9 +817,9 @@ def build_parser():
     sheet = commands.add_parser("sheet", help="several frames in one small picture")
     sheet.add_argument("directory")
     sheet.add_argument("file")
-    sheet.add_argument("--count", type=int, default=8)
-    sheet.add_argument("--columns", type=int, default=4)
-    sheet.add_argument("--width", type=int, default=320)
+    sheet.add_argument("--count", type=positive, default=8)
+    sheet.add_argument("--columns", type=positive, default=4)
+    sheet.add_argument("--width", type=positive, default=320, help="of one frame")
 
     commands.add_parser("save", help="save the .blend file").add_argument("file")
 
@@ -740,6 +834,41 @@ def build_parser():
     return parser
 
 
+def agent_code(args, stdin):
+    """(code to run, characters of it read from a file or stdin, problem). The problem is None,
+    or a few short lines on a file that can not be read or on code that is no valid Python."""
+    if args.code is not None:
+        return args.code, 0, syntax_error(args.code)
+    if args.file in (None, "-"):
+        code = sys.stdin.read() if stdin is None else stdin
+    else:
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                code = fh.read()
+        except (OSError, UnicodeDecodeError) as ex:
+            return None, 0, "{:s}: {:s}".format(args.file, getattr(ex, "strerror", None) or str(ex))
+    return code, len(code), syntax_error(code)
+
+
+def target(path):
+    """The absolute path of a file that a command writes. Its folder is made when missing."""
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def no_folder(path, out):
+    """True, and one line for the agent, when a folder that a command reads is not there."""
+    if os.path.isdir(path):
+        return False
+    out("No folder {:s}".format(path), sys.stderr)
+    return True
+
+
+def frame_count(directory):
+    return sum(1 for name in os.listdir(directory) if name.endswith(".png"))
+
+
 def command(args, blender, out, stdin):
     """Run one command. Returns (exit code, characters of code read from a file or stdin)."""
     name = args.command
@@ -752,15 +881,10 @@ def command(args, blender, out, stdin):
     elif name in ("checkpoint", "restore"):
         return checkpoint(args, blender, out), 0
     elif name == "run":
-        if args.code is not None:
-            code, extra = args.code, 0
-        else:
-            if args.file in (None, "-"):
-                code = sys.stdin.read() if stdin is None else stdin
-            else:
-                with open(args.file, encoding="utf-8") as fh:
-                    code = fh.read()
-            extra = len(code)
+        code, extra, problem = agent_code(args, stdin)
+        if problem:
+            out(problem, sys.stderr)
+            return 1, extra
         printed, warned = [], []
         blender.output, blender.output_error = printed.append, warned.append
         short = (lambda text: text) if args.full else cap
@@ -782,12 +906,15 @@ def command(args, blender, out, stdin):
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
     elif name == "scene":
-        out(blender.run("result = _aif['aif_scene']()", kit=True))
+        out(blender.run("result = _aif['aif_summary']()", kit=True))
     elif name == "look":
-        path = os.path.abspath(args.file)
         out.picture(args.file, blender.run(
             "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r})".format(
-                path, args.width, args.frame, args.fast), kit=True))
+                target(args.file), args.width, args.frame, args.fast), kit=True))
+    elif name == "preview":
+        out.picture(args.file, blender.run(
+            "result = _aif['aif_preview']({!r}, {:d}, {:d}, {:d})".format(
+                target(args.file), args.count, args.columns, args.width), kit=True))
     elif name == "inspect":
         found, text = blender.run("result = _aif['aif_inspect']({!r})".format(args.name),
                                   kit=True)
@@ -796,28 +923,32 @@ def command(args, blender, out, stdin):
     elif name == "render":
         directory = os.path.abspath(args.directory)
         os.makedirs(directory, exist_ok=True)
-        start, end = blender.run(
-            "result = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]", kit=True)
-        start = start if args.start is None else args.start
-        end = end if args.end is None else args.end
         time_start = time.monotonic()
-        for frame in range(start, end + 1):
-            blender.run("_aif['aif_render_frame']({:d}, {!r})".format(
-                frame, os.path.join(directory, "{:04d}.png".format(frame))), kit=True)
-        out("{:d} frames in {:s}, {:.0f} s".format(end - start + 1, args.directory,
+        # All frames in one request, without a time limit: a render takes as long as it takes.
+        count = blender.run("result = _aif['aif_render']({!r}, {!r}, {!r}, {:d}, {!r})".format(
+            directory, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
+        out("{:d} frames in {:s}, {:.0f} s".format(count, args.directory,
                                                    time.monotonic() - time_start))
     elif name == "video":
+        if no_folder(args.directory, out):
+            return 1, 0
         frames = blender.run("result = _aif['aif_encode']({!r}, {!r})".format(
-            os.path.abspath(args.directory), os.path.abspath(args.file)), kit=True)
+            os.path.abspath(args.directory), target(args.file)), kit=True)
         out("{:s}, {:d} frames".format(args.file, frames))
     elif name == "sheet":
-        out.picture(args.file, blender.run("result = _aif['aif_sheet']({!r}, {!r}, {:d}, {:d}, {:d})".format(
-            os.path.abspath(args.directory), os.path.abspath(args.file), args.count, args.columns,
-            args.width), kit=True))
+        if no_folder(args.directory, out):
+            return 1, 0
+        # No more columns than frames: empty cells would cost the agent pixels for nothing.
+        columns = max(1, min(args.columns, args.count, frame_count(args.directory)))
+        out.picture(args.file, blender.run(
+            "result = _aif['aif_sheet']({!r}, {!r}, {:d}, {:d}, {:d})".format(
+                os.path.abspath(args.directory), target(args.file), args.count, columns,
+                args.width), kit=True))
     elif name == "save":
-        blender.run("bpy.ops.wm.save_as_mainfile(filepath={!r})".format(
-            os.path.abspath(args.file)))
+        blender.run("bpy.ops.wm.save_as_mainfile(filepath={!r})".format(target(args.file)))
     elif name == "check":
+        if args.directory and no_folder(args.directory, out):
+            return 1, 0
         found = blender.run("result = _aif['qc_run']({!r}, {!r}, {!r})".format(
             args.directory and os.path.abspath(args.directory),
             args.video and os.path.abspath(args.video), args.frames), kit=True)
@@ -831,7 +962,7 @@ def command(args, blender, out, stdin):
 def main(argv=None, stdin=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
-    out = Output()
+    out = Output(getattr(args, "full", None))
     # These two bring a Blender up and end it, they work without one.
     if args.command == "start":
         return start_blender(args, out)
@@ -849,13 +980,15 @@ def main(argv=None, stdin=None):
     usage = Usage(blender)
     if args.command == "stats":
         print(usage.text())
+        if args.reset:
+            usage.reset()
         return 0
 
     extra = 0
     try:
         code, extra = command(args, blender, out, stdin)
     except BlenderError as ex:
-        out(trim_error(str(ex)), sys.stderr)
+        out(command_error(str(ex)), sys.stderr)
         code = 1
     counts = dict(commands=1, written=len(COMMAND_PREFIX + shlex.join(argv)) + extra,
                   read=out.read, pictures=out.pictures, pixels=out.pixels,

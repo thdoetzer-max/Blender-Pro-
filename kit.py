@@ -1021,3 +1021,120 @@ def aif_encode(directory, video, fps=None):
     finally:
         bpy.data.scenes.remove(scene)
     return len(names)
+
+
+# -----------------------------------------------------------------------------
+# For the commands render, preview and scene of client.py
+
+@contextlib.contextmanager
+def _png(image):
+    """PNG files for a while, whatever the scene writes otherwise: the commands that read the
+    frames (video, sheet, check) read PNG only."""
+    before = [(name, getattr(image, name)) for name in (
+        "media_type", "file_format", "color_mode", "color_depth") if hasattr(image, name)]
+    try:
+        if hasattr(image, "media_type"):
+            image.media_type = 'IMAGE'
+        image.file_format = 'PNG'
+        yield
+    finally:
+        # In this order: a file format exists for its media type only.
+        for name, value in before:
+            with contextlib.suppress(TypeError):
+                setattr(image, name, value)
+
+
+def _render_frames(frames, path):
+    """Render the frames as the PNG files path(frame). The current frame and the output path of
+    the scene are put back afterwards."""
+    scene = bpy.context.scene
+    frame_before = scene.frame_current
+    try:
+        with _changed([(scene.render, "filepath", scene.render.filepath)]), \
+                _png(scene.render.image_settings):
+            for frame in frames:
+                aif_render_frame(frame, path(frame))
+    finally:
+        scene.frame_set(frame_before)
+
+
+def aif_render(directory, start=None, end=None, every=1, missing=False):
+    """Render the frames start to end (those of the scene by default) as DIR/0001.png and so on.
+    `every`: every Nth frame only. `missing`: only those that have no file yet. Returns how many
+    frames were rendered."""
+    scene = bpy.context.scene
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+
+    def path(frame):
+        return os.path.join(directory, "{:04d}.png".format(frame))
+    frames = [frame for frame in range(start, end + 1, every)
+              if not (missing and os.path.exists(path(frame)))]
+    _render_frames(frames, path)
+    return len(frames)
+
+
+def aif_preview(path, count=8, columns=4, width=240):
+    """`count` frames from the first to the last, each `width` wide, in one picture. Rendered
+    fast as by look --fast, the animation itself is not rendered. Returns [width, height]."""
+    import tempfile
+    scene = bpy.context.scene
+    render = scene.render
+    first, last = scene.frame_start, scene.frame_end
+    count = max(1, min(count, last - first + 1))
+    frames = sorted({round(first + i * (last - first) / max(1, count - 1)) for i in range(count)})
+    changes = [(render, "resolution_percentage", max(
+        1, min(100, math.ceil(100 * width / render.resolution_x))))]
+    with tempfile.TemporaryDirectory() as directory:
+        with _changed(changes + _fast_settings(scene)):
+            _render_frames(frames, lambda frame: os.path.join(
+                directory, "{:06d}.png".format(frame - first)))
+        return aif_sheet(directory, path, len(frames), min(columns, len(frames)), width)
+
+
+def _key_range(*owners):
+    """(first, last) frame of the keys of the owners, None when none of them is animated."""
+    from bpy_extras import anim_utils
+    frames = []
+    for owner in owners:
+        data = getattr(owner, "animation_data", None)
+        if data and data.action:
+            bag = anim_utils.action_get_channelbag_for_slot(data.action, data.action_slot)
+            for curve in bag.fcurves if bag else ():
+                frames.extend(curve.range())
+    return (min(frames), max(frames)) if frames else None
+
+
+def aif_summary(limit=25):
+    """The scene in a few short lines: frames and render settings once, then a line per name,
+    with the frames of the first and the last key of what is animated. At the current frame."""
+    scene = bpy.context.scene
+    render = scene.render
+    # Where animated objects are at this frame, not where the last key put them.
+    scene.frame_set(scene.frame_current)
+    size = "{:d}x{:d}".format(render.resolution_x, render.resolution_y)
+    if render.resolution_percentage != 100:
+        size += " at {:d}%".format(render.resolution_percentage)
+    lines = ["frames {:d}-{:d} at {:s} fps, now {:d}; render {:s} {:s}; camera {:s}".format(
+        scene.frame_start, scene.frame_end, _num(render.fps / render.fps_base),
+        scene.frame_current, size, render.engine.replace("BLENDER_", "").lower(),
+        scene.camera.name if scene.camera else "NONE")]
+    # Objects that share a name up to the number are listed once.
+    groups = {}
+    for ob in scene.objects:
+        groups.setdefault(ob.name.split(".")[0], []).append(ob)
+    for name, obs in list(groups.items())[:limit]:
+        ob = obs[0]
+        text = "{:s} {:s} at {:s}".format(name, ob.type.lower(), _vec(ob.location))
+        if len(obs) > 1:
+            text = "{:s} x{:d}, first {:s}".format(name, len(obs), text[len(name) + 1:])
+        keys = _key_range(ob, ob.data)
+        if keys:
+            text += " animated " + _num(keys[0]) + (
+                "" if keys[1] == keys[0] else "-" + _num(keys[1]))
+        if ob.hide_render:
+            text += " hidden"
+        lines.append(text)
+    if len(groups) > limit:
+        lines.append("... and {:d} more names".format(len(groups) - limit))
+    return "\n".join(lines) if groups else lines[0] + "\nno objects"
