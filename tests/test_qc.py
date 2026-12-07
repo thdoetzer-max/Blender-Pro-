@@ -281,9 +281,8 @@ def test_gate(directory):
            gate("toon", "--video", "short.mp4"), 1, ["E video-frames"])
     run("aif_encode({!r}, {!r}, fps=12)".format(os.path.join(work, "toon"), os.path.join(work, "slow.mp4")))
     expect("the video runs at half the speed", gate("toon", "--video", "slow.mp4"), 1, ["E video-rate"])
-    run("render = bpy.context.scene.render\nrender.resolution_x, render.resolution_y = 160, 90\n"
-        "aif_encode({!r}, {!r})\nrender.resolution_x, render.resolution_y = 320, 180".format(
-            os.path.join(work, "toon"), os.path.join(work, "small.mp4")))
+    # A video has the size of its frames: the frames in half the size make it.
+    cli("video", "tiny", "small.mp4")
     expect("the video is smaller than the frames", gate("toon", "--video", "small.mp4"), 1, ["E video-size"])
     expect("the video shows another scene than the frames",
            gate("toon", "--video", "studio.mp4"), 1, ["E video-content"])
