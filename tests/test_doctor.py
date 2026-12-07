@@ -68,6 +68,25 @@ def test_lines():
           "{} | {} | {}".format(older, newer, between))
     video = levels(facts(info=dict(ffmpeg=False)))["video"]
     check("no FFmpeg: E video", video[0] == "E" and "no FFmpeg" in video[1], str(video))
+    video = levels(facts(info=dict(sound=False)))["video"]
+    check("no sound (the bpy module of 4.2): ok video, but --audio fails, what to do",
+          video[0] == "ok" and "no sound" in video[1] and "ffmpeg -i FILM -i SOUND" in video[1],
+          str(video))
+    notes = {version: levels(facts(info=dict(version=version, numbers=numbers))).get("versions")
+             for version, numbers in (("4.2.9", [4, 2]), ("4.4.3", [4, 4]), ("5.0.1", [5, 0]),
+                                      ("5.3.0", [5, 3]))}
+    old = notes["4.2.9"] or ("", "")
+    check("Blender 4.2: W versions, what the agent's own code meets",
+          old[0] == "W" and old[1].startswith("for your code in Blender 4.2.9: ") and
+          all(word in old[1] for word in ("BLENDER_EEVEE_NEXT", "use_nodes", "scene.node_tree",
+                                          "sequences, not strips", "Python 3.11")) and
+          "numpy" not in old[1], str(old))
+    check("4.4: numpy below 2, no sequences note; 5.0: Python 3.11 alone; 5.3: no line",
+          "numpy below 2" in (notes["4.4.3"] or ("", ""))[1] and
+          "sequences" not in notes["4.4.3"][1] and
+          notes["5.0.1"] == ("W", "for your code in Blender 5.0.1: Python 3.11: no syntax of "
+                                  "3.12 (type statements, the same quotes inside an f-string)") and
+          notes["5.3.0"] is None, str(notes))
     kit = levels(facts(info=dict(kit_error="AttributeError: 'Scene' object has no attribute "
                                            "'compositor_effects'")))["kit"]
     check("helpers that do not load: E kit with the error",
@@ -83,20 +102,27 @@ def test_lines():
           "Cycles" in soft[1], str(soft))
     crashed = levels(facts(probe=dict(gpu=None, code=-11, tail=["EGL Error (0x3001): "
                                                                 "EGL_NOT_INITIALIZED"])))
-    check("Blender ends while it starts a GPU context: E gpu, why, what works",
-          crashed["gpu"][0] == "E" and "no GPU context" in crashed["gpu"][1] and
+    check("Blender ends while it starts a GPU context: E gpu, why, doctor --fix",
+          crashed["gpu"][0] == "E" and "opening one ends Blender" in crashed["gpu"][1] and
           "code -11" in crashed["gpu"][1] and "EGL_NOT_INITIALIZED" in crashed["gpu"][1] and
-          'engine="CYCLES"' in crashed["gpu"][1] and crashed["blender"][0] == "ok",
+          "doctor --fix" in crashed["gpu"][1] and crashed["blender"][0] == "ok",
           str(crashed["gpu"]))
     drawn = levels(facts(probe=dict(gpu=dict(backend="OPENGL", renderer="llvmpipe (LLVM 22)",
                                              device="SOFTWARE"), code=3221226505,
                                     tail=["In function: cs_variant"])))["gpu"]
     check("a GPU context that opens, but Blender ends when it draws (Mesa 26 on Windows): E gpu",
           drawn[0] == "E" and "drawing fails" in drawn[1] and "cs_variant" in drawn[1] and
-          'engine="CYCLES"' in drawn[1], str(drawn))
+          "doctor --fix has start keep it from drawing" in drawn[1] and
+          "start --no-gpu" in drawn[1], str(drawn))
+    kept = levels(facts(gpu_off="Blender ended with code 3221226505: cs_variant",
+                        probe=dict(gpu=dict(HARDWARE), code=3221226505,
+                                   tail=["In function: cs_variant"])))["gpu"]
+    check("once doctor --fix remembered it: W gpu, start keeps it from drawing",
+          kept[0] == "W" and "start keeps it from drawing (doctor --fix)" in kept[1], str(kept))
     failed = levels(facts(probe=dict(gpu=dict(error="SystemError: GPU context failed"))))["gpu"]
-    check("a GPU context that fails: E gpu with the error",
-          failed[0] == "E" and "SystemError: GPU context failed" in failed[1], str(failed))
+    check("a GPU context that fails: W gpu with the error, Cycles stands in by itself",
+          failed[0] == "W" and "SystemError: GPU context failed" in failed[1] and
+          "Cycles on the CPU renders in place of EEVEE and Workbench" in failed[1], str(failed))
     for code, tail, words in ((127, ["libGL.so.1: cannot open shared object file"],
                                "ended with code 127: libGL.so.1"),
                               (None, [], "did not answer within")):
@@ -134,11 +160,16 @@ def test_real():
     lines = {line.split(":")[0]: line for line in text.strip().split("\n")
              if not line.startswith("probing ")}
     version = client.Blender().session.get("blender") or ""
+    # Blender 5.0 and older: the differences of their versions for the agent's code.
+    notes = ["W versions"] if version < "5.1" else []
     check("doctor with the running Blender: what it probes on stderr, a line each",
           "probing " in text and sorted(lines) == sorted([
               "ok blender", "ok cycles", "ok disk", "ok kit", "ok memory", "ok running",
-              "ok session", "ok video", "W gpu" if "W gpu" in lines else "ok gpu"]),
+              "ok session", "ok video", "W gpu" if "W gpu" in lines else "ok gpu"] + notes),
           text.strip())
+    code, text = cli("doctor", "--fix")
+    check("doctor --fix where all is well: the same lines, nothing fixed",
+          code == 0 and "fixed" not in text and "ok session" in text, text.strip())
     check("it probes the Blender that runs, a version the tests ran on",
           "(tested)" in lines.get("ok blender", "") and
           client.Blender().session["executable"] in lines.get("ok blender", ""),
@@ -174,9 +205,26 @@ def test_fake_blenders():
             "kill -SEGV $$\n")
         code, text = cli("doctor", "--blender", nogpu)
         check("a Blender that crashes on its GPU: E gpu, the rest of it is told, exit 1",
-              code == 1 and "E gpu: no GPU context (Blender ended with code -11: EGL Error "
-              "(0x3001): EGL_NOT_INITIALIZED)" in text and "ok video" in text and
+              code == 1 and "E gpu: no GPU context, opening one ends Blender (Blender ended with "
+              "code -11: EGL Error (0x3001): EGL_NOT_INITIALIZED)" in text and "ok video" in text and
               "ok blender: 5.3.0" in text, text.strip())
+        sessions = os.path.join(directory, "sessions")
+        with changed(environ=dict(BLENDER_AI_FIRST_DIR=sessions)):
+            code, text = cli("doctor", "--fix", "--blender", nogpu)
+            check("doctor --fix: start keeps it from drawing from now on, W gpu, exit 0",
+                  code == 0 and "W gpu: no GPU context, opening one ends Blender" in text and
+                  "fixed gpu: start keeps this Blender from drawing" in text and
+                  client.gpu_remembered(nogpu).startswith("Blender ended with code -11"),
+                  text.strip())
+            drawing = fake(directory, "python-drawing", "".join(
+                "echo '{:s} {:s}'\n".format(tag, json.dumps(value)) for tag, value in (
+                    ("AIF-DOCTOR", INFO), ("AIF-GPU", HARDWARE), ("AIF-DRAW", {"seconds": 0.1}))))
+            os.replace(drawing, nogpu)
+            code, text = cli("doctor", "--fix", "--blender", nogpu)
+            check("once it draws, doctor --fix forgets it: ok gpu, the file is gone",
+                  code == 0 and "ok gpu: NVIDIA" in text and "fixed gpu: it draws again" in text
+                  and client.gpu_remembered(nogpu) is None and
+                  not os.path.exists(os.path.join(sessions, "gpu.json")), text.strip())
         slow = fake(directory, "python-slow", "sleep 30\n")
         before = client.DOCTOR_TIMEOUT
         client.DOCTOR_TIMEOUT = 1.0
@@ -211,6 +259,28 @@ def changed(**values):
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+def test_fix(directory):
+    """doctor --fix on made-up facts: the session folder made or closed to others."""
+    path = os.path.join(directory, "fix", "sessions")
+    found = facts(session=dict(path=path, exists=False), probe=None)
+    done = client.doctor_fix(found)
+    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.isdir(path) else None
+    check("a session folder that is not there: made, yours alone, the line says ok",
+          done == ["session: made {:s}, yours alone".format(path)] and
+          (mode == 0o700 or os.name == "nt") and
+          levels(found)["session"] == ("ok", path + ", yours alone"), str(done) + str(mode))
+    if os.name == "nt":
+        print("test_fix: Windows has no modes of folders, chmod not checked")
+        return
+    os.chmod(path, 0o755)
+    found = facts(session=dict(path=path, exists=True, mode=0o755, writable=True), probe=None)
+    done = client.doctor_fix(found)
+    check("one that others can open: chmod 700",
+          done == ["session: chmod 700 " + path] and
+          stat.S_IMODE(os.stat(path).st_mode) == 0o700 and
+          levels(found)["session"][0] == "ok", str(done))
 
 
 def test_no_blender():
@@ -314,6 +384,8 @@ def main():
     test_lines()
     test_install_places()
     test_crash_hint()
+    with tempfile.TemporaryDirectory() as directory:
+        test_fix(directory)
     with tempfile.TemporaryDirectory() as directory:
         os.chmod(directory, 0o700)
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")

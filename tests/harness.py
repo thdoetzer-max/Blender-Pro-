@@ -59,6 +59,11 @@ def environment(directory, **extra):
     return dict(os.environ, BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0", **extra)
 
 
+def _text(data):
+    """Bytes a process printed, as a pipe in text mode gives them: Windows ends lines in \\r\\n."""
+    return data.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
 class Output:
     """What a process prints to its file, read like a pipe: `process.stdout` of `spawn`."""
 
@@ -81,13 +86,13 @@ class Output:
                 for line in iter(fh.readline, b""):
                     part += line
                     if part.endswith(b"\n"):
-                        yield part.decode("utf-8", "replace")
+                        yield _text(part)
                         part = b""
                 if ended:
                     break
                 time.sleep(0.05)
             if part:
-                yield part.decode("utf-8", "replace")
+                yield _text(part)
 
     def read(self):
         """All it printed that was not read yet, once it ended."""
@@ -96,7 +101,7 @@ class Output:
             fh.seek(self.done)
             data = fh.read()
         self.done += len(data)
-        return data.decode("utf-8", "replace")
+        return _text(data)
 
     def close(self):
         pass

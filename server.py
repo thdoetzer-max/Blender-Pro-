@@ -2007,6 +2007,10 @@ def _server_start(state):
             # executable, or the Python that has the bpy module.
             "executable": bpy.app.binary_path or sys.executable,
             "module": not bpy.app.binary_path,
+            # start --no-gpu, or doctor --fix found drawing ends Blender: the renders in a second
+            # one must not draw either.
+            "gpu": "off" if os.environ.get("BLENDER_AI_FIRST_GPU", "").strip().lower() in (
+                "off", "0", "no") else "on",
         }
         # Only readable by the current user, it contains the token.
         path_temp = state.session_path + ".tmp"

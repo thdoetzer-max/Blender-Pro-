@@ -42,7 +42,8 @@ else uses it. You see the scene only through the commands below.
 - A command your tool killed stops its step (a render between frames); the next command says
   `previous step stopped: ...`. Continue a render with `render DIR --missing`.
 - Blender crashed: `start` names the checkpoints to `restore NAME` and its output file.
-- Blender does not start, crashes on render, or EEVEE is very slow: `python3 client.py doctor`.
+- Blender does not start, crashes on render, or EEVEE is very slow: `python3 client.py doctor`;
+  `doctor --fix` repairs what it can (a Blender that crashes when it draws renders with Cycles).
 - Do not call operators that open a dialog or wait for mouse or keys. There is no window.
 - An operator fails with "poll() failed, context is incorrect": run it with
   `op("mesh.bevel", ob, offset=0.1)` (selection, active object and mode set for it).

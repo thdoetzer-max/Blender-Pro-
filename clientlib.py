@@ -73,6 +73,8 @@ CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # The Python of Blender 5.1 and newer, older ones run 3.11. Python syntax only grows: a client on
 # this Python or a newer one rejects no code that Blender would run.
 BLENDER_PYTHON = (3, 13)
+# The oldest Python this client runs on (shlex.join); client.py checks it before it imports this.
+MINIMUM_PYTHON = (3, 8)
 
 
 def session_dir():
@@ -693,6 +695,10 @@ def _yaml_mapping(lines, at, indent, source):
 
 INIT_LAUNCHER = '''"""The tool of the agent: python3 client.py COMMAND (written by init; the code is {where})."""
 import sys
+
+if sys.version_info < (3, 8):
+    sys.exit("client.py needs Python 3.8 or newer, this is Python {{:d}}.{{:d}}: run it with "
+             "python3 3.8 or newer".format(*sys.version_info[:2]))
 {importing}
 if __name__ == "__main__":
     sys.exit(clientlib.main())
@@ -1156,8 +1162,9 @@ def _open_output(path):
         return open(path, "wb")
 
 
-def launch(command, directory):
-    """Start Blender so that it outlives this client. Returns (process, file of its output)."""
+def launch(command, directory, environ=None):
+    """Start Blender so that it outlives this client. Returns (process, file of its output).
+    `environ`: its environment, None for that of this client."""
     import subprocess
     os.makedirs(directory, mode=0o700, exist_ok=True)
     # Named after the process ID of Blender once that is known.
@@ -1170,7 +1177,7 @@ def launch(command, directory):
     try:
         with _open_output(output) as fh:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=fh,
-                                       stderr=subprocess.STDOUT, **detach)
+                                       stderr=subprocess.STDOUT, env=environ, **detach)
     except OSError:
         os.remove(output)
         raise
@@ -1277,8 +1284,15 @@ def start_blender(args, out):
     crash = crash_report()
     if crash:
         out(crash, sys.stderr)
+    environ = None
+    why = "start --no-gpu" if args.no_gpu else gpu_remembered(path)
+    if why:
+        environ = dict(os.environ, BLENDER_AI_FIRST_GPU="off")
+        if not args.no_gpu:
+            out("no GPU drawing ({:s}, doctor --fix found it): Cycles on the CPU renders in place "
+                "of EEVEE and Workbench".format(why), sys.stderr)
     try:
-        process, output = launch(headless_command(path), session_dir())
+        process, output = launch(headless_command(path), session_dir(), environ)
     except OSError as ex:
         out("{:s} could not be started: {:s}".format(path, ex.strerror or str(ex)), sys.stderr)
         return 1
@@ -1614,11 +1628,15 @@ def build_parser():
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="start a headless Blender, unless one runs")
     start.add_argument("--blender", help="the Blender to start, or a Python with bpy")
+    start.add_argument("--no-gpu", action="store_true", help="never draw: Cycles on the CPU in "
+                       "place of EEVEE and Workbench")
     commands.add_parser("stop", help="quit Blender")
     commands.add_parser("ping", help="state of Blender")
     doctor_parser = commands.add_parser("doctor", help="what this machine and Blender can do")
     doctor_parser.add_argument("--blender", help="that Blender, else the running or the one start "
                                "takes")
+    doctor_parser.add_argument("--fix", action="store_true", help="repair what can be: the "
+                               "session folder, a GPU that cannot draw")
     commands.add_parser("help", help="the core reference; or topics, helpers and commands "
                         "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
     init = commands.add_parser("init", help="a folder for an agent: client.py, CLAUDE.md, "
@@ -2142,7 +2160,8 @@ def detach_render(args, blender, out):
                            directory=args.directory, started=job["started"]), fh)
         command = [executable, script] if blender.session.get("module") else \
             [executable, "-b", "--factory-startup", "--python", script]
-        process, _output = launch(command, folder)
+        process, _output = launch(command, folder, dict(os.environ, BLENDER_AI_FIRST_GPU="off")
+                                  if blender.session.get("gpu") == "off" else None)
         # In a file of its own: the job writes its state file meanwhile.
         with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
             fh.write(str(process.pid))
@@ -2247,6 +2266,21 @@ def wait_jobs(blender, out, job_id=None, timeout=100.0):
 
 # Versions of Blender the tests ran on (bpy module).
 TESTED = ((4, 2), (4, 4), (4, 5), (5, 2), (5, 3))
+# What Blenders of some versions do differently, for the agent's own code: the helpers of kit.py
+# take care of it themselves. (lowest, highest) as (major, minor), both included.
+VERSION_NOTES = (
+    ((4, 2), (4, 5), "the engine is BLENDER_EEVEE_NEXT, not BLENDER_EEVEE: render_setup(..., "
+                     "engine=\"EEVEE\") takes the right one"),
+    ((0, 0), (4, 5), "a material or world needs use_nodes = True before its node_tree "
+                     "(material(name) does it)"),
+    ((0, 0), (4, 5), "compositing is in scene.node_tree with scene.use_nodes, not "
+                     "compositing_node_group; post() has no grain"),
+    ((0, 0), (4, 3), "sequence_editor.sequences, not strips; F-curves in action.fcurves, there "
+                     "are no slots or channelbags"),
+    ((0, 0), (5, 0), "Python 3.11: no syntax of 3.12 (type statements, the same quotes inside "
+                     "an f-string)"),
+    ((4, 4), (4, 4), "the bpy module needs numpy below 2: pip install \"numpy<2\""),
+)
 # A Blender of its own: starting a GPU context can crash one that has none.
 DOCTOR_TIMEOUT = 90.0
 DOCTOR_SCRIPT = r'''
@@ -2260,7 +2294,8 @@ def say(tag, facts):
 
 facts = dict(version=bpy.app.version_string, numbers=list(bpy.app.version[:2]),
              module=not bpy.app.binary_path, python=sys.version.split()[0],
-             ffmpeg=bool(bpy.app.build_options.codec_ffmpeg))
+             ffmpeg=bool(bpy.app.build_options.codec_ffmpeg),
+             sound=bool(getattr(bpy.app.build_options, "audaspace", True)))
 try:
     import _cycles
     facts["oidn"] = bool(getattr(_cycles, "with_openimagedenoise", False))
@@ -2402,6 +2437,105 @@ def _free_memory_mac():
     return int(size.group(1)) * sum(pages) if size and pages else None
 
 
+def _gpu_file():
+    return os.path.join(session_dir(), "gpu.json")
+
+
+def _gpu_key(executable):
+    return os.path.normcase(os.path.abspath(executable))
+
+
+def gpu_remembered(executable):
+    """Why this Blender cannot draw, as `doctor --fix` found it; None if it can or nobody knows.
+    start then has Cycles render in place of EEVEE and Workbench (BLENDER_AI_FIRST_GPU=off)."""
+    try:
+        with open(_gpu_file(), encoding="utf-8") as fh:
+            why = json.load(fh).get(_gpu_key(executable))
+    except (OSError, ValueError, AttributeError):
+        return None
+    return why if isinstance(why, str) and why else None
+
+
+def gpu_remember(executable, why):
+    """Note (`why` a text) or forget (None) that this Blender cannot draw."""
+    try:
+        with open(_gpu_file(), encoding="utf-8") as fh:
+            known = json.load(fh)
+        if not isinstance(known, dict):
+            known = {}
+    except (OSError, ValueError):
+        known = {}
+    if why:
+        known[_gpu_key(executable)] = why
+    else:
+        known.pop(_gpu_key(executable), None)
+    if known:
+        os.makedirs(session_dir(), mode=0o700, exist_ok=True)
+        with open(_gpu_file(), "w", encoding="utf-8") as fh:
+            json.dump(known, fh, indent=1)
+    else:
+        with contextlib.suppress(OSError):
+            os.remove(_gpu_file())
+
+
+def gpu_trouble(probe):
+    """What the probe found of the GPU: (kind, why). kind None: it draws; "context": no context,
+    Cycles stands in by itself (kit.py); "draw": the context opens, drawing fails or ends
+    Blender, and "crash": opening the context ends Blender. These two need start to keep Blender
+    from drawing (doctor --fix)."""
+    tail = " | ".join(probe.get("tail") or []) or "(no output)"
+    ended = ("Blender ended with code {}: {:s}".format(probe.get("code"), tail)
+             if probe.get("code") is not None else
+             "no answer within {:.0f} s".format(DOCTOR_TIMEOUT))
+    gpu = probe.get("gpu")
+    if gpu is None:
+        return "crash", ended
+    if gpu.get("error"):
+        return "context", gpu["error"]
+    draw = probe.get("draw")
+    if (draw or {}).get("error"):
+        return "draw", draw["error"]
+    if draw is None and probe.get("code") != 0:
+        return "draw", ended
+    return None, ""
+
+
+def doctor_fix(facts):
+    """Repair what doctor found and can be repaired; `facts` are changed to how things are now.
+    Returns a line for each thing done."""
+    done = []
+    session = facts["session"]
+    path = session["path"]
+    try:
+        if not session["exists"]:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            session.update(exists=True, mode=0o700, writable=os.access(path, os.W_OK))
+            done.append("session: made {:s}, yours alone".format(path))
+        elif session.get("mode", 0) & 0o077 and os.name != "nt":
+            os.chmod(path, 0o700)
+            session["mode"] = os.stat(path).st_mode & 0o777
+            done.append("session: chmod 700 {:s}".format(path))
+    except OSError as ex:
+        done.append("session: not repaired, {:s}: set BLENDER_AI_FIRST_DIR to a folder of "
+                    "yours".format(ex.strerror or str(ex)))
+    probe, executable = facts.get("probe"), facts.get("executable")
+    if probe is not None and executable and probe.get("blender") is not None:
+        kind, why = gpu_trouble(probe)
+        before = gpu_remembered(executable)
+        try:
+            if kind in ("draw", "crash"):
+                gpu_remember(executable, why)
+                done.append("gpu: start keeps this Blender from drawing, Cycles on the CPU "
+                            "renders in place of EEVEE and Workbench")
+            elif before:
+                gpu_remember(executable, None)
+                done.append("gpu: it draws again, start no longer keeps it from drawing")
+        except OSError as ex:
+            done.append("gpu: not remembered, {:s}".format(ex.strerror or str(ex)))
+        facts["gpu_off"] = gpu_remembered(executable)
+    return done
+
+
 def doctor_facts(args, out):
     """What doctor_lines() reads: gathered here, made up in tests."""
     import shutil
@@ -2436,6 +2570,7 @@ def doctor_facts(args, out):
             return facts
         module = os.path.basename(executable).lower().startswith("python")
     facts["executable"] = executable
+    facts["gpu_off"] = gpu_remembered(executable)
     out("probing {:s} (up to {:.0f} s) ...".format(executable, DOCTOR_TIMEOUT), sys.stderr)
     facts["probe"] = probe_blender(executable, module)
     return facts
@@ -2459,7 +2594,8 @@ def doctor_lines(facts):
         lines.append(("E", "blender", facts["missing"]))
     probe = facts.get("probe")
     if probe is not None:
-        lines += probe_lines(facts["executable"], probe, facts.get("cores", 1))
+        lines += probe_lines(facts["executable"], probe, facts.get("cores", 1),
+                             facts.get("gpu_off"))
     session = facts["session"]
     if not session["exists"]:
         lines.append(("ok", "session", "{:s} (made by start)".format(session["path"])))
@@ -2492,8 +2628,9 @@ def doctor_lines(facts):
     return lines
 
 
-def probe_lines(executable, probe, cores):
-    """The lines of what the Blender at `executable` said of itself."""
+def probe_lines(executable, probe, cores, gpu_off=None):
+    """The lines of what the Blender at `executable` said of itself. `gpu_off`: why start keeps
+    it from drawing (doctor --fix), None if it does not."""
     if probe.get("error"):
         return [("E", "blender", "{:s} could not be started: {:s}".format(
             executable, probe["error"]))]
@@ -2529,10 +2666,16 @@ def probe_lines(executable, probe, cores):
         lines.append(("ok", "kit", "kit.py and qc.py load, {} commands".format(
             info.get("kit", "?"))))
     if info.get("ffmpeg"):
-        lines.append(("ok", "video", "FFmpeg built in"))
+        lines.append(("ok", "video", "FFmpeg built in{:s}".format(
+            "" if info.get("sound", True) else "; no sound (no Audaspace): video --audio fails, "
+            "add the sound with ffmpeg -i FILM -i SOUND -c:v copy -shortest OUT")))
     else:
         lines.append(("E", "video", "this Blender has no FFmpeg: video and preview cannot "
                       "make films; render PNG frames"))
+    notes = [text for low, high, text in VERSION_NOTES if numbers and low <= numbers <= high]
+    if notes:
+        lines.append(("W", "versions", "for your code in Blender {:s}: {:s}".format(
+            info.get("version", "?"), "; ".join(notes))))
     if info.get("cycles"):
         lines.append(("W", "cycles", "devices not known: " + info["cycles"]))
     else:
@@ -2541,23 +2684,21 @@ def probe_lines(executable, probe, cores):
             cores, ", OpenImageDenoise" if info.get("oidn") else ", no denoiser",
             "GPU: " + ", ".join(devices) if devices else "no GPU device")))
     gpu = probe.get("gpu")
-    if gpu is None or gpu.get("error"):
-        why = gpu["error"] if gpu else ("Blender ended with code {}: {:s}".format(
-            probe.get("code"), tail) if probe.get("code") is not None else
-            "no answer within {:.0f} s".format(DOCTOR_TIMEOUT))
-        lines.append(("E", "gpu", "no GPU context ({:s}); EEVEE, Workbench, look and sheet "
-                      "need one: render_setup(..., engine=\"CYCLES\"), look --fast fails"
-                      .format(why)))
-    elif (probe.get("draw") or {}).get("error") or ("draw" not in probe and
-                                                   probe.get("code") != 0):
-        # The context opened, drawing a picture ended Blender (or failed).
-        draw = probe.get("draw") or {}
-        why = draw.get("error") or ("Blender ended with code {}: {:s}".format(
-            probe.get("code"), tail) if probe.get("code") is not None else
-            "no answer within {:.0f} s".format(DOCTOR_TIMEOUT))
-        lines.append(("E", "gpu", "{:s}, {:s} opens, but drawing fails ({:s}); EEVEE, Workbench, "
-                      "look and sheet fail here: render_setup(..., engine=\"CYCLES\")".format(
-                          gpu.get("renderer", "?"), gpu.get("backend", "?"), why)))
+    kind, why = gpu_trouble(probe)
+    if kind == "context":
+        lines.append(("W", "gpu", "no GPU context ({:s}): Cycles on the CPU renders in place of "
+                      "EEVEE and Workbench (look, render), slower than a GPU".format(why)))
+    elif kind in ("draw", "crash"):
+        text = ("no GPU context, opening one ends Blender ({:s})".format(why) if kind == "crash"
+                else "{:s}, {:s} opens, but drawing fails ({:s})".format(
+                    gpu.get("renderer", "?"), gpu.get("backend", "?"), why))
+        if gpu_off:
+            lines.append(("W", "gpu", text + ": start keeps it from drawing (doctor --fix), "
+                          "Cycles on the CPU renders in place of EEVEE and Workbench"))
+        else:
+            lines.append(("E", "gpu", text + "; EEVEE, Workbench and look end Blender here: "
+                          "doctor --fix has start keep it from drawing, Cycles renders in their "
+                          "place (or start --no-gpu)"))
     elif gpu.get("device") == "SOFTWARE":
         lines.append(("W", "gpu", "software only ({:s}, {:s}): EEVEE is slow here, its first "
                       "frame can take 30 s; Workbench, or Cycles at low samples, renders "
@@ -2569,9 +2710,13 @@ def probe_lines(executable, probe, cores):
 
 
 def doctor(args, out):
-    """Prints a line for each thing this machine needs, E and W say what to change."""
-    lines = doctor_lines(doctor_facts(args, out))
-    out("\n".join("{:s} {:s}: {:s}".format(*line) for line in lines))
+    """Prints a line for each thing this machine needs, E and W say what to change. --fix repairs
+    what it can first; the lines then say how things are after it."""
+    facts = doctor_facts(args, out)
+    fixed = doctor_fix(facts) if args.fix else []
+    lines = doctor_lines(facts)
+    out("\n".join(["{:s} {:s}: {:s}".format(*line) for line in lines] +
+                  ["fixed " + text for text in fixed]))
     return 1 if any(level == "E" for level, _name, _text in lines) else 0
 
 

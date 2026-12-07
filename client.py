@@ -6,6 +6,12 @@ start, but keeps a module it imports compiled (__pycache__), which saves about 3
 """
 import sys
 
+# The oldest Python the client runs on (clientlib.MINIMUM_PYTHON). Checked here, before clientlib
+# is compiled: an older one would fail on its syntax with a long trace.
+if sys.version_info < (3, 8):
+    sys.exit("client.py needs Python 3.8 or newer, this is Python {:d}.{:d}: run it with python3 "
+             "3.8 or newer".format(*sys.version_info[:2]))
+
 import clientlib
 
 if __name__ == "__main__":

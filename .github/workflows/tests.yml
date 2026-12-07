@@ -43,9 +43,11 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends libx11-6 libxrender1 libxxf86vm1 \
             libxfixes3 libxi6 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libglx-mesa0 \
             libgl1-mesa-dri libgomp1
-      # A Windows runner has no OpenGL 4.3 (no GPU, GDI only): Blender ends on EEVEE, Workbench,
-      # look and sheet. Mesa's llvmpipe next to python.exe draws on the CPU, as on Linux.
-      - name: OpenGL on the CPU, Mesa llvmpipe (Windows)
+      # A Windows runner has no OpenGL 4.3 (no GPU, GDI only): Blender ends on EEVEE, Workbench
+      # and look. Mesa's OpenGL next to python.exe draws on the CPU: its Direct3D 12 driver on
+      # WARP, the software device of Windows. llvmpipe of Mesa 26 (LLVM 22) ends Blender on the
+      # compute shaders of EEVEE and Workbench, with 256- and with 128-bit vectors.
+      - name: OpenGL on the CPU, Mesa on Direct3D 12 WARP (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -56,10 +58,7 @@ jobs:
           $python = Split-Path "${{ steps.python.outputs.python-path }}"
           Get-ChildItem mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll, mesa\x64\libglapi.dll, mesa\x64\dxil.dll -ErrorAction SilentlyContinue | Copy-Item -Destination $python
           Get-ChildItem $python\*.dll | Select-Object Name
-          "GALLIUM_DRIVER=llvmpipe" >> $env:GITHUB_ENV
-          # LLVM 22 of Mesa 26.0 fails on the 256-bit compute shaders of EEVEE and Workbench
-          # ("Cannot select ... cs_variant"); 128-bit vectors avoid that code.
-          "LP_NATIVE_VECTOR_WIDTH=128" >> $env:GITHUB_ENV
+          "GALLIUM_DRIVER=d3d12" >> $env:GITHUB_ENV
       - name: bpy ${{ matrix.bpy }}
         run: python -m pip install -q "bpy==${{ matrix.bpy }}"
       - name: doctor
@@ -83,15 +82,7 @@ jobs:
           '@ | Set-Content $env:RUNNER_TEMP\engine.py
           foreach ($engine in "BLENDER_WORKBENCH", "BLENDER_EEVEE", "CYCLES") {
             python -X faulthandler $env:RUNNER_TEMP\engine.py $engine 2>&1 | Select-Object -Last 3
-            "$engine exit $LASTEXITCODE (LP_NATIVE_VECTOR_WIDTH $env:LP_NATIVE_VECTOR_WIDTH)"
-          }
-          # The others: 256-bit vectors, and Direct3D 12 (WARP) instead of llvmpipe.
-          foreach ($try in @(@{LP_NATIVE_VECTOR_WIDTH = "256"}, @{GALLIUM_DRIVER = "d3d12"})) {
-            $saved = @{}
-            foreach ($key in $try.Keys) { $saved[$key] = [Environment]::GetEnvironmentVariable($key); [Environment]::SetEnvironmentVariable($key, $try[$key]) }
-            python -X faulthandler $env:RUNNER_TEMP\engine.py BLENDER_WORKBENCH 2>&1 | Select-Object -Last 3
-            "BLENDER_WORKBENCH exit $LASTEXITCODE with $($try.Keys) $($try.Values)"
-            foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+            "$engine exit $LASTEXITCODE (GALLIUM_DRIVER $env:GALLIUM_DRIVER)"
           }
           python client.py start
           python client.py look $env:RUNNER_TEMP\probe.jpg --fast

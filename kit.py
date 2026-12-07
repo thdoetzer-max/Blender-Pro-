@@ -38,7 +38,8 @@ is yours (back: key = _aif["key"]).
   render_setup(width, height, samples=32, engine="AUTO")   AUTO: EEVEE on a GPU, else CYCLES
 `check` prints problems only: fix every E, W is a hint.
 ## session: the Blender, your code, files
-  start [--blender PATH]   a headless Blender, unless one runs; prints its state
+  start [--blender PATH] [--no-gpu]   a headless Blender, unless one runs; its state;
+      --no-gpu: Cycles in place of EEVEE, Workbench
   stop   quit Blender, only when the user asks
   ping   state of Blender: version, open file, pid, rss_mb (memory), up_s
   help [TOPIC|NAME ...]   the core; a topic; the entry of a helper or command
@@ -296,10 +297,13 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
 A step stopped by its timeout leaves the scene as far as the code got (run --atomic: as it
 was before). A command your tool killed stops its step; the next one says so. render DIR
 --missing goes on with a render.
-  doctor [--blender PATH]   what this machine can do, with or without a Blender: version,
-      helpers, FFmpeg, GPU (EEVEE, Workbench and look need one), Cycles devices, disk; E, W
-      say what to change
+  doctor [--blender PATH] [--fix]   what this machine can do, with or without a Blender:
+      version, what your code meets in it, helpers, FFmpeg, GPU, Cycles devices, disk; E, W say
+      what to change; --fix repairs the session folder and keeps a Blender whose drawing
+      crashes from drawing
 After a crash, start names the checkpoints left. Crashes on render, or EEVEE very slow: doctor.
+Where Blender cannot draw (no GPU context, start --no-gpu, doctor --fix), Cycles on the CPU
+renders in place of EEVEE and Workbench: look, visible, render work, a line on stderr says so.
 """
 
 import contextlib
@@ -3118,7 +3122,7 @@ def exposure(target=0.45, width=48):
             for _round in range(4):
                 with _png(render.image_settings):
                     render.filepath = png
-                    bpy.ops.render.render(write_still=True)
+                    _render_still()
                 pixels = aif_pixels(png)[:, :, :3]
                 mean = float((pixels @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
                 if abs(mean - target) < 0.02:
@@ -3766,9 +3770,17 @@ def _asset_tree(root):
 # four sides and debug shadings (look --views, --shading), the engine chosen by the machine
 # (engine="AUTO"), data from another .blend (append) and how far a long step is (progress).
 
+def _gpu_off():
+    """BLENDER_AI_FIRST_GPU=off: this Blender must not draw. start --no-gpu sets it, and start
+    sets it where `doctor --fix` found that drawing ends Blender (Mesa on some Windows)."""
+    return os.environ.get("BLENDER_AI_FIRST_GPU", "").strip().lower() in ("off", "0", "no")
+
+
 def _gpu_device():
     """The kind of GPU this Blender draws with: "SOFTWARE" (llvmpipe), a vendor such as
     "NVIDIA", or None when it has no GPU context. Starts the context when nothing did yet."""
+    if _gpu_off():
+        return None
     import gpu as gpu_module
     try:
         return gpu_module.platform.device_type_get()
@@ -3790,6 +3802,75 @@ def _auto_engine():
     if _toon_materials():
         return "EEVEE"
     return "CYCLES" if _gpu_device() in (None, "SOFTWARE") else "EEVEE"
+
+
+_DRAWN = ('BLENDER_WORKBENCH', 'BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT')
+# The engines Cycles stood in for, each said once to the agent.
+_STOOD_IN = set()
+
+
+@contextlib.contextmanager
+def _stand_in(scene):
+    """Cycles on the CPU renders for a while where the scene's engine needs a GPU this Blender
+    has not: no GPU context, or BLENDER_AI_FIRST_GPU=off. The scene keeps its engine.
+
+    Workbench in flat object or single colors (visible) comes out as exactly those colors: an
+    emission override, one sample. Workbench shaded (look --fast, --shading) and EEVEE render
+    the scene's materials and lights at low samples: the layout, not the Workbench look."""
+    engine = scene.render.engine
+    if engine not in _DRAWN or _gpu_device() is not None:
+        yield
+        return
+    import _cycles
+    cycles = scene.cycles
+    denoise = bool(getattr(_cycles, "with_openimagedenoise", False))
+    changes = [(scene.render, "engine", 'CYCLES'), (cycles, "device", 'CPU')]
+    override = None
+    shading = scene.display.shading
+    if engine == 'BLENDER_WORKBENCH' and shading.light == 'FLAT' and \
+            shading.color_type in ('OBJECT', 'SINGLE'):
+        override = bpy.data.materials.new("AIF stand-in")
+        tree = _nodes(override)
+        tree.nodes.clear()
+        emission = tree.nodes.new("ShaderNodeEmission")
+        if shading.color_type == 'OBJECT':
+            info = tree.nodes.new("ShaderNodeObjectInfo")
+            tree.links.new(info.outputs["Color"], emission.inputs["Color"])
+        else:
+            emission.inputs["Color"].default_value = (*shading.single_color, 1.0)
+        out = tree.nodes.new("ShaderNodeOutputMaterial")
+        tree.links.new(emission.outputs[0], out.inputs[0])
+        # One sample, a box filter as narrow as Cycles takes: each pixel one object's color.
+        changes += [(cycles, "samples", 1), (cycles, "use_denoising", False),
+                    (cycles, "pixel_filter_type", 'BOX'), (cycles, "filter_width", 0.01),
+                    (scene.render, "dither_intensity", 0.0)]
+        changes += [(layer, "material_override", override) for layer in scene.view_layers]
+    elif engine == 'BLENDER_WORKBENCH':
+        changes += [(cycles, "samples", 8), (cycles, "use_denoising", denoise)]
+    else:
+        samples = max(8, min(64, scene.eevee.taa_render_samples))
+        changes += [(cycles, "samples", samples), (cycles, "use_denoising", denoise)]
+    if engine not in _STOOD_IN:
+        import sys
+        _STOOD_IN.add(engine)
+        # On stderr: the commands (look, render) leave out what Blender prints.
+        print("no GPU drawing in this Blender: Cycles on the CPU renders in place of {:s}{:s}"
+              .format("Workbench" if engine == 'BLENDER_WORKBENCH' else "EEVEE",
+                      " (look --fast shows the scene's own lights)"
+                      if engine == 'BLENDER_WORKBENCH' else ""), file=sys.stderr)
+    try:
+        with _changed(changes):
+            yield
+    finally:
+        if override is not None:
+            bpy.data.materials.remove(override)
+
+
+def _render_still():
+    """bpy.ops.render.render(write_still=True) of the scene, Cycles standing in for an engine
+    that needs a GPU where this Blender has none (_stand_in)."""
+    with _stand_in(bpy.context.scene):
+        bpy.ops.render.render(write_still=True)
 
 
 def _toon_materials():
@@ -4560,7 +4641,7 @@ def aif_visible(frame=None, width=160):
             image.color_mode = 'RGBA'
             try:
                 scene.frame_set(now if frame is None else frame)
-                bpy.ops.render.render(write_still=True)
+                _render_still()
             finally:
                 image.color_mode = mode
                 scene.frame_set(now)
@@ -4872,7 +4953,7 @@ def aif_render_frame(frame, path):
     scene = bpy.context.scene
     scene.frame_set(frame)
     scene.render.filepath = path
-    bpy.ops.render.render(write_still=True)
+    _render_still()
 
 
 def aif_pixels(path):
@@ -4968,7 +5049,8 @@ def _changed(changes):
         for owner, name, value in changes:
             old = getattr(owner, name)
             # Arrays are views of the property, they would change along.
-            before.append((owner, name, old if isinstance(old, (str, int, float)) else tuple(old)))
+            keep = old is None or isinstance(old, (str, int, float, bpy.types.ID))
+            before.append((owner, name, old if keep else tuple(old)))
             setattr(owner, name, value)
         yield
     finally:
@@ -5138,7 +5220,7 @@ def aif_still(path, frame=None, transparent=False):
             image.color_mode = 'RGB'
         scene.frame_set(now if frame is None else frame)
         try:
-            bpy.ops.render.render(write_still=True)
+            _render_still()
         finally:
             scene.frame_set(now)
     size = render.resolution_percentage / 100
@@ -5162,7 +5244,7 @@ def aif_estimate(start=None, end=None, every=1):
         scene.frame_set((start + end) // 2)
         try:
             began = time.perf_counter()
-            bpy.ops.render.render(write_still=True)
+            _render_still()
             took = time.perf_counter() - began
         finally:
             scene.frame_set(now)
