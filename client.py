@@ -1007,6 +1007,12 @@ def build_parser():
     inspect = commands.add_parser("inspect", help="facts about objects, defaults left out")
     inspect.add_argument("name", help="object name, * and ? work")
 
+    api = commands.add_parser("api", help="the Python API of this Blender, not as remembered")
+    api.add_argument("name", nargs="+", help="TYPE[.PROP], a node type, op MODULE.NAME or "
+                     "find TEXT")
+    api.add_argument("--grep", metavar="TEXT", help="only what has TEXT in its name")
+    api.add_argument("--full", action="store_true", help="do not shorten long answers")
+
     render = commands.add_parser("render", help="render the frames as PNG files")
     render.add_argument("directory")
     render.add_argument("--start", type=int)
@@ -1125,6 +1131,12 @@ def command(args, blender, out, stdin):
     elif name == "inspect":
         found, text = blender.run("result = _aif['aif_inspect']({!r})".format(args.name),
                                   kit=True)
+        out(text, None if found else sys.stderr)
+        return (0 if found else 1), 0
+    elif name == "api":
+        # Looked up in the Blender that runs: Blender 5 renamed much that the agent remembers.
+        found, text = blender.run("result = _aif['aif_api']({!r}, {!r}, {!r})".format(
+            args.name, args.grep, args.full), kit=True)
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
     elif name == "render":
