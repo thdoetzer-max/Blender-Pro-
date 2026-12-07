@@ -6,6 +6,7 @@ From the shell, one command per step of the agent:
     python3 client.py help                      # the helpers that `run` code can use
     python3 client.py run -l "Add a cube" -c "add('cube', flat('Red', '#e8463a'), 'Box')"
     python3 client.py run -l "Build the scene" scene.py
+    python3 client.py run --timeout 30 scene.py  # stopped after 30 s (600 by default, 0: never)
     python3 client.py scene                     # short summary of the scene
     python3 client.py look look.jpg             # small picture of the current frame
     python3 client.py render frames/            # all frames, one visible step per frame
@@ -151,6 +152,7 @@ class BlenderError(RuntimeError):
 class Blender:
     def __init__(self, session=None, pid=None, timeout=3600.0):
         self.session = session or find_session(pid)
+        self.timeout = timeout
         self.sock = socket.create_connection(("127.0.0.1", self.session["port"]), timeout=timeout)
         self.stream = self.sock.makefile("rwb")
         self.requests = 0
@@ -159,8 +161,19 @@ class Blender:
         self.stream.close()
         self.sock.close()
 
+    def wait(self, limit):
+        """Seconds to wait for an answer when the code may run `limit` seconds.
+
+        Never less than the code may run, plus some time for the queue, the undo step and the log.
+        0 is no limit, so no end of the wait either. None: the wait this client was made with.
+        """
+        if limit == 0 or self.timeout is None:
+            return None
+        return max(self.timeout, (limit or 0.0) + 60.0)
+
     def request(self, **request):
         request.setdefault("token", self.session["token"])
+        self.sock.settimeout(self.wait(request.get("timeout")))
         self.requests += 1
         self.stream.write(json.dumps(request).encode("utf-8") + b"\n")
         self.stream.flush()
@@ -187,11 +200,13 @@ class Blender:
         with open(self._kit_file(), "w", encoding="utf-8") as fh:
             fh.write(version + self.key())
 
-    def run(self, code, label="", undo=True, kit=False):
+    def run(self, code, label="", undo=True, kit=False, timeout=None):
         """Run code in Blender. Returns the value of `result`, raises BlenderError on failure.
 
         With `kit` the helpers of kit.py and qc.py can be used. They are sent once per Blender
         and again when they changed, never with every request.
+
+        Code that runs longer than `timeout` seconds is stopped (None or 0: no limit).
         """
         if kit:
             version = blender_side()[1]
@@ -205,14 +220,15 @@ class Blender:
             # One line in front of the code, trim_error() takes it out of the line numbers again.
             guard = 'if globals().get("_aif_kit") != {!r}: raise NameError("aif-kit-missing")\n'
             response = self.request(type="exec", code=guard.format(version) + code, label=label,
-                                    undo=undo)
+                                    undo=undo, timeout=timeout)
             if not response.get("ok") and "aif-kit-missing" in response.get("error", ""):
                 # Blender lost the helpers, for example because another client replaced them.
                 self.load_kit()
                 response = self.request(type="exec", code=guard.format(version) + code,
-                                        label=label, undo=undo)
+                                        label=label, undo=undo, timeout=timeout)
         else:
-            response = self.request(type="exec", code=code, label=label, undo=undo)
+            response = self.request(type="exec", code=code, label=label, undo=undo,
+                                    timeout=timeout)
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
         if response.get("stdout"):
@@ -298,6 +314,8 @@ def build_parser():
     run.add_argument("-l", "--label", default="", help="what this step does, shown in Blender")
     run.add_argument("-c", "--code", help="Python code to run")
     run.add_argument("--no-undo", action="store_true", help="do not make an undo step")
+    run.add_argument("--timeout", type=float, default=600.0, metavar="S",
+                     help="stop the code after S seconds, 0 for no limit (600)")
     run.add_argument("--full", action="store_true", help="do not shorten long output")
     run.add_argument("file", nargs="?", help="file with Python code, '-' or nothing for stdin")
 
@@ -356,7 +374,8 @@ def command(args, blender, out, stdin):
         printed = []
         blender.output = printed.append
         try:
-            result = blender.run(code, label=args.label, undo=not args.no_undo, kit=True)
+            result = blender.run(code, label=args.label, undo=not args.no_undo, kit=True,
+                                 timeout=args.timeout)
         except BlenderError as ex:
             out(cap("".join(printed)) if not args.full else "".join(printed))
             out(trim_error(str(ex), shift=1), sys.stderr)

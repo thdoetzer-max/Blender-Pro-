@@ -28,15 +28,17 @@ The same file works outside the patched build too:
 
 Request, one JSON object per line::
 
-   {"token": "...", "type": "exec", "label": "Add the floor", "code": "..."}
+   {"token": "...", "type": "exec", "label": "Add the floor", "code": "...", "timeout": 600}
 
 Response, one JSON object per line::
 
    {"ok": true, "stdout": "...", "result": ..., "ms": 12.3}
 
 The code runs in a namespace that is kept between requests, with a 3D viewport as context.
-The value of the variable ``result`` is sent back. ``"type": "ping"`` returns the state,
-``"type": "quit"`` ends Blender after the answer.
+The value of the variable ``result`` is sent back. Code that runs longer than ``"timeout"``
+seconds is stopped with an error, so a runaway loop does not cost the scene (no limit when
+it is missing or 0). ``"type": "ping"`` returns the state, ``"type": "quit"`` ends Blender
+after the answer.
 
 Environment variables:
 
@@ -271,6 +273,84 @@ def _request_label(request):
     return "(no label)"
 
 
+class _Timeout(BaseException):
+    """
+    Stops code that runs longer than the timeout of its request. Not an ``Exception``,
+    so ``except Exception`` in that code does not catch it.
+    """
+
+
+class _Watchdog:
+    """
+    Raises `_Timeout` in the thread that creates it once ``seconds`` have passed,
+    unless `stop` was called before.
+
+    Python checks for this exception between its own instructions only. A long call into C
+    (a render, a bake, ``time.sleep``) can not be interrupted, the exception arrives when that
+    call returns and Python runs again.
+    """
+    __slots__ = (
+        "exception",
+        "fired",
+        "ident",
+        "lock",
+        "running",
+        "set_async_exc",
+        "timer",
+    )
+
+    def __init__(self, seconds):
+        import ctypes
+        import threading
+
+        # Prepared here, so `stop` runs as little Python as possible.
+        self.exception = ctypes.py_object(_Timeout)
+        self.ident = ctypes.c_ulong(threading.get_ident())
+        self.set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        # Checking `running` and sending the exception are one step under the lock,
+        # so the exception is never sent after `stop`.
+        self.lock = threading.Lock()
+        self.running = True
+        self.fired = False
+        self.timer = threading.Timer(seconds, self._fire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _fire(self):
+        with self.lock:
+            if self.running:
+                self.fired = True
+                self.set_async_exc(self.ident, self.exception)
+
+    def stop(self):
+        """
+        Call right after the code ended. No exception arrives after this.
+        """
+        with self.lock:
+            self.running = False
+            if self.fired:
+                # Sent but maybe not raised yet, the code ended in between.
+                # Take it back, it must not hit Blender's own code later.
+                self.set_async_exc(self.ident, None)
+        self.timer.cancel()
+
+
+def _exec(code_compiled, namespace, timeout):
+    """
+    Run the code, stopped by `_Timeout` after ``timeout`` seconds (0 for no limit).
+    """
+    import threading
+
+    if not 0.0 < timeout < threading.TIMEOUT_MAX:
+        exec(code_compiled, namespace)
+        return
+    watchdog = _Watchdog(timeout)
+    try:
+        exec(code_compiled, namespace)
+    finally:
+        watchdog.stop()
+
+
 def _request_execute(request):
     import contextlib
     import io
@@ -291,6 +371,9 @@ def _request_execute(request):
     code = request.get("code")
     if not isinstance(code, str):
         return {"ok": False, "error": "The request has no code"}
+    timeout = request.get("timeout") or 0.0
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return {"ok": False, "error": "The timeout is not a number"}
     label = _request_label(request)
 
     state = _state
@@ -306,7 +389,12 @@ def _request_execute(request):
         code_compiled = compile(code, "<ai-first>", 'exec')
         with contextlib.redirect_stdout(stdout):
             with bpy.context.temp_override(**_context_override()):
-                exec(code_compiled, namespace)
+                _exec(code_compiled, namespace, timeout)
+    except _Timeout:
+        # The last line would name the class of this module, say what happened instead.
+        error = traceback.format_exc().rstrip("\n").rpartition("\n")[0] + (
+            "\nTimeoutError: the code ran longer than {:g} s and was stopped\n".format(timeout)
+        )
     except BaseException:
         # Also `SystemExit`, the code of the agent must not end Blender by accident.
         error = traceback.format_exc()
