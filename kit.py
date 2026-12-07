@@ -189,6 +189,14 @@ A texture again into the same input replaces the one before.
       energy=, lens= of ob.data, strength=, color= of a material or world are found;
       other paths: key(ob, 24, "data.energy") keys as is, **{"data.energy": 5} sets;
       interp until the next key: BEZIER EASE_IN EASE_OUT CONSTANT ...
+  keys(ob, path=None)   the frames ob has keys at: [1, 24]
+  fcurves(ob, path=None)   its F-curves, Blender 5 channelbags too ("location", "data.energy")
+  loop(ob, path=None, mode="REPEAT", offset=False)   the keys repeat for ever; MIRROR: there
+      and back; offset: each round goes on from the last (a walk)
+  shake(ob, strength=0.1, scale=8.0, path="location", seed=0)   random shake on top of the
+      motion (handheld camera, rumble); strength in meters, degrees for rotation_euler
+  track NAME [--start N] [--end N] [--step N]   where objects are frame by frame: x y z, the
+      lowest point, speed per second; motion checked by numbers
 ## rigging: armatures and bones; no helpers yet, use bpy
 ## physics: rigid bodies, cloth, baking; no helpers yet, use bpy
 ## render: settings and output
@@ -2989,6 +2997,88 @@ def exposure(target=0.45, width=48):
 
 
 # -----------------------------------------------------------------------------
+# Wave 9, animation: the F-curves of Blender 5 (they live in channelbags of slotted actions, so
+# ob.animation_data.action.fcurves, which LLMs write from memory, fails), repeating motion and
+# shaking without key after key.
+
+def _anim_owner(ob, path):
+    """(ID that holds the property, its path there): "data.energy" is on ob.data."""
+    if path and path.startswith("data."):
+        return ob.data, path[5:]
+    return ob, path
+
+
+def fcurves(ob, path=None):
+    """The F-curves of ob (and of ob.data for paths "data.x"), Blender 5 slotted actions
+    included; path filters them: "location", "rotation_euler", "data.energy". Returns a list."""
+    import re
+    # "location[2]" is one curve: its path and its index.
+    match = re.fullmatch(r"(.+)\[(\d+)\]", path or "")
+    name, index = (match.group(1), int(match.group(2))) if match else (path, None)
+    found = []
+    for owner, prefix in ((ob, ""), (getattr(ob, "data", None), "data.")):
+        if owner is None:
+            continue
+        for curve in _fcurves(owner):
+            full = prefix + curve.data_path
+            if name is None or (full == name and index in (None, curve.array_index)):
+                found.append(curve)
+    return found
+
+
+def _anim_curves(ob, path, need_keys=True):
+    curves = fcurves(ob, path)
+    if not curves and need_keys:
+        raise ValueError("{:s} has no keys{:s}: key it first, key(ob, frame, ...)".format(
+            ob.name, "" if path is None else " on " + path))
+    return curves
+
+
+def loop(ob, path=None, mode="REPEAT", offset=False):
+    """The keys of ob repeat before and after them for ever: mode REPEAT, or MIRROR (there and
+    back); offset: each round goes on from where the last ended (a walk). Returns the curves."""
+    mode = mode.upper()
+    if mode not in ("REPEAT", "MIRROR"):
+        raise ValueError("mode is REPEAT or MIRROR, not {!r}".format(mode))
+    curves = _anim_curves(ob, path)
+    for curve in curves:
+        cycles = next((m for m in curve.modifiers if m.type == 'CYCLES'), None) or \
+            curve.modifiers.new('CYCLES')
+        kind = ('REPEAT_OFFSET' if offset else 'REPEAT') if mode == "REPEAT" else 'MIRROR'
+        cycles.mode_before = cycles.mode_after = kind
+    return curves
+
+
+def shake(ob, strength=0.1, scale=8.0, path="location", seed=0):
+    """Random shaking on top of ob's motion: a camera in the hand, a rumble. strength in the
+    units of path (meters, or degrees for rotation_euler), scale: frames between turns. Keys
+    the current value first if path has none. Again: the shake is set anew. Returns the curves."""
+    curves = fcurves(ob, path)
+    if not curves:
+        owner, name = _anim_owner(ob, path)
+        owner.keyframe_insert(name, frame=bpy.context.scene.frame_start)
+        curves = fcurves(ob, path)
+    amount = math.radians(strength) if path.startswith("rotation_euler") else strength
+    for index, curve in enumerate(curves):
+        noise = next((m for m in curve.modifiers if m.type == 'NOISE'), None) or \
+            curve.modifiers.new('NOISE')
+        # REPLACE adds (noise - 0.5) * strength: around the value. ADD would add noise * strength,
+        # which is never below the value, and the object would drift off to one side.
+        noise.blend_type = 'REPLACE'
+        noise.strength = 2 * amount
+        noise.scale = scale
+        noise.phase = 1 + 7.3 * (seed + index)
+    return curves
+
+
+def keys(ob, path=None):
+    """The frames ob (or ob.data) has keys at, sorted: [1, 24, 48]."""
+    frames = {round(point.co.x, 3) for curve in fcurves(ob, path)
+              for point in curve.keyframe_points}
+    return sorted(int(f) if f == int(f) else f for f in frames)
+
+
+# -----------------------------------------------------------------------------
 # Used by the commands of client.py
 
 def _num(value):
@@ -3095,6 +3185,49 @@ def _facts(ob):
     if paths:
         lines.append("  animated " + ", ".join(paths[:6]) + (" ..." if len(paths) > 6 else ""))
     return lines
+
+
+def aif_track(pattern, start=None, end=None, step=None, limit=24):
+    """Where objects are, frame by frame: world position, the lowest point of what renders
+    (z), and the speed in units per second, for motion checked by numbers. Returns
+    [found, text]."""
+    import fnmatch
+    scene = bpy.context.scene
+    obs = [ob for ob in scene.objects if fnmatch.fnmatchcase(ob.name, pattern)]
+    if not obs:
+        import difflib
+        close = difflib.get_close_matches(pattern, [ob.name for ob in scene.objects], 3)
+        return [False, "no object {:s}{:s}".format(
+            pattern, ", close: " + ", ".join(close) if close else "")]
+    start = scene.frame_start if start is None else start
+    end = scene.frame_end if end is None else end
+    if step is None:
+        step = max(1, math.ceil((end - start + 1) / 12))
+    frames = list(range(start, end + 1, step))
+    if frames[-1] != end:
+        frames.append(end)
+    fps = scene.render.fps / scene.render.fps_base
+    now = scene.frame_current
+    lines = []
+    try:
+        for ob in obs[:4]:
+            lines.append("{:s}: frame x y z bottom speed".format(ob.name))
+            last = None
+            for number in frames[:limit]:
+                scene.frame_set(number)
+                place = ob.matrix_world.translation.copy()
+                bottom = _lowest_z(ob)
+                speed = "" if last is None else _num(
+                    (place - last[1]).length / ((number - last[0]) / fps))
+                lines.append("  {:d} {:s} {:s} {:s} {:s} {:s}".format(
+                    number, _num(place.x), _num(place.y), _num(place.z),
+                    "-" if bottom is None else _num(bottom), speed).rstrip())
+                last = (number, place)
+    finally:
+        scene.frame_set(now)
+    if len(obs) > 4:
+        lines.append("... and {:d} more objects".format(len(obs) - 4))
+    return [True, "\n".join(lines)]
 
 
 def aif_inspect(pattern, limit=8):

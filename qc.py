@@ -476,6 +476,31 @@ def _qc7_reads_uv(material):
     return False
 
 
+def _qc9_keys(scene):
+    """(first and last key frame of everything keyed, keys outside the range per object, endless)
+    endless: a curve repeats (Cycles, Noise) or drivers move things: motion has no end."""
+    first = last = None
+    endless = False
+    outside = {}
+    for ob in scene.objects:
+        owners = [ob, ob.data] + [slot.material for slot in ob.material_slots if slot.material]
+        frames = []
+        for owner in owners:
+            anim = getattr(owner, "animation_data", None)
+            if anim is None:
+                continue
+            endless = endless or bool(anim.drivers)
+            for curve in _fcurves(owner):  # noqa: F821, from kit.py
+                endless = endless or any(not m.mute for m in curve.modifiers)
+                frames += [point.co.x for point in curve.keyframe_points]
+        if frames:
+            first = min(frames + ([first] if first is not None else []))
+            last = max(frames + ([last] if last is not None else []))
+            if max(frames) < scene.frame_start or min(frames) > scene.frame_end:
+                outside[ob.name] = (min(frames), max(frames))
+    return first, last, outside, endless
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -622,6 +647,22 @@ def qc_scene():
     if scene.frame_end > scene.frame_start and not _scene_animated(scene):
         found.append(["W", "no-animation", "{:d} frames but nothing is animated".format(
             scene.frame_end - scene.frame_start + 1)])
+
+    first, last, outside, endless = _qc9_keys(scene)
+    if outside:
+        found.append(["W", "keys-outside", "keys only outside frames {:d}-{:d}, the motion is "
+                      "never seen: {:s}".format(scene.frame_start, scene.frame_end, ", ".join(
+                          "{:s} ({:g}-{:g})".format(name, *span) for name, span in
+                          sorted(outside.items())[:4]))])
+    moving = any(ob.particle_systems or ob.rigid_body or
+                 any(mod.type in _SIMULATIONS for mod in ob.modifiers) for ob in scene.objects)
+    span = scene.frame_end - scene.frame_start
+    # Half the film or more without any key: the motion stopped and the rest is a still.
+    if (last is not None and not endless and not moving and span >= 8 and not outside and
+            last < scene.frame_start + span / 2):
+        found.append(["W", "motion-ends", "everything stops at frame {:g} of {:d}-{:d}, the "
+                      "rest is a still: key later, loop() it or shorten clear(N)".format(
+                          last, scene.frame_start, scene.frame_end)])
 
     default = [ob.name for ob in objects if _DEFAULT_NAME.match(ob.name)]
     if len(default) >= 3:

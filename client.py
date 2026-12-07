@@ -1028,6 +1028,12 @@ def build_parser():
     inspect = commands.add_parser("inspect", help="facts about objects, defaults left out")
     inspect.add_argument("name", help="object name, * and ? work")
 
+    track = commands.add_parser("track", help="where objects are, frame by frame")
+    track.add_argument("name", help="object name, * and ? work")
+    track.add_argument("--start", type=int)
+    track.add_argument("--end", type=int)
+    track.add_argument("--step", type=positive)
+
     api = commands.add_parser("api", help="the Python API of this Blender, not as remembered")
     api.add_argument("name", nargs="+", help="TYPE[.PROP], a node type, op MODULE.NAME or "
                      "find TEXT")
@@ -1165,6 +1171,11 @@ def command(args, blender, out, stdin):
     elif name == "inspect":
         found, text = blender.run("result = _aif['aif_inspect']({!r})".format(args.name),
                                   kit=True)
+        out(text, None if found else sys.stderr)
+        return (0 if found else 1), 0
+    elif name == "track":
+        found, text = blender.run("result = _aif['aif_track']({!r}, {!r}, {!r}, {!r})".format(
+            args.name, args.start, args.end, args.step), kit=True)
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
     elif name == "api":
