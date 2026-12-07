@@ -237,7 +237,7 @@ def cli(*argv):
 
 
 def run(code):
-    exit_code, text = cli("run", "-c", code)
+    exit_code, text = cli("run", "--quiet", "-c", code)
     if exit_code:
         raise RuntimeError(text)
     return text
@@ -265,12 +265,12 @@ def test_fixes(seen):
     run(NEW_SCENE)
     run(SETUP)
     for what, code, hint, fix, shown in FIXES:
-        exit_code, text = cli("run", "-c", code)
+        exit_code, text = cli("run", "--quiet", "-c", code)
         seen.append(text)
         ok = exit_code == 1 and hint in text
         fixed = ""
         if ok and fix is not None:
-            fix_code, fixed = cli("run", "-c", fix)
+            fix_code, fixed = cli("run", "--quiet", "-c", fix)
             # The fix runs, and without a warning on stderr: no deprecated name either.
             ok = fix_code == 0 and printed(fixed) == (shown or "")
         check("4.x code, the hint names its 5.x fix, which runs: " + what, ok,
@@ -280,10 +280,10 @@ def test_fixes(seen):
 def test_close(seen):
     fresh()
     for what, code, end in CLOSE:
-        exit_code, text = cli("run", "-c", code)
+        exit_code, text = cli("run", "--quiet", "-c", code)
         seen.append(text)
         check("did you mean, " + what, exit_code == 1 and end in text, short(text))
-    exit_code, text = cli("run", "-c", "ob.locaton = (0, 0, 1)")
+    exit_code, text = cli("run", "--quiet", "-c", "ob.locaton = (0, 0, 1)")
     seen.append(text)
     check("a typo Python finds itself: its 'Did you mean', nothing added",
           exit_code == 1 and text == "line 1 of your code\nAttributeError: 'Object' object has no "
@@ -293,12 +293,12 @@ def test_close(seen):
 def test_polls(seen):
     for what, code, hint, fix, shown in POLLS:
         fresh()
-        exit_code, text = cli("run", "-c", code)
+        exit_code, text = cli("run", "--quiet", "-c", code)
         seen.append(text)
         ok = exit_code == 1 and hint in text
         fixed = ""
         if ok and fix is not None:
-            fix_code, fixed = cli("run", "-c", fix)
+            fix_code, fixed = cli("run", "--quiet", "-c", fix)
             ok = fix_code == 0 and printed(fixed) == (shown or "")
         check("poll failed, the hint says what the operator needs: " + what, ok,
               short(text) + (" || fix: " + short(fixed) if fixed else ""))
@@ -307,7 +307,7 @@ def test_polls(seen):
 def test_plain():
     fresh()
     for code, expected in PLAIN:
-        exit_code, text = cli("run", "-c", code)
+        exit_code, text = cli("run", "--quiet", "-c", code)
         check("an error without a known fix comes as it is: " + code,
               exit_code == 1 and not added(text) and (expected is None or text == expected),
               short(text))
@@ -352,14 +352,14 @@ def test_short(seen):
 
 def test_robust(work):
     fresh()
-    exit_code, text = cli("run", "-c", "class Odd(Exception):\n    def __str__(self):\n"
+    exit_code, text = cli("run", "--quiet", "-c", "class Odd(Exception):\n    def __str__(self):\n"
                                        "        raise RuntimeError('no text')\nraise Odd()")
     check("an error whose message itself fails: the error comes, nothing added, no internal error",
           exit_code == 1 and text.startswith("line 4 of your code\n") and "Odd" in text and
           not added(text) and "Internal error" not in text, short(text))
     # A dict raises its KeyError in C, as a bpy collection does: the subscript of the agent is
     # where it failed, the search asks keys() of it.
-    exit_code, text = cli("run", "-c", (
+    exit_code, text = cli("run", "--quiet", "-c", (
         "class Broken(dict):\n"
         "    def keys(self):\n"
         "        raise RuntimeError('keys broke')\n"
@@ -368,14 +368,14 @@ def test_robust(work):
     check("a failure inside the hint search loses nothing of the error",
           exit_code == 1 and text == "line 5 of your code\n"
           "KeyError: 'bpy_prop_collection[key]: key \"x\" not found'\n", short(text))
-    exit_code, text = cli("run", "-c", "calls = []\ndef objects():\n    calls.append(1)\n"
+    exit_code, text = cli("run", "--quiet", "-c", "calls = []\ndef objects():\n    calls.append(1)\n"
                                        "    return bpy.data.objects\nobjects()['Cubee']")
     calls = run("result = len(calls)").strip()
     check("the hint search only looks things up, it never calls the agent's code again",
           exit_code == 1 and calls == "1" and not added(text),
           "%s calls, %s" % (calls, short(text)))
     run("def find(key):\n    return things[key]\nthings = bpy.data.objects")
-    exit_code, text = cli("run", "-c", "def other(key):\n    return mats__[key]\n"
+    exit_code, text = cli("run", "--quiet", "-c", "def other(key):\n    return mats__[key]\n"
                                        "mats__ = bpy.data.materials\nfind('Cubee')")
     check("a function of an earlier step: no names from this step's code at its columns",
           exit_code == 1 and "KeyError" in text and not added(text), short(text))
