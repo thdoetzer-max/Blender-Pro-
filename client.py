@@ -1,7 +1,8 @@
-"""Client for the command channel of the AI-first Blender (scripts/startup/bl_ai_first.py).
+"""Client for the command channel of the AI-first Blender (bl_ai_first.py).
 
 From the shell, one command per step of the agent:
 
+    python3 client.py start                     # a headless Blender, unless one runs already
     python3 client.py ping
     python3 client.py help                      # the helpers that `run` code can use
     python3 client.py run -l "Add a cube" -c "add('cube', flat('Red', '#e8463a'), 'Box')"
@@ -18,6 +19,12 @@ From the shell, one command per step of the agent:
     python3 client.py save film.blend
     python3 client.py log actions.txt           # all actions so far, into a file
     python3 client.py stats                     # what this session cost the agent so far
+    python3 client.py checkpoint before-light   # keep the scene as it is now
+    python3 client.py restore before-light      # and go back to it
+    python3 client.py stop
+
+`start` takes the Blender from --blender, $BLENDER_AI_FIRST_BLENDER or `blender` on the PATH.
+A Python with the bpy module from PyPI works too: --blender path/to/python.
 
 As a module:
 
@@ -33,20 +40,31 @@ lines of the agent. `stats` counts what the agent wrote and read, so savings can
 """
 import argparse
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import socket
+import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MODULE = os.path.join(HERE, "bl_ai_first.py")
 BLENDER_SIDE = ("kit.py", "qc.py")
 # What an agent types in front of every command, counted as written by it.
 COMMAND_PREFIX = "python3 client.py "
 OUTPUT_LIMIT = 1500
+# All an agent needs to read when there is no Blender, so it is kept short.
+NO_BLENDER = "No running AI-first Blender. Start one: python3 client.py start"
+START_TIMEOUT = 120.0
+# How long a Blender that runs may take to answer `start`, or to quit.
+ANSWER_TIMEOUT = 30.0
+CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def session_dir():
@@ -55,36 +73,85 @@ def session_dir():
 
 
 def pid_alive(pid):
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
         return True
-    return True
+    # A process that has ended, but whose parent has not waited for it yet, is gone as well.
+    # Seen where the first process of a container does not reap orphans.
+    try:
+        with open("/proc/{:d}/stat".format(pid), encoding="utf-8") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
 
 
-def find_session(pid=None):
-    """The session file of the given process, or of the newest running Blender."""
+def _pid_alive_windows(pid):
+    # os.kill(pid, 0) would send Ctrl-C there.
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # Access denied: it runs, as another user.
+    code = ctypes.c_ulong()
+    ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+    kernel32.CloseHandle(handle)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def sessions(pid=None):
+    """Sessions of the Blenders whose process runs, newest first.
+
+    A Blender that crashed leaves its session file behind, such files are removed. The process
+    ID of one can belong to another program by now, connect() skips those.
+    """
     directory = session_dir()
-    sessions = []
+    found = []
     for name in os.listdir(directory) if os.path.isdir(directory) else []:
-        if not (name.startswith("session-") and name.endswith(".json")):
+        match = re.match(r"session-(\d+)\.json$", name)
+        if not match:
             continue
         path = os.path.join(directory, name)
+        if not pid_alive(int(match.group(1))):
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            continue
+        if pid is not None and int(match.group(1)) != pid:
+            continue
         try:
             with open(path, encoding="utf-8") as fh:
                 session = json.load(fh)
+            found.append((os.path.getmtime(path), session))
         except (OSError, ValueError):
             continue
-        if pid is not None and session.get("pid") != pid:
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [session for _time, session in found if isinstance(session, dict)]
+
+
+def connect(pid=None, timeout=3600.0):
+    """(session, socket) of the newest Blender that takes a connection."""
+    for session in sessions(pid):
+        try:
+            sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=5.0)
+        except (OSError, KeyError, TypeError):
+            # Nothing listens there: its process ID was given to another program.
             continue
-        if not pid_alive(session.get("pid", -1)):
-            continue
-        sessions.append((os.path.getmtime(path), session))
-    if not sessions:
-        raise RuntimeError("No running AI-first Blender found in " + directory)
-    return max(sessions, key=lambda item: item[0])[1]
+        sock.settimeout(timeout)
+        return session, sock
+    raise RuntimeError(NO_BLENDER)
+
+
+def find_session(pid=None):
+    """The session of the given process, or of the newest Blender that takes a connection."""
+    session, sock = connect(pid, timeout=5.0)
+    sock.close()
+    return session
 
 
 def blender_side():
@@ -152,9 +219,12 @@ class BlenderError(RuntimeError):
 
 class Blender:
     def __init__(self, session=None, pid=None, timeout=3600.0):
-        self.session = session or find_session(pid)
         self.timeout = timeout
-        self.sock = socket.create_connection(("127.0.0.1", self.session["port"]), timeout=timeout)
+        if session is None:
+            self.session, self.sock = connect(pid, timeout)
+        else:
+            self.session = session
+            self.sock = socket.create_connection(("127.0.0.1", session["port"]), timeout=timeout)
         self.stream = self.sock.makefile("rwb")
         self.requests = 0
 
@@ -243,6 +313,15 @@ class Blender:
 # -----------------------------------------------------------------------------
 # What a session costs the agent
 
+def remove_leftovers(directory):
+    """Files of Blenders that are gone."""
+    for name in os.listdir(directory):
+        match = re.match(r"(?:usage-(\d+)\.json|kit-(\d+))$", name)
+        if match and not pid_alive(int(match.group(1) or match.group(2))):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(directory, name))
+
+
 class Usage:
     """Counts per Blender what the agent wrote and read, in usage-<pid>.json next to the session."""
     KEYS = ("commands", "written", "read", "pictures", "pixels", "requests")
@@ -267,12 +346,7 @@ class Usage:
             data[key] += value
         with open(self.path, "w", encoding="utf-8") as fh:
             json.dump(dict(data, session=self.session), fh)
-        # Files of Blenders that are gone.
-        directory = os.path.dirname(self.path)
-        for name in os.listdir(directory):
-            match = re.match(r"(?:usage-(\d+)\.json|kit-(\d+))$", name)
-            if match and not pid_alive(int(match.group(1) or match.group(2))):
-                os.remove(os.path.join(directory, name))
+        remove_leftovers(os.path.dirname(self.path))
 
     def text(self):
         data = self.read()
@@ -302,10 +376,317 @@ class Output:
         self("{:s} {:d}x{:d}".format(path, *size))
 
 
+def state_line(state):
+    return json.dumps(state, separators=(",", ":"))
+
+
+# -----------------------------------------------------------------------------
+# Starting and ending Blender
+
+def find_blender(given=None):
+    """(path of the Blender to start, None), or (None, one line that says what to do)."""
+    given = given or os.environ.get("BLENDER_AI_FIRST_BLENDER")
+    path = shutil.which(os.path.expanduser(given or "blender"))
+    if path:
+        return os.path.abspath(path), None
+    return None, "No Blender {:s}. Give its path: python3 client.py start --blender PATH".format(
+        "at " + given if given else "on the PATH")
+
+
+def headless_command(blender):
+    if os.path.basename(blender).lower().startswith("python"):
+        # A Python with the bpy module from PyPI.
+        return [blender, MODULE]
+    return [blender, "-b", "--factory-startup", "--python", MODULE]
+
+
+def launch(command, directory):
+    """Start Blender so that it outlives this client. Returns (process, file of its output)."""
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # Named after the process ID of Blender once that is known.
+    output = os.path.join(directory, "blender-start-{:d}.out".format(os.getpid()))
+    if os.name == "nt":
+        detach = dict(creationflags=subprocess.DETACHED_PROCESS |
+                      subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        detach = dict(start_new_session=True)
+    try:
+        with open(output, "wb") as fh:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=fh,
+                                       stderr=subprocess.STDOUT, **detach)
+    except OSError:
+        os.remove(output)
+        raise
+    path = os.path.join(directory, "blender-{:d}.out".format(process.pid))
+    try:
+        os.replace(output, path)
+    except OSError:
+        # Windows does not rename a file that another process has open.
+        path = output
+    return process, path
+
+
+def wait_answer(process, timeout=START_TIMEOUT):
+    """State of the Blender just started, once it answers. None if it ended or took too long."""
+    session = os.path.join(session_dir(), "session-{:d}.json".format(process.pid))
+    end = time.monotonic() + timeout
+    while process.poll() is None and time.monotonic() < end:
+        if os.path.exists(session):
+            try:
+                blender = Blender(pid=process.pid, timeout=10.0)
+                try:
+                    return blender.ping()["result"]
+                finally:
+                    blender.close()
+            except (RuntimeError, OSError, ValueError, KeyError):
+                pass
+        time.sleep(0.05)
+    return None
+
+
+def last_lines(path, count=10):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [line.rstrip()[:200] for line in fh if line.strip()]
+    except OSError:
+        return "(no output)"
+    return "\n".join(lines[-count:]) or "(no output)"
+
+
+def start_blender(args, out):
+    """Start a headless Blender, unless one answers already. Prints its state."""
+    try:
+        blender = Blender(pid=args.pid, timeout=ANSWER_TIMEOUT)
+    except RuntimeError:
+        blender = None
+    if blender is not None:
+        try:
+            out(state_line(blender.ping()["result"]))
+            return 0
+        except socket.timeout:
+            out("Blender {:d} runs but does not answer. End it: python3 client.py stop".format(
+                blender.session["pid"]), sys.stderr)
+            return 1
+        except (BlenderError, OSError, ValueError, KeyError):
+            # Another program listens on the port of a Blender that is gone.
+            pass
+        finally:
+            blender.close()
+
+    path, hint = find_blender(args.blender)
+    if path is None:
+        out(hint, sys.stderr)
+        return 1
+    try:
+        process, output = launch(headless_command(path), session_dir())
+    except OSError as ex:
+        out("{:s} could not be started: {:s}".format(path, ex.strerror or str(ex)), sys.stderr)
+        return 1
+    state = wait_answer(process)
+    if state is not None:
+        out(state_line(state))
+        return 0
+    if process.poll() is None:
+        # Of no use to the agent, and the next start would add one more.
+        process.kill()
+        process.wait()
+        text = "Blender did not answer within {:.0f} s".format(START_TIMEOUT)
+    else:
+        text = "Blender ended while starting, exit code {:d}".format(process.returncode)
+    out("{:s}. Its last output:\n{:s}".format(text, last_lines(output)), sys.stderr)
+    return 1
+
+
+def wait_gone(pid, timeout):
+    end = time.monotonic() + timeout
+    while pid_alive(pid):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def runs_channel(pid):
+    """Checked before a process is ended by force, its ID may have gone to another program.
+
+    Every Blender that start() brings up has the channel module on its command line.
+    """
+    try:
+        with open("/proc/{:d}/cmdline".format(pid), "rb") as fh:
+            command = fh.read().decode("utf-8", "replace")
+    except OSError:
+        try:
+            command = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                     capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            # Windows has neither, there the session file and the port have to do.
+            return os.name == "nt"
+    return os.path.basename(MODULE) in command
+
+
+def end_process(pid):
+    """For a Blender stuck in code that does not return. True once the process is gone."""
+    # SIGTERM still lets a headless Blender remove its session file, SIGKILL is for one that
+    # is stuck in C code. On Windows both end the process at once.
+    for number in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        with contextlib.suppress(OSError):
+            os.kill(pid, number)
+        if wait_gone(pid, 5.0):
+            return True
+    return False
+
+
+def forget(pid, key):
+    """Remove the files of a Blender that was ended on purpose.
+
+    Not those of one that crashed: its checkpoints are the only copy of the work then, and its
+    output says what happened.
+    """
+    directory = session_dir()
+    for name in ("session-{:d}.json", "blender-{:d}.out"):
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(directory, name.format(pid)))
+    shutil.rmtree(os.path.join(directory, "checkpoints-" + key), ignore_errors=True)
+    remove_leftovers(directory)
+
+
+def stop_blender(args, out):
+    """Quit Blender and wait until its process is gone. Prints nothing when that worked."""
+    end = time.monotonic() + ANSWER_TIMEOUT
+    try:
+        blender = Blender(pid=args.pid, timeout=ANSWER_TIMEOUT)
+    except RuntimeError:
+        out("No AI-first Blender running")
+        return 0
+    pid, key = blender.session["pid"], blender.key()
+    try:
+        answer = blender.request(type="quit")
+    except (BlenderError, OSError, ValueError):
+        # Gone before the answer was read, or stuck in code that does not return.
+        answer = {"ok": True}
+    blender.close()
+    if not answer.get("ok"):
+        # Another program has the process ID and the port of a Blender that is gone.
+        out("Blender {:d} refused to quit: {:s}".format(pid, answer.get("error", "")),
+            sys.stderr)
+        return 1
+    if not wait_gone(pid, end - time.monotonic()):
+        if not (runs_channel(pid) and end_process(pid)):
+            out("Blender {:d} did not quit within {:.0f} s".format(pid, ANSWER_TIMEOUT),
+                sys.stderr)
+            return 1
+        out("Blender {:d} did not quit within {:.0f} s and was ended".format(pid, ANSWER_TIMEOUT))
+    forget(pid, key)
+    return 0
+
+
+# -----------------------------------------------------------------------------
+# Checkpoints
+
+# Opening a checkpoint replaces all data in Blender, so what the variables of the agent point to
+# (`ball = add(...)`) is gone. They are pointed to the data of the same path in the checkpoint,
+# `bpy.data.objects['Ball']`: the path they have now or, for data removed since the checkpoint,
+# the one they had then. The helpers and all other variables stay as they are.
+PATHS = '''\
+def _aif_paths(namespace):
+    """Where variables point to: bpy.data.objects['Ball'], "" for data that was removed."""
+    def where(value):
+        if not isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            return None
+        try:
+            text = repr(value)
+        except ReferenceError:
+            return ""
+        if text.startswith("bpy.data."):
+            return text
+        return "" if text.endswith(" invalid>") else None
+    paths = {}
+    for name, value in namespace.items():
+        if type(value) in (list, tuple):
+            found = [where(item) for item in value]
+            if any(text is not None for text in found):
+                paths[name] = found
+        elif where(value) is not None:
+            paths[name] = where(value)
+    return paths
+'''
+
+RESTORE = PATHS + '''\
+def _aif_restore(namespace, name, path):
+    before = namespace.get("_aif_points", {}).get(name, {})
+    now = _aif_paths(namespace)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    def again(text, old, value):
+        text = text or (old if text == "" else None)
+        try:
+            return eval(text, {"bpy": bpy}) if text else value
+        except Exception:
+            return value
+    for var, text in now.items():
+        value, old = namespace[var], before.get(var)
+        if isinstance(text, list):
+            old = old if isinstance(old, list) else []
+            items = [again(text[i], old[i] if i < len(old) else None, item)
+                     for i, item in enumerate(value)]
+            if type(value) is list:
+                value[:] = items
+            else:
+                namespace[var] = tuple(items)
+        else:
+            namespace[var] = again(text, old if isinstance(old, str) else None, value)
+'''
+
+
+def checkpoint_names(directory):
+    """Names of the checkpoints, oldest first."""
+    try:
+        files = [name for name in os.listdir(directory) if name.endswith(".blend")]
+    except OSError:
+        return []
+    files.sort(key=lambda name: os.path.getmtime(os.path.join(directory, name)))
+    return [name[:-len(".blend")] for name in files]
+
+
+def checkpoint(args, blender, out):
+    """checkpoint NAME, restore NAME, or the names of the checkpoints. Returns the exit code."""
+    directory = os.path.join(session_dir(), "checkpoints-" + blender.key())
+    names = checkpoint_names(directory)
+    if args.name is None:
+        out(" ".join(names) or "no checkpoints")
+        return 0
+    path = os.path.join(directory, args.name + ".blend")
+    if args.command == "restore":
+        if args.name not in names:
+            out("No checkpoint {:s}, there are{:s}".format(
+                args.name, ": " + " ".join(names) if names else " none"), sys.stderr)
+            return 1
+        blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
+                    "del _aif_paths, _aif_restore\n".format(args.name, path),
+                    label="Go back to checkpoint " + args.name, undo=False)
+        return 0
+    if not CHECKPOINT_NAME.fullmatch(args.name):
+        out("A checkpoint name has only A-Z a-z 0-9 _ -", sys.stderr)
+        return 1
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # A copy: the file that is open in Blender stays the same.
+    blender.run(PATHS + "bpy.ops.wm.save_as_mainfile(filepath={!r}, copy=True)\n"
+                "_aif_points = globals().get('_aif_points', {{}})\n"
+                "_aif_points[{!r}] = _aif_paths(globals())\n"
+                "del _aif_paths\n".format(path, args.name),
+                label="Keep the scene as checkpoint " + args.name, undo=False)
+    # Blender keeps a file it replaces as NAME.blend1, a checkpoint needs no history.
+    with contextlib.suppress(OSError):
+        os.remove(path + "1")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--pid", type=int, help="process ID of the Blender to talk to")
     commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("start", help="start a headless Blender, unless one runs")
+    start.add_argument("--blender", help="the Blender to start, or a Python with bpy")
+    commands.add_parser("stop", help="quit Blender")
     commands.add_parser("ping", help="state of Blender")
     commands.add_parser("help", help="the helpers that `run` code can use")
     commands.add_parser("scene", help="short summary of the scene")
@@ -354,6 +735,10 @@ def build_parser():
     check.add_argument("directory", nargs="?", help="rendered frames")
     check.add_argument("--video", help="video made from the frames")
     check.add_argument("--frames", type=int, help="number of frames there should be")
+
+    point = commands.add_parser("checkpoint", help="keep the scene to go back to it later")
+    point.add_argument("name", nargs="?", help="letters, digits, _ and -; none: list them")
+    commands.add_parser("restore", help="go back to a checkpoint").add_argument("name")
     return parser
 
 
@@ -365,7 +750,9 @@ def command(args, blender, out, stdin):
     if name == "help":
         pass
     elif name == "ping":
-        out(json.dumps(blender.ping()["result"], separators=(",", ":")))
+        out(state_line(blender.ping()["result"]))
+    elif name in ("checkpoint", "restore"):
+        return checkpoint(args, blender, out), 0
     elif name == "run":
         if args.code is not None:
             code, extra = args.code, 0
@@ -459,6 +846,11 @@ def main(argv=None, stdin=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
     out = Output()
+    # These two bring a Blender up and end it, they work without one.
+    if args.command == "start":
+        return start_blender(args, out)
+    if args.command == "stop":
+        return stop_blender(args, out)
     if args.command == "help":
         out(reference())
     try:
