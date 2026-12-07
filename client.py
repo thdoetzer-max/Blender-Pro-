@@ -402,6 +402,9 @@ class Blender:
         self.response = {}
         # Blender's line on what became of the step before, whose client left.
         self.output_note = lambda text: sys.stderr.write(text + "\n")
+        # How far a long step is, while it runs.
+        self.output_progress = lambda text: (sys.stderr.write("... " + text + "\n"),
+                                             sys.stderr.flush())
 
     def close(self):
         self.stream.close()
@@ -422,6 +425,9 @@ class Blender:
 
     def request(self, **request):
         request.setdefault("token", self.session["token"])
+        if request.get("type") == "exec":
+            # Lines on how far a long step is come before the answer.
+            request.setdefault("stream", True)
         if request.get("type") == "exec" and "cwd" not in request:
             # Relative paths in the code then mean what they mean in the agent's shell.
             with contextlib.suppress(OSError):
@@ -430,10 +436,16 @@ class Blender:
         self.requests += 1
         self.stream.write(json.dumps(request).encode("utf-8") + b"\n")
         self.stream.flush()
-        line = self.stream.readline()
-        if not line:
-            raise BlenderError("Blender closed the connection")
-        response = json.loads(line)
+        while True:
+            line = self.stream.readline()
+            if not line:
+                raise BlenderError("Blender closed the connection")
+            response = json.loads(line)
+            # How far a long step is, sent while it runs: shown at once, the answer follows.
+            if isinstance(response, dict) and "progress" in response and "ok" not in response:
+                self.output_progress(response["progress"])
+                continue
+            break
         if isinstance(response, dict) and response.get("note"):
             self.output_note(response["note"])
         return response
@@ -1085,6 +1097,16 @@ def build_parser():
     look.add_argument("--width", type=positive, default=480)
     look.add_argument("--fast", action="store_true", help="Workbench, solid colors: the layout")
     look.add_argument("--crop", metavar="NAME", help="only the part this object fills")
+    look.add_argument("--views", action="store_true",
+                      help="the camera's picture and the front, side and top in one")
+    look.add_argument("--shading", metavar="MODE",
+                      help="Workbench: random xray matcap flat texture cavity")
+
+    pick = commands.add_parser("pick", help="what the camera sees at a pixel of the picture")
+    pick.add_argument("x", type=float)
+    pick.add_argument("y", type=float)
+    pick.add_argument("--frame", type=int)
+    pick.add_argument("--width", type=positive, default=480)
 
     preview = commands.add_parser("preview", help="frames of the animation in one small "
                                   "picture, fast like look --fast, nothing else rendered")
@@ -1289,8 +1311,12 @@ def command(args, blender, out, stdin):
         out(blender.run("result = _aif['aif_summary']()", kit=True))
     elif name == "look":
         out.picture(args.file, blender.run(
-            "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r}, {!r})".format(
-                target(args.file), args.width, args.frame, args.fast, args.crop), kit=True))
+            "result = _aif['aif_look']({!r}, {:d}, {!r}, {!r}, {!r}, {!r}, {!r})".format(
+                target(args.file), args.width, args.frame, args.fast, args.crop, args.views,
+                args.shading), kit=True))
+    elif name == "pick":
+        out(blender.run("result = _aif['aif_pick']({!r}, {!r}, {:d}, {!r})".format(
+            args.x, args.y, args.width, args.frame), kit=True))
     elif name == "preview":
         out.picture(args.file, blender.run(
             "result = _aif['aif_preview']({!r}, {:d}, {:d}, {:d})".format(
@@ -1936,6 +1962,7 @@ def main(argv=None, stdin=None):
         print(ex, file=sys.stderr)
         return 2
     blender.output_note = lambda text: out(text, sys.stderr)
+    blender.output_progress = lambda text: out("... " + text, sys.stderr)
     usage = Usage(blender)
     if args.command == "stats":
         print(usage.text_by_command() if args.by_command else usage.text())

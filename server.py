@@ -76,6 +76,11 @@ KIT_MISSING = "aif-kit-missing"
 # `undo` can go back, queries included. Blender shares the data a step did not change with the
 # steps before: an undo step that changed nothing costs about 0.1 MB in a scene of 2000 objects.
 UNDO_STEPS = 100
+# Lines on how far a long step is, seconds: the first after PROGRESS_FIRST, then at most one
+# every PROGRESS_EVERY; without news one every PROGRESS_QUIET. Each costs the agent a line.
+PROGRESS_FIRST = 5.0
+PROGRESS_EVERY = 10.0
+PROGRESS_QUIET = 30.0
 # The name of an undo step that keeps the scene after a step of the agent, then its number.
 # `undo` counts only these, Blender's own and the other ones of server.py are passed over.
 UNDO_STEP = "aif step "
@@ -271,6 +276,38 @@ def _cancelled():
         return False
     watchdog.noticed = True
     return True
+
+
+def _progress_set(text):
+    """
+    ``_progress()`` of the kit (``_aif["_progress"]``): how far the step that runs is, one short
+    line. The connection thread sends it to the client while the step runs (`_progress_line`),
+    a stop message names it.
+    """
+    job = _state.running if _state is not None else None
+    if job is not None:
+        job["progress"] = str(text)[:120]
+
+
+def _progress_line(job, sent, now):
+    """
+    The line on how far the job is that its client gets now, None when none is due. ``sent``:
+    [time, text] of the last one sent, changed here. With a line from the code: after
+    PROGRESS_FIRST seconds, then when it changed and PROGRESS_EVERY passed; without one, or with
+    the same, every PROGRESS_QUIET seconds, that the client sees the step is alive.
+    """
+    began = job.get("began")
+    if began is None:
+        return None
+    text = job.get("progress")
+    since = now - (sent[0] if sent[0] is not None else began)
+    due = (text and (sent[0] is None and now - began >= PROGRESS_FIRST or
+                     sent[0] is not None and text != sent[1] and since >= PROGRESS_EVERY)) or \
+        since >= PROGRESS_QUIET
+    if not due:
+        return None
+    sent[0], sent[1] = now, text
+    return "{:s} after {:.0f} s".format(text or "still running", now - began)
 
 
 def _watch(watchdog):
@@ -498,6 +535,7 @@ def _namespace_prepare(namespace):
     kit = namespace.get("_aif")
     if isinstance(kit, dict):
         kit["_cancelled"] = _cancelled
+        kit["_progress"] = _progress_set
         # For `client.py undo`, it needs the variables of the agent and the undo history.
         kit["_undo"] = _undo
 
@@ -602,14 +640,15 @@ def _code_answer(code, namespace, timeout):
     except _Timeout:
         # The last line would name the class of this module, say what happened instead.
         error = _trace_without_last_line() + (
-            "\nTimeoutError: stopped after {:g} s; give it more with --timeout S\n".format(timeout)
+            "\nTimeoutError: stopped after {:g} s{:s}; give it more with --timeout S\n".format(
+                timeout, _progress_at())
         )
     except _ClientLeft:
         # Nobody reads this answer. The next one says what happened.
         job = _state.running
         left = job["left"] if job is not None and job["left"] is not None else time.monotonic()
-        _state.note = "previous step stopped: its client left after {:.0f} s".format(
-            max(0.0, left - started),
+        _state.note = "previous step stopped: its client left after {:.0f} s{:s}".format(
+            max(0.0, left - started), _progress_at(),
         )
         error = _trace_without_last_line() + "\nstopped: the client left\n"
     except _Terminate:
@@ -631,6 +670,13 @@ def _code_answer(code, namespace, timeout):
     if stderr.getvalue():
         response["stderr"] = stderr.getvalue()
     return response
+
+
+def _progress_at():
+    """ " at 37/100 frames": how far the step that runs said it is, else empty."""
+    job = _state.running if _state is not None else None
+    text = job.get("progress") if job is not None else None
+    return " at " + text if text else ""
 
 
 def _result_value(namespace, value):
@@ -1045,11 +1091,14 @@ def _job_run(state, job):
     """
     The answer to the job, None for code whose client hung up while it waited: it is not run.
     """
+    import time
+
     request = job["request"]
     with state.lock:
         if job["left"] is not None and request.get("type", "exec") == "exec":
             return None
         state.running = job
+        job["began"] = time.monotonic()
     try:
         response = _request_execute(request)
     except BaseException as ex:
@@ -1492,6 +1541,7 @@ def _connection_handle(state, connection):
     import hmac
     import json
     import threading
+    import time
 
     with connection:
         stream = connection.makefile("rwb")
@@ -1540,6 +1590,7 @@ def _connection_handle(state, connection):
                 state.jobs.put(job)
                 # Done wakes this at once. In between, look every 0.1 s whether the client
                 # is still there: the agent's tool may have killed it after its time limit.
+                sent = [None, None]
                 while not job["done"].wait(0.1):
                     if state.closed:
                         break
@@ -1547,6 +1598,16 @@ def _connection_handle(state, connection):
                         _client_left(state, job)
                         job["sent"].set()
                         return
+                    line = _progress_line(job, sent, time.monotonic()) if request.get(
+                        "stream") else None
+                    if line is not None:
+                        try:
+                            stream.write(json.dumps({"progress": line}).encode("utf-8") + b"\n")
+                            stream.flush()
+                        except OSError:
+                            _client_left(state, job)
+                            job["sent"].set()
+                            return
                 response = job["response"]
                 if response is None:
                     response = {"ok": False, "error": "The channel was closed"}

@@ -592,6 +592,228 @@ def _qc15_clipped(scene, depsgraph, objects, scenery):
     return found
 
 
+# Wave 21: faces of two objects in one plane (z-fight), objects that pass through each other
+# (intersect), broken meshes (mesh-health), subjects too small in the picture (tiny-subject).
+
+# Offsets of two planes closer than this are one plane: the depth buffer can not tell them.
+_ZFIGHT = 1e-4
+# Faces of a mesh, at most, that the checks of a mesh look at: a bigger one costs too long.
+_FACES_MAX = 50000
+
+
+def _qc21_faces(ob):
+    """Of the evaluated mesh: world normals (n x 3), plane offsets (n) and boxes of the faces
+    (n x 3 low, n x 3 high). None for a mesh without faces or with too many."""
+    import numpy as np
+    mesh = ob.data
+    count = len(mesh.polygons)
+    if not count or count > _FACES_MAX:
+        return None
+    normals = np.empty(count * 3, dtype=np.float64)
+    mesh.polygons.foreach_get("normal", normals)
+    starts = np.empty(count, dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    loops = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", loops)
+    local = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", local)
+    matrix = np.array(ob.matrix_world)
+    points = local.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+    turn = np.linalg.inv(matrix[:3, :3]) if abs(np.linalg.det(matrix[:3, :3])) > 1e-12 else None
+    if turn is None:
+        return None
+    normals = normals.reshape(-1, 3) @ turn
+    normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+    corners = points[loops]
+    low = np.minimum.reduceat(corners, starts, axis=0)
+    high = np.maximum.reduceat(corners, starts, axis=0)
+    offsets = (normals * points[loops[starts]]).sum(axis=1)
+    return normals, offsets, low, high
+
+
+def _qc21_zfight(evaluated, names, eye):
+    """Pairs of objects with faces in one plane, facing the same way and the camera at `eye`,
+    that overlap: they flicker in EEVEE and Workbench and show noise in Cycles. Not a box on
+    the floor: its bottom faces away from a camera above. Not a copy in the same place: the
+    check duplicate tells that. [(name, name)]"""
+    import numpy as np
+    planes, places = {}, {}
+    for name in names:
+        ob = evaluated[name]
+        faces = _qc21_faces(ob) if ob.type == 'MESH' else None
+        if faces is None:
+            continue
+        normals, offsets, low, high = faces
+        places[name] = (tuple(np.round(low.min(axis=0), 4)), tuple(np.round(high.max(axis=0), 4)))
+        seen = ((np.array(eye) - (low + high) / 2) * normals).sum(axis=1) > 0
+        keys = {}
+        for key, index in zip(map(tuple, np.round(normals, 3)), range(len(offsets))):
+            if seen[index]:
+                keys.setdefault(key, []).append(index)
+        planes[name] = [(key, offsets[ix], low[ix], high[ix]) for key, ix in
+                        ((key, np.array(ix)) for key, ix in keys.items())]
+    found = []
+    ordered = sorted(planes)
+    for i, first in enumerate(ordered):
+        for second in ordered[i + 1:]:
+            if places[first] != places[second] and _qc21_coplanar(planes[first],
+                                                                    planes[second]):
+                found.append((first, second))
+    return found
+
+
+def _qc21_coplanar(mine, theirs):
+    """True when a face of one lies in a plane of a face of the other, facing the same way, and
+    the two overlap in that plane by more than a speck."""
+    import numpy as np
+    by_key = {}
+    for key, offsets, low, high in theirs:
+        by_key[key] = (offsets, low, high)
+    for key, offsets, low, high in mine:
+        other = by_key.get(key)
+        if other is None:
+            continue
+        axis = int(np.argmax(np.abs(key)))
+        keep = [i for i in range(3) if i != axis]
+        for a in range(len(offsets)):
+            near = np.abs(other[0] - offsets[a]) < _ZFIGHT
+            if not near.any():
+                continue
+            lo = np.maximum(other[1][near][:, keep], low[a][keep])
+            hi = np.minimum(other[2][near][:, keep], high[a][keep])
+            area = np.clip(hi - lo, 0, None).prod(axis=1)
+            if (area > 1e-6).any():
+                return True
+    return False
+
+
+def _qc21_tree(ob, shrink):
+    """A BVH tree of the evaluated mesh in world space; `shrink`: its faces moved 1 cm in
+    towards its middle. Of two objects the smaller is shrunk: faces that only touch (a box on a
+    box, a ball on the floor of a room around it) then do not meet, ones that pass through do.
+    A fixed distance, a share of a big room would lift its floor."""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    mesh = ob.data
+    local = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", local)
+    matrix = np.array(ob.matrix_world)
+    points = local.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+    low, high = points.min(axis=0), points.max(axis=0)
+    middle, half = (low + high) / 2, (high - low) / 2
+    # An outline (ink) is a hull around the object that may dip into what it stands on.
+    ink = sum(abs(mod.thickness) for mod in ob.original.modifiers if mod.type == 'SOLIDIFY' and
+              mod.use_flip_normals and mod.show_render)
+    factor = np.where(half > 0, np.maximum(0.5, 1 - (0.01 + ink) / np.maximum(half, 1e-9)),
+                      1.0) if shrink else np.ones(3)
+    points = middle + (points - middle) * factor
+    return BVHTree.FromPolygons(points.tolist(), [tuple(p.vertices) for p in mesh.polygons])
+
+
+def _qc21_intersect(evaluated, names):
+    """Pairs of objects whose surfaces pass through each other now: [(name, name)]. Not parts
+    of one model (one parent), not a child and its parent."""
+    import numpy as np
+    from mathutils import Vector
+    solid = [name for name in sorted(names) if evaluated[name].type == 'MESH' and
+             0 < len(evaluated[name].data.polygons) <= _FACES_MAX]
+    boxes = {}
+    for name in solid:
+        ob = evaluated[name]
+        corners = np.array([tuple(ob.matrix_world @ Vector(c)) for c in ob.bound_box])
+        boxes[name] = (corners.min(axis=0), corners.max(axis=0))
+    trees, found = {}, []
+    for i, first in enumerate(solid):
+        for second in solid[i + 1:]:
+            a, b = evaluated[first].original, evaluated[second].original
+            if a.parent == b or b.parent == a or (a.parent is not None and
+                                                  a.parent == b.parent):
+                continue
+            (low_a, high_a), (low_b, high_b) = boxes[first], boxes[second]
+            if (np.minimum(high_a, high_b) - np.maximum(low_a, low_b) <= 0).any():
+                continue
+            size_a = float(np.linalg.norm(high_a - low_a))
+            size_b = float(np.linalg.norm(high_b - low_b))
+            for name, shrink in ((first, size_a <= size_b), (second, size_b < size_a)):
+                if (name, shrink) not in trees:
+                    trees[name, shrink] = _qc21_tree(evaluated[name], shrink)
+            if trees[first, size_a <= size_b].overlap(trees[second, size_b < size_a]):
+                found.append((first, second))
+    return found
+
+
+def _qc21_moving_meets(scene, objects, moving, meets):
+    """{(name, name): first frame} of the pairs, one of them moving, that pass through each
+    other in some of up to 12 frames and not in all: a ball through a wall, not a tree of
+    overlapping parts. `meets`: {frame: pairs} of the frames qc_scene checked, filled up here."""
+    span = scene.frame_end - scene.frame_start
+    before = scene.frame_current
+    try:
+        for frame in sorted({scene.frame_start + round(i * span / 11) for i in range(12)} -
+                            set(meets)):
+            scene.frame_set(frame)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            evaluated = {ob.name: ob.evaluated_get(depsgraph) for ob in objects}
+            meets[frame] = set(_qc21_intersect(evaluated, sorted(
+                set(evaluated) - _scenery(evaluated))))
+    finally:
+        scene.frame_set(before)
+    every = set.intersection(*meets.values())
+    found = {}
+    for frame in sorted(meets):
+        for pair in meets[frame] - every:
+            if pair[0] in moving or pair[1] in moving:
+                found.setdefault(pair, frame)
+    return found
+
+
+def _qc21_mesh_health(ob):
+    """What is broken in the evaluated mesh, as short phrases: faces whose normals point the
+    other way than their neighbours', faces of no area, edges of more than two faces, loose
+    vertices and edges."""
+    import bmesh
+    if not 0 < len(ob.data.polygons) <= _FACES_MAX:
+        return []
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(ob.data)
+        flipped = sum(1 for e in bm.edges if len(e.link_faces) == 2 and not e.is_contiguous)
+        multi = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+        zero = sum(1 for f in bm.faces if f.calc_area() < 1e-12)
+        loose = sum(1 for v in bm.verts if not v.link_edges) + \
+            sum(1 for e in bm.edges if not e.link_faces)
+    finally:
+        bm.free()
+    return [text for count, text in (
+        (flipped, "{:d} edges between faces facing opposite ways"),
+        (zero, "{:d} faces of no area"), (multi, "{:d} edges of 3+ faces"),
+        (loose, "{:d} loose vertices or edges")) if count for text in [text.format(count)]]
+
+
+def _qc21_picture_box(scene, camera, points):
+    """(left, right, bottom, top) of the box around the points (world) on the picture of the
+    camera, in picture widths and heights, cut to the picture; None when it reaches behind the
+    camera or misses the picture."""
+    import numpy as np
+    data = camera.data
+    if data.type not in {'PERSP', 'ORTHO'}:
+        return None
+    to_camera = np.array(camera.matrix_world.normalized().inverted())
+    points = points @ to_camera[:3, :3].T + to_camera[:3, 3]
+    frame = data.view_frame(scene=scene)
+    left, right = min(v.x for v in frame), max(v.x for v in frame)
+    bottom, top = min(v.y for v in frame), max(v.y for v in frame)
+    x, y = points[:, 0], points[:, 1]
+    if data.type == 'PERSP':
+        if (points[:, 2] > -data.clip_start).any():
+            return None
+        x, y = x * -frame[0].z / -points[:, 2], y * -frame[0].z / -points[:, 2]
+    box = (max(0.0, (x.min() - left) / (right - left)), min(1.0, (x.max() - left) / (right - left)),
+           max(0.0, (y.min() - bottom) / (top - bottom)), min(1.0, (y.max() - bottom) /
+                                                              (top - bottom)))
+    return box if box[1] > box[0] and box[3] > box[2] else None
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -610,6 +832,10 @@ def qc_scene():
     # (camera, object name) -> {frame: in view}, name -> places in the world,
     # name -> [(share outside the picture, width, height)] for the frames that show it
     views, places, edges = {}, {}, {}
+    # Per checked frame that shows subjects: the box around all of them on the picture.
+    spans = []
+    # Per checked frame: the pairs of objects that pass through each other then.
+    meets = {}
     floating = sunk = ()
     if scene.camera is None:
         found.append(["E", "no-camera", "the scene has no camera, nothing can be rendered"])
@@ -628,6 +854,7 @@ def qc_scene():
             # One of many linked copies (scatter, ring) is set dressing, not a subject.
             subjects = {ob.name for ob in objects if not (ob.data and ob.data.users > 1)}
             subjects -= _scenery(evaluated)
+            span = None
             for name, ob in evaluated.items():
                 views.setdefault((scene.camera.name, name), {})[frame] = name in now
                 # Where it is and its box: a rig that walks moves too, its object stays.
@@ -647,6 +874,15 @@ def qc_scene():
                     box = _on_picture(scene, camera, _world_points(ob)) or (0.0, 0.0, 0.0)
                     if box[0] < 1.0:
                         edges.setdefault(name, []).append(box)
+                    part = _qc21_picture_box(scene, camera, _world_points(ob))
+                    if part is not None:
+                        span = part if span is None else (
+                            min(span[0], part[0]), max(span[1], part[1]),
+                            min(span[2], part[2]), max(span[3], part[3]))
+            if span is not None:
+                spans.append(span)
+            meets[frame] = set(_qc21_intersect(evaluated, sorted(
+                set(evaluated) - _scenery(evaluated))))
             if frame == frames[0]:
                 # Seen from inside, nobody sees what it stands on.
                 floating, sunk = _resting(scene, depsgraph, evaluated, [
@@ -679,6 +915,12 @@ def qc_scene():
         for share, width, height in rows)]
     if cut:
         found.append(["W", "cut-off", "cut by the edge of the picture: " + _names(cut)])
+    # The subjects together under a tenth of the picture wide and high in every checked frame:
+    # a speck in the middle of nothing.
+    if spans and all(max(s[1] - s[0], s[3] - s[2]) < 0.1 for s in spans):
+        found.append(["W", "tiny-subject", "the subjects fill at most {:.0f} % of the picture's "
+                      "width or height: frame(), or move the camera closer".format(
+                          100 * max(max(s[1] - s[0], s[3] - s[2]) for s in spans))])
     floating = [hint for hint in floating if len(places[hint[0]]) == 1]
     if floating:
         found.append(["W", "floating", "floats above the surface under it: " + _names(
@@ -810,6 +1052,29 @@ def qc_scene():
     if odd:
         found.append(["W", "size-outlier", "sizes far from the rest or from any scene (units?): " +
                       ", ".join(odd[:4])])
+    shown = [name for name in sorted(seen) if name in evaluated]
+    pairs = _qc21_zfight(evaluated, shown, tuple(scene.camera.matrix_world.translation)
+                         ) if scene.camera is not None else []
+    if pairs:
+        found.append(["W", "z-fight", "faces of two objects in one plane, they flicker: " +
+                      _names("{:s} and {:s}".format(*pair) for pair in pairs) +
+                      "; move one by 1 mm"])
+    # Built of parts that overlap (a tree of spheres) is no hint: only what passes through
+    # something else as it moves, in some frames and not in others. Fast motion passes
+    # through a wall between the three frames above: more frames for what moves.
+    moving = {name for name, where in places.items() if len(where) > 1}
+    moved = _qc21_moving_meets(scene, objects, moving, meets) if moving and meets else {}
+    if moved:
+        found.append(["W", "intersect", "pass through each other as they move: " + _names(
+            "{:s} and {:s} (frame {:d})".format(*pair, frame) for pair, frame in
+            sorted(moved.items())) + "; track NAME shows where"])
+    broken = [(name, problems) for name in shown if evaluated[name].type == 'MESH'
+              for problems in [_qc21_mesh_health(evaluated[name])] if problems]
+    if broken:
+        found.append(["W", "mesh-health", "; ".join(
+            "{:s}: {:s}".format(name, ", ".join(problems)) for name, problems in broken[:3]) +
+            "; op('mesh.normals_make_consistent', ob), op('mesh.delete_loose', ob) or "
+            "op('mesh.dissolve_degenerate', ob)"])
     if scene.camera is not None:
         cut = _qc15_clipped(scene, depsgraph, [ob for ob in objects if ob.name in seen], scenery)
         if cut:
