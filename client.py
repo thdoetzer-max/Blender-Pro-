@@ -248,15 +248,14 @@ class Reference:
     def core(self):
         """The text of `help`: the core of kit.py, the commands without their options, and the
         topics in one line at the end."""
+        # Names only: every wave adds commands, `help NAME` gives a command's arguments.
         lines, line = [], "Commands:"
-        for synopsis in self.commands().values():
-            item = " " + re.sub(r" \[--[^\]]*\]", "", synopsis) + " |"
-            if len(line + item) > self.WIDTH:
+        for name in self.commands():
+            if len(line) + 1 + len(name) > self.WIDTH:
                 lines.append(line)
-                line = item[1:]
-            else:
-                line += item
-        lines.append(line.rstrip(" |"))
+                line = " "
+            line += " " + name
+        lines.append(line)
         lines.append("More: help TOPIC | help NAME (all options)")
         # Wrapped like the commands: every wave adds a topic, a line has at most WIDTH.
         line = "Topics:"
