@@ -76,18 +76,49 @@ jobs:
         with:
           python-version: "3.13"
           architecture: arm64
-      # As on Windows x64 (tests.yml): Mesa's OpenGL on Direct3D 12 WARP, here its ARM64 build.
+      # As on Windows x64 (tests.yml): Mesa's OpenGL on Direct3D 12 WARP, here an ARM64 build.
+      # Which archive has one is not documented: each is searched for an opengl32.dll whose PE
+      # header says ARM64 (0xAA64), and the files next to it are taken.
       - name: OpenGL on the CPU, Mesa on Direct3D 12 WARP
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download 26.0.3 -R pal1000/mesa-dist-win -p "mesa3d-*-release-msvc.7z" -O mesa.7z
-          7z x mesa.7z -omesa -y | Out-Null
+          function Machine($path) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            return [BitConverter]::ToUInt16($bytes, $pe + 4)
+          }
+          $sources = @(
+            @("pal1000/mesa-dist-win", "26.0.3", "mesa3d-*-release-msvc.7z"),
+            @("pal1000/mesa-dist-win", "26.0.3", "mesa3d-*-release-mingw.7z"),
+            @("mmozeiko/build-mesa", "", "*arm64*")
+          )
+          $found = $null
+          foreach ($source in $sources) {
+            $dir = "mesa-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+            New-Item -ItemType Directory $dir | Out-Null
+            $tag = @()
+            if ($source[1]) { $tag = @($source[1]) }
+            gh release download @tag -R $source[0] -p $source[2] -D $dir
+            if ($LASTEXITCODE -ne 0) { "no $($source[2]) in $($source[0])"; continue }
+            Get-ChildItem $dir -File | ForEach-Object { 7z x $_.FullName "-o$dir\x" -y | Out-Null }
+            foreach ($dll in Get-ChildItem "$dir\x" -Recurse -Filter opengl32.dll) {
+              $machine = Machine $dll.FullName
+              "{0}: machine 0x{1:X4}" -f $dll.FullName, $machine
+              if (-not $found -and $machine -eq 0xAA64) { $found = $dll.Directory }
+            }
+            if ($found) { break }
+          }
+          if (-not $found) {
+            "::warning::No Mesa for ARM64 found: Blender cannot draw, Cycles stands in"
+            "BLENDER_AI_FIRST_GPU=off" >> $env:GITHUB_ENV
+            exit 0
+          }
+          "Mesa for ARM64: $($found.FullName)"
+          Get-ChildItem $found.FullName -Filter *.dll | Select-Object -ExpandProperty Name
           $python = Split-Path "${{ steps.python.outputs.python-path }}"
-          $arm = Get-ChildItem mesa -Directory | Where-Object { $_.Name -match "arm64|aarch64" } | Select-Object -First 1
-          "Mesa for ARM: $($arm.Name)"
-          Get-ChildItem "$($arm.FullName)\opengl32.dll", "$($arm.FullName)\libgallium_wgl.dll", "$($arm.FullName)\libglapi.dll", "$($arm.FullName)\dxil.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $python
+          Get-ChildItem $found.FullName -Filter *.dll | Copy-Item -Destination $python
           "GALLIUM_DRIVER=d3d12" >> $env:GITHUB_ENV
       - name: bpy 5.3
         run: python -m pip install -q "bpy==5.3.*"
