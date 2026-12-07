@@ -429,16 +429,36 @@ def _radians(angles):
     return tuple(math.radians(a) for a in angles)
 
 
+def _ink_material(color):
+    """The material of ink hulls: the color where a face of the hull looks at the camera,
+    nothing where it looks away. EEVEE and Workbench cull those faces; Cycles does not cull,
+    the shader makes them transparent there (without it an inked object is a dark blot)."""
+    mat, tree = material("Ink")
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    geometry.name = "Backfacing"
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.inputs["Color"].default_value = (*col(color), 1)
+    clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(geometry.outputs["Backfacing"], mix.inputs[0])
+    tree.links.new(emission.outputs[0], mix.inputs[1])
+    tree.links.new(clear.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*col(color), 1)
+    mat.use_backface_culling = True
+    # For shadows too. Otherwise the hull shades the object it surrounds, and the object shows
+    # nothing but its shadow color.
+    mat.use_backface_culling_shadow = True
+    return mat
+
+
 def ink(ob, width=0.03):
     """Ink outline: a second, slightly larger hull that is only visible from the inside. An
     outline the object has already gets the new width, a second one would only cost time."""
     mat = bpy.data.materials.get("Ink")
-    if mat is None:
-        mat = flat("Ink", "#1c1626")
-        mat.use_backface_culling = True
-        # For shadows too. Otherwise the hull shades the object it surrounds, and the object
-        # shows nothing but its shadow color.
-        mat.use_backface_culling_shadow = True
+    if mat is None or "Backfacing" not in [n.name for n in _nodes(mat).nodes]:
+        mat = _ink_material("#1c1626")
     materials = ob.data.materials
     if mat.name not in [m.name for m in materials if m]:
         materials.append(mat)
@@ -4821,8 +4841,14 @@ def _fast_settings(scene):
         color = _shader_color(mat)
         if color is not None:
             changes.append((mat, "diffuse_color", color))
-    # An outline (ink) is a hull whose material culls back faces, else it covers the object.
-    # Workbench does not cull by material: the hulls are left out.
+    return changes + _hulls_hidden(scene)
+
+
+def _hulls_hidden(scene):
+    """Changes that leave the outlines (ink) out: hulls whose material culls back faces, else
+    they cover the object. Workbench does not cull by material, nor read the shader that does
+    it for Cycles."""
+    changes = []
     for ob in scene.objects:
         slots = ob.material_slots
         for mod in ob.modifiers:
@@ -5000,6 +5026,8 @@ def aif_still(path, frame=None, transparent=False):
         changes.append((image, "media_type", 'IMAGE'))
     changes += [(image, "file_format", _STILL_FORMATS[ending]), (render, "filepath", path),
                 (render, "film_transparent", bool(transparent or render.film_transparent))]
+    if render.engine == 'BLENDER_WORKBENCH':
+        changes += _hulls_hidden(scene)
     now = scene.frame_current
     with _changed(changes):
         # Alpha where the format has it: a transparent PNG with RGB only would be black there.
@@ -5105,7 +5133,8 @@ def _render_frames(frames, path):
     scene = bpy.context.scene
     frame_before = scene.frame_current
     try:
-        with _changed([(scene.render, "filepath", scene.render.filepath)]), \
+        hulls = _hulls_hidden(scene) if scene.render.engine == 'BLENDER_WORKBENCH' else []
+        with _changed([(scene.render, "filepath", scene.render.filepath)] + hulls), \
                 _png(scene.render.image_settings):
             for done, frame in enumerate(frames):
                 if _cancelled():

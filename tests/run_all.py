@@ -21,7 +21,7 @@ TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py
          "test_output.py", "test_parallel.py", "test_physics.py", "test_qc.py",
          "test_qc_fixes.py", "test_qc_more.py", "test_recipes.py", "test_rigging.py",
          "test_roadmap.py", "test_shapes.py", "test_textures.py", "test_tokens.py",
-         "test_undo.py", "test_verify.py", "test_e2e.py"]
+         "test_undo.py", "test_verify.py", "test_visual.py", "test_e2e.py"]
 
 
 def main():
