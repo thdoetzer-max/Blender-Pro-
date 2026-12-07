@@ -84,8 +84,8 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
 - Lange C-Aufrufe (Rendern, Backen) lassen sich vom Timeout nicht unterbrechen.
 - Die Qualitätsprüfung findet kaputte Bilder, keine hässlichen.
 - Windows und macOS laufen in der CI (`.github/workflows/tests.yml`, GitHub Actions, bpy 5.3),
-  jede Nacht auch die Daily Builds von Blender (nächste Version, neueste stabile, x86_64 und
-  ARM-Linux: `.github/workflows/nightly.yml`). Ein Windows-Rechner ohne GPU hat kein OpenGL
+  jede Nacht auch die Daily Builds von Blender (nächste Version, neueste stabile) und Windows
+  auf ARM (`.github/workflows/nightly.yml`). Für Linux auf ARM gibt es kein Blender. Ein Windows-Rechner ohne GPU hat kein OpenGL
   4.3; Mesa (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll` neben `python.exe` bzw.
   `blender.exe`, `GALLIUM_DRIVER=d3d12`) zeichnet dort auf der CPU. Mesas llvmpipe (LLVM 22)
   lässt Blender dort bei EEVEE und Workbench abstürzen: `doctor` meldet das als `E gpu`,
