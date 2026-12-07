@@ -257,9 +257,16 @@ class Reference:
             else:
                 line += item
         lines.append(line.rstrip(" |"))
-        return "\n".join([self.text] + lines + [
-            "More: help TOPIC, help NAME (a helper or command, all its options)",
-            "Topics: " + " ".join(self.listed())])
+        lines.append("More: help TOPIC, help NAME (a helper or command, all its options)")
+        # Wrapped like the commands: every wave adds a topic, a line has at most WIDTH.
+        line = "Topics:"
+        for name in self.listed():
+            if len(line) + 1 + len(name) > self.WIDTH:
+                lines.append(line)
+                line = " "
+            line += " " + name
+        lines.append(line)
+        return "\n".join([self.text] + lines)
 
     def topic(self, name):
         lines = self.topics[name]

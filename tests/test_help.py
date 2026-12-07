@@ -187,9 +187,11 @@ def test_core():
           code == 0 and core and not err, err.strip())
     check("the core is at most {:d} characters (3755 before the topics)".format(CORE_BUDGET),
           len(core) <= CORE_BUDGET, "{:d} characters".format(len(core)))
-    last = core.rstrip("\n").split("\n")[-1]
-    topics = last.split()[1:] if last.startswith("Topics: ") else []
-    check("the core ends with the names of the topics in one line", len(topics) >= 8, last)
+    # The topics come last, from "Topics:" on, wrapped like the commands when they are many.
+    last = core.rstrip("\n").rpartition("\nTopics: ")[2]
+    topics = last.split() if "\nTopics: " in core else []
+    check("the core ends with the names of the topics, wrapped at the line width",
+          len(topics) >= 8 and all(len(line) <= 96 for line in core.split("\n")), last)
     names = re.findall(r"[\w-]+", core)
     commands = list(subcommands(client.build_parser()))
     check("the core names every command", all(name in names for name in commands),
