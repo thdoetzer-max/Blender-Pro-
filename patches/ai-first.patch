@@ -29,10 +29,10 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/scripts/startup/bl_ai_first.py b/scripts/startup/bl_ai_first.py
 new file mode 100644
-index 00000000..5441af0a
+index 00000000..db1b9a9c
 --- /dev/null
 +++ b/scripts/startup/bl_ai_first.py
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,706 @@
 +# SPDX-FileCopyrightText: 2026 Blender Authors
 +#
 +# SPDX-License-Identifier: GPL-2.0-or-later
@@ -53,6 +53,14 @@ index 00000000..5441af0a
 +A person takes control with Ctrl-Alt-Shift-U, by asking to quit or to close a window,
 +or by starting Blender with ``--human-input``. Scripts can not unlock the input.
 +
++The same file works outside the patched build too:
++
++- In a stock Blender (4.4 or newer) with a window: ``blender --python bl_ai_first.py``.
++  The channel and the log work, there is no input lock (``"locked": null``).
++- Headless, for servers and CI: ``blender -b --python bl_ai_first.py`` or, with the ``bpy``
++  module from PyPI, ``python3 bl_ai_first.py``. The channel then runs on the main thread
++  until a ``{"type": "quit"}`` request arrives.
++
 +Request, one JSON object per line::
 +
 +   {"token": "...", "type": "exec", "label": "Add the floor", "code": "..."}
@@ -62,7 +70,8 @@ index 00000000..5441af0a
 +   {"ok": true, "stdout": "...", "result": ..., "ms": 12.3}
 +
 +The code runs in a namespace that is kept between requests, with a 3D viewport as context.
-+The value of the variable ``result`` is sent back. ``"type": "ping"`` returns the state.
++The value of the variable ``result`` is sent back. ``"type": "ping"`` returns the state,
++``"type": "quit"`` ends Blender after the answer.
 +
 +Environment variables:
 +
@@ -87,6 +96,7 @@ index 00000000..5441af0a
 +class _State:
 +    __slots__ = (
 +        "closed",
++        "quit",
 +        "draw_handle",
 +        "jobs",
 +        "lines",
@@ -105,6 +115,8 @@ index 00000000..5441af0a
 +
 +        # Set when the channel is closed, requests are not accepted anymore.
 +        self.closed = False
++        # Set by a quit request, Blender ends once the answer is sent.
++        self.quit = False
 +        self.draw_handle = None
 +        self.jobs = queue.Queue()
 +        # Lines that are shown in the viewport.
@@ -180,7 +192,7 @@ index 00000000..5441af0a
 +    state = _state
 +    if state is None:
 +        return
-+    locked = bpy.app.ai_first_input_lock
++    locked = _locked()
 +    if not (locked or state.lines or state.running):
 +        return
 +
@@ -191,6 +203,9 @@ index 00000000..5441af0a
 +
 +    if locked:
 +        header = "AI-FIRST: input locked. Ctrl-Alt-Shift-U to take control."
++        header_color = (1.0, 0.65, 0.2, 1.0)
++    elif locked is None:
++        header = "AI-FIRST: an agent works here (this Blender has no input lock)."
 +        header_color = (1.0, 0.65, 0.2, 1.0)
 +    else:
 +        header = "AI-FIRST: you have control. Ctrl-Alt-Shift-U to give it back."
@@ -259,12 +274,20 @@ index 00000000..5441af0a
 +    return {}
 +
 +
++def _locked():
++    """
++    True or False in the patched build, None in a Blender without the input lock.
++    """
++    return getattr(bpy.app, "ai_first_input_lock", None)
++
++
 +def _status():
 +    import os
 +
 +    return {
-+        "locked": bpy.app.ai_first_input_lock,
-+        "human_control": bpy.app.ai_first_human_control,
++        "locked": _locked(),
++        "human_control": getattr(bpy.app, "ai_first_human_control", False),
++        "headless": bool(bpy.app.background),
 +        "blender": bpy.app.version_string,
 +        "file": bpy.data.filepath,
 +        "pid": os.getpid(),
@@ -293,6 +316,10 @@ index 00000000..5441af0a
 +    kind = request.get("type", "exec")
 +    if kind == "ping":
 +        return {"ok": True, "result": _status()}
++    if kind == "quit":
++        _log("Quit Blender")
++        _state.quit = True
++        return {"ok": True, "result": None}
 +    if kind != "exec":
 +        return {"ok": False, "error": "Unknown request type {!r}".format(kind)}
 +
@@ -370,6 +397,11 @@ index 00000000..5441af0a
 +        _tag_redraw()
 +        return 0.0
 +
++    if state.quit:
++        # The answer to the quit request went out on the last call.
++        bpy.ops.wm.quit_blender()
++        return None
++
 +    try:
 +        job = state.jobs.get_nowait()
 +    except queue.Empty:
@@ -394,6 +426,9 @@ index 00000000..5441af0a
 +    except BaseException as ex:
 +        response = {"ok": False, "error": "Internal error: {!r}".format(ex)}
 +    _job_finish(job, response)
++    if state.quit:
++        # Give the connection thread a moment to send the answer.
++        return 0.2
 +    return 0.0
 +
 +
@@ -589,6 +624,9 @@ index 00000000..5441af0a
 +        state.port, state.session_path,
 +    ))
 +
++    if _locked() is None:
++        print("AI-first: this Blender has no input lock, people can still use it")
++        return
 +    if bpy.app.ai_first_human_control:
 +        print("AI-first: a person has control, the input is not locked")
 +        return
@@ -632,6 +670,75 @@ index 00000000..5441af0a
 +            break
 +        if "done" in job:
 +            _job_finish(job, response)
++
++
++# -----------------------------------------------------------------------------
++# Headless (background mode, or the `bpy` module)
++
++def serve():
++    """
++    Run the channel on the main thread of a Blender without a window, until a quit request.
++    """
++    import atexit
++    import queue
++
++    import signal
++
++    global _state
++
++    def _terminate(_signum, _frame):
++        raise KeyboardInterrupt
++
++    # `kill` ends the channel like a quit request, the session file goes away.
++    signal.signal(signal.SIGTERM, _terminate)
++
++    state = _State()
++    _server_start(state)
++    _state = state
++    atexit.register(_atexit)
++    print("AI-first: headless channel on 127.0.0.1:{:d}, session file {:s}".format(
++        state.port, state.session_path,
++    ), flush=True)
++    try:
++        while not state.quit:
++            try:
++                job = state.jobs.get(timeout=0.5)
++            except queue.Empty:
++                continue
++            note = job.get("note")
++            if note is not None:
++                _log(note, ok=False)
++                continue
++            try:
++                response = _request_execute(job["request"])
++            except BaseException as ex:
++                response = {"ok": False, "error": "Internal error: {!r}".format(ex)}
++            _job_finish(job, response)
++    except KeyboardInterrupt:
++        pass
++    finally:
++        # Let the connection thread send the answer to the quit request.
++        import time
++        time.sleep(0.2)
++        unregister()
++
++
++def _main():
++    import sys
++
++    if bpy.app.background:
++        serve()
++        return
++    # With a window: the patched build has already started the channel as a startup module.
++    module = sys.modules.get("bl_ai_first")
++    if module is not None and getattr(module, "_state", None) is not None:
++        print("AI-first: the channel runs already")
++        return
++    register()
++
++
++if __name__ == "__main__":
++    _main()
 diff --git a/source/blender/python/intern/bpy_app.cc b/source/blender/python/intern/bpy_app.cc
 index 00490739..c746ede2 100644
 --- a/source/blender/python/intern/bpy_app.cc

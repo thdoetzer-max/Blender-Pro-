@@ -1,6 +1,8 @@
 """Tests for the AI-first Blender. Starts several Blender processes, a window opens each time.
 
-Run:  python3 ai_first/test_ai_first.py /path/to/Blender.app/Contents/MacOS/Blender
+Run:  python3 tests/test_ai_first.py /path/to/Blender.app/Contents/MacOS/Blender
+
+Needs the patched build with a window, on macOS (real key and mouse events).
 
 Session and log files of the tests go to a temporary directory, not to ~/.blender-ai-first.
 The test Blender is only addressed by its process ID, another running Blender is not touched.
@@ -15,7 +17,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
 from client import Blender, BlenderError  # noqa: E402
 
 # Stops macOS from asking to restore windows after a test Blender was ended.

@@ -1,8 +1,8 @@
 """Tests for the quality gate (qc.py) and the token-saving commands of client.py.
 
-    python3 test_qc.py /path/to/Blender.app/Contents/MacOS/Blender
+    python3 tests/test_qc.py /path/to/blender       # or a Python with the bpy module
 
-Starts one AI-first Blender with a session directory of its own and drives it through
+Starts one headless AI-first Blender with a session directory of its own and drives it through
 client.py, the way an agent does. Two clean scenes of different style have to pass without a
 single finding. Then one defect after the other is planted, and each has to be found under its
 own name, with nothing else reported that is not part of the planted defect.
@@ -17,8 +17,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from harness import blender_path, check, finish, start, stop  # noqa: E402
 import client  # noqa: E402
-from test_ai_first import check, exited, failures, start  # noqa: E402
 
 NEW_FILE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 
@@ -298,25 +298,18 @@ def test_gate(directory):
 
 
 def main():
-    blender = os.path.abspath(sys.argv[1])
+    blender = blender_path()
     with tempfile.TemporaryDirectory() as directory:
         os.chmod(directory, 0o700)
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
-        process, _path, _session = start(blender, directory)
+        process, _session = start(blender, directory)
         try:
             test_client(directory)
             test_gate(directory)
         finally:
             os.chdir(HERE)
-            try:
-                client.Blender(pid=process.pid).request(
-                    type="exec", code="bpy.ops.wm.quit_blender()", label="Quit", undo=False)
-            except (client.BlenderError, OSError, ValueError, RuntimeError):
-                pass
-            if not exited(process, 20):
-                process.kill()
-    print("%d failed" % len(failures) if failures else "all passed")
-    return 1 if failures else 0
+            stop(process)
+    return finish()
 
 
 if __name__ == "__main__":
