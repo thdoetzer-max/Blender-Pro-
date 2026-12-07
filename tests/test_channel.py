@@ -70,10 +70,13 @@ def test_timeout(session):
     check("except Exception in the code does not catch the stop",
           result[0] == 1 and result[2].endswith(STOPPED.format("0.5")), show(*result))
 
-    # A call into C is not interrupted, the stop comes when it returns.
+    # A call into C is not interrupted, the stop comes when it returns. Before Blender 5 the
+    # stop is a SIGALRM (server.py, `_quiet_install`): it ends a sleep at once.
+    new = cli("run", "-c", "result = bpy.app.version >= (5, 0, 0)")[1] == "true\n"
     result = cli("run", "--timeout", "0.5", "-c", "import time\ntime.sleep(1.5)\nafter = 1")
-    check("a long call into C is stopped when it returns",
-          result[0] == 1 and result[3] >= 1.5 and
+    check("a long call into C is stopped when it returns" if new else
+          "before Blender 5, a sleep is stopped at the limit",
+          result[0] == 1 and (result[3] >= 1.5 if new else result[3] < 1.4) and
           result[2] == "line 2 of your code\n" + STOPPED.format("0.5"), show(*result))
 
     busy = "import time\nend = time.monotonic() + 0.8\nwhile time.monotonic() < end: pass"
@@ -117,14 +120,16 @@ def test_race():
     # Work half as long as the timeout up to half as long again: the exception is sent while
     # the code runs, or when it just ended, or not at all. Each step is followed by one without
     # a timeout, which would get an exception that came too late.
+    # Windows wakes a waiting thread every 15.6 ms: there the times are five times as long.
+    unit = 0.1 if os.name == "nt" else 0.02
     stopped = other = late = 0
     for number in range(200):
-        seconds = 0.02 * (0.5 + 0.1 * (number % 11))
-        response = blender.request(type="exec", timeout=0.02, code=(
+        seconds = unit * (0.5 + 0.1 * (number % 11))
+        response = blender.request(type="exec", timeout=unit, code=(
             "import time\nend = time.perf_counter() + {:f}\n"
             "while time.perf_counter() < end: pass".format(seconds)))
         if not response["ok"]:
-            if response["error"].endswith(STOPPED.format("0.02")):
+            if response["error"].endswith(STOPPED.format("{:g}".format(unit))):
                 stopped += 1
             else:
                 other += 1

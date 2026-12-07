@@ -56,12 +56,14 @@ def test_wheel(base, blender):
           "blender-ai-first = blender_ai_first.clientlib:main" in entry[0], str(entry))
     venv = os.path.join(base, "venv")
     code, text = run([sys.executable, "-m", "venv", venv])
-    python = os.path.join(venv, "bin", "python")
+    # Scripts\python.exe and Scripts\blender-ai-first.exe on Windows.
+    scripts = os.path.join(venv, "Scripts" if os.name == "nt" else "bin")
+    python = os.path.join(scripts, "python")
     code, text = run([python, "-m", "pip", "install", "-q", "--no-deps", wheel])
     if not check("it installs into a new venv", code == 0, text[-400:]):
         return
     work = os.path.join(base, "agent")
-    command = os.path.join(venv, "bin", "blender-ai-first")
+    command = os.path.join(scripts, "blender-ai-first")
     code, text = run([command, "init", work])
     with open(os.path.join(work, "client.py"), encoding="utf-8") as fh:
         launcher = fh.read()

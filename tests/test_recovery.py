@@ -13,7 +13,6 @@ import io
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -292,7 +291,7 @@ def test_crash(blender, directory, started):
     value("clear()\nadd('cube', flat('Red', '#e8463a'), 'Saved')")
     cli("checkpoint", "base")
     value("add('cube', flat('Red', '#e8463a'), 'Lost')")
-    os.kill(pid, signal.SIGKILL)
+    os.kill(pid, harness.KILL)
     client.wait_gone(pid, 30)
 
     pid_new, code, out, err = start_pid(blender, started)
@@ -406,7 +405,7 @@ def main():
             # Never leave a Blender of the tests behind, whatever failed.
             for pid in started:
                 if pid and client.pid_alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+                    os.kill(pid, harness.KILL)
     check("no Blender of the tests is left running",
           not any(pid and client.pid_alive(pid) for pid in started), str(started))
     return finish()

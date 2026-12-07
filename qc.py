@@ -1285,7 +1285,9 @@ def _video_frame(video, frame, size, fps):
         scene.view_settings.view_transform = 'Standard'
         scene.render.image_settings.file_format = 'PNG'
         editor = scene.sequence_editor_create()
-        editor.strips.new_movie("Video", video, 1, 1)
+        # `sequences` before Blender 4.4.
+        strips = editor.strips if hasattr(editor, "strips") else editor.sequences
+        strips.new_movie("Video", video, 1, 1)
         with tempfile.TemporaryDirectory() as directory:
             scene.render.filepath = os.path.join(directory, "frame.png")
             # As the scene of the context. Passed to the operator by name, the strip would

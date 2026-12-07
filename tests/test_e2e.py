@@ -23,7 +23,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import struct
 import subprocess
 import sys
@@ -33,7 +32,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from harness import ROOT, blender_path, check, finish  # noqa: E402
+from harness import KILL, ROOT, blender_path, check, finish, pid_alive  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 # What the agent types in front of every command; `stats` counts it as written.
@@ -243,15 +242,6 @@ def red_center(path):
     return (sum(xs) / len(xs) if xs else None), len(xs)
 
 
-def pid_alive(pid):
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, OverflowError):
-        return False
-    except PermissionError:
-        return True
     # An ended process whose parent has not waited for it yet is gone as well.
     try:
         with open("/proc/{:d}/stat".format(pid), encoding="utf-8") as fh:
@@ -459,8 +449,10 @@ def render(agent):
     names = sorted(os.listdir(frames)) if os.path.isdir(frames) else []
     expected = ["{:04d}.png".format(frame) for frame in range(1, FRAMES + 1)]
     sizes = {picture_size(os.path.join(frames, name)) for name in names}
-    check("render out/frames: one line, 8 PNG frames of 320x180",
-          answer.code == 0 and one_line(answer.text) and names == expected and
+    # A render longer than 5 s also says how far it is ("... 7/8 frames after 5 s").
+    said = "".join(line for line in answer.text.splitlines(True) if not line.startswith("... "))
+    check("render out/frames: one line (and the progress), 8 PNG frames of 320x180",
+          answer.code == 0 and one_line(said) and names == expected and
           sizes == {(WIDTH, HEIGHT)},
           "{:s}; {:d} files of {}".format(answer.short(), len(names), sorted(sizes)))
     try:
@@ -647,7 +639,7 @@ def main():
         for number in [pid] + (processes_of(session) or []):
             if pid_alive(number):
                 try:
-                    os.kill(number, signal.SIGKILL)
+                    os.kill(number, KILL)
                 except OSError:
                     pass
         if keep:

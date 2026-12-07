@@ -93,10 +93,14 @@ def test_no_blender(directory):
           code == 1 and one_line(text) and missing in text, text.strip())
     saved = {name: os.environ.pop(name, None) for name in ("PATH", "BLENDER_AI_FIRST_BLENDER")}
     os.environ["PATH"] = os.path.join(directory, "empty")
+    # Nor where an installer puts Blender, nor this Python if it has bpy (CI).
+    found = client.install_patterns, client.module_python
+    client.install_patterns, client.module_python = (lambda: []), (lambda: None)
     try:
         code, text = cli("start")
     finally:
         os.environ.update((name, value) for name, value in saved.items() if value is not None)
+        client.install_patterns, client.module_python = found
     check("start without a Blender on the PATH: one line that says to give its path, exit 1",
           code == 1 and one_line(text) and "--blender" in text, text.strip())
     check("and nothing was started", not files(directory, "session-") and

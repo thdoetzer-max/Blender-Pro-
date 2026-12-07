@@ -223,9 +223,12 @@ def test_stderr(blender):
     check("a warning in a loop comes once", result == (
         0, "", "line 3 of your code: DeprecationWarning: again\n"), show(result))
     result = cli("run", "-c", "path = 'C:\\d'")
-    check("a warning of the compiler too",
-          result == (0, "", "line 1 of your code: SyntaxWarning: invalid escape sequence '\\d'\n"),
-          show(result))
+    # Python 3.12 made it a SyntaxWarning, Blender 4.x has Python 3.11.
+    kind = "SyntaxWarning" if value("import sys\nresult = sys.version_info >= (3, 12)") else \
+        "DeprecationWarning"
+    check("a warning of the compiler too", result == (
+        0, "", "line 1 of your code: {:s}: invalid escape sequence '\\d'\n".format(kind)),
+        show(result))
     cli("run", "-c", NOISY_HELPER)
     result = cli("run", "-c", "_aif['noisy']()")
     check("a warning from inside a helper is not the agent's: it is not shown",
@@ -253,8 +256,11 @@ def test_directory(session, directory, work):
           not os.path.exists(os.path.join(directory, "rel.txt")),
           show(result) + " " + " ".join(os.listdir(work)))
     answer, _size = raw(session, code="import os\nresult = os.getcwd()")
+    where = answer.get("result")
+    # samefile: Windows may give the short name of a folder (RUNNER~1) for the long one.
     check("a request without a directory runs where Blender started",
-          answer.get("result") == os.path.realpath(directory), answer)
+          isinstance(where, str) and os.path.isdir(where) and os.path.samefile(where, directory),
+          answer)
     missing = os.path.join(work, "gone")
     answer, _size = raw(session, code="x = 1", cwd=missing)
     check("a directory that Blender can not enter: one line that names it",
@@ -384,6 +390,10 @@ def test_quit(process, directory):
 
 
 def test_terminate(blender, base, started):
+    if os.name == "nt":
+        # os.kill with SIGTERM terminates the process there, no handler runs.
+        print("test_terminate: Windows has no SIGTERM a process can handle, not checked")
+        return
     directory = os.path.join(base, "terminate")
     os.makedirs(directory, mode=0o700)
     process, session = start(blender, directory)
@@ -407,6 +417,9 @@ def test_terminate(blender, base, started):
 
 def test_sigpipe(blender, base, started):
     """Python ignores SIGPIPE, Blender may not. A Python with bpy is made to behave like that."""
+    if not hasattr(signal, "SIGPIPE"):
+        print("test_sigpipe: no SIGPIPE here (Windows), not checked")
+        return
     directory = os.path.join(base, "sigpipe")
     os.makedirs(directory, mode=0o700)
     command = headless_command(blender)
@@ -426,6 +439,10 @@ def test_sigpipe(blender, base, started):
 
 
 def test_private_directory(blender, base, started):
+    if os.name == "nt":
+        # The rights of a folder there are an access list of the user's profile, not a mode.
+        print("test_private_directory: Windows has no mode bits for folders, not checked")
+        return
     directory = os.path.join(base, "open")
     os.makedirs(directory)
     os.chmod(directory, 0o755)
@@ -449,6 +466,9 @@ def test_private_directory(blender, base, started):
 def test_relative_directory(blender, base, started):
     """Session directory given relative to a start directory that is removed while Blender
     runs: the session file must still go away at the end."""
+    if os.name == "nt":
+        print("test_relative_directory: Windows removes no folder a process works in, not checked")
+        return
     home = os.path.join(base, "home")
     sessions = os.path.join(base, "sessions")
     os.makedirs(home)

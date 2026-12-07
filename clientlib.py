@@ -1103,13 +1103,20 @@ def find_blender(given=None):
         # Not on the PATH: where its installer puts it.
         for path in installed_blenders(install_patterns()):
             return os.path.abspath(path), None
-        # The bpy module in this Python (pip install blender-ai-first[bpy]).
-        import importlib.util
-        if importlib.util.find_spec("bpy") is not None and \
-                os.path.basename(sys.executable).lower().startswith("python"):
-            return sys.executable, None
+        python = module_python()
+        if python:
+            return python, None
     return None, "No Blender {:s}. Give its path: python3 client.py start --blender PATH".format(
         "at " + given if given else "on the PATH")
+
+
+def module_python():
+    """This Python if it has the bpy module (pip install blender-ai-first[bpy]), else None."""
+    import importlib.util
+    if importlib.util.find_spec("bpy") is not None and \
+            os.path.basename(sys.executable).lower().startswith("python"):
+        return sys.executable
+    return None
 
 
 def headless_command(blender):
@@ -1275,6 +1282,10 @@ def runs_channel(pid):
     Every Blender that start() brings up has the channel module on its command line.
     """
     import subprocess
+    if os.name == "nt":
+        # A ps there (Git's, MSYS) knows other process IDs. The program it runs has to do.
+        image = _process_image_windows(pid)
+        return image is None or os.path.basename(image).lower().startswith(("python", "blender"))
     try:
         with open("/proc/{:d}/cmdline".format(pid), "rb") as fh:
             command = fh.read().decode("utf-8", "replace")
@@ -1283,9 +1294,28 @@ def runs_channel(pid):
             command = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
                                      capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.SubprocessError):
-            # Windows has neither, there the session file and the port have to do.
-            return os.name == "nt"
+            return False
     return os.path.basename(MODULE) in command
+
+
+def _process_image_windows(pid):
+    """The path of the program of a process on Windows, None if it can not be read."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(wintypes.HANDLE(handle), 0, buffer,
+                                                   ctypes.byref(size)):
+            return None
+        return buffer.value
+    finally:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 
 def end_process(pid):
@@ -2144,8 +2174,8 @@ def wait_jobs(blender, out, job_id=None, timeout=100.0):
 # -----------------------------------------------------------------------------
 # doctor: what this machine and its Blender can do
 
-# Versions of Blender the tests ran on.
-TESTED = ((5, 2), (5, 3))
+# Versions of Blender the tests ran on (bpy module).
+TESTED = ((4, 2), (4, 4), (4, 5), (5, 2), (5, 3))
 # A Blender of its own: starting a GPU context can crash one that has none.
 DOCTOR_TIMEOUT = 90.0
 DOCTOR_SCRIPT = r'''
@@ -2249,7 +2279,44 @@ def free_memory():
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
+    if os.name == "nt":
+        return _free_memory_windows()
+    if sys.platform == "darwin":
+        return _free_memory_mac()
     return None
+
+
+def _free_memory_windows():
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong) for name in (
+                "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+
+    status = Status()
+    status.dwLength = ctypes.sizeof(Status)
+    try:
+        if ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def _free_memory_mac():
+    """Free, inactive and speculative pages of vm_stat: what macOS gives to a new program."""
+    import re
+    import subprocess
+    try:
+        text = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    size = re.search(r"page size of (\d+) bytes", text)
+    pages = [int(n) for n in re.findall(
+        r"^Pages (?:free|inactive|speculative):\s+(\d+)\.", text, re.M)]
+    return int(size.group(1)) * sum(pages) if size and pages else None
 
 
 def doctor_facts(args, out):
@@ -2366,9 +2433,12 @@ def probe_lines(executable, probe, cores):
     elif numbers > max(TESTED):
         lines.append(("W", "blender", text + ": newer than the tested {:s}; a helper that "
                       "fails may meet a renamed API: api NAME".format(tested)))
-    else:
+    elif numbers < min(TESTED):
         lines.append(("W", "blender", text + ": older than the tested {:s}; helpers may fail, "
                       "Blender {:s} or newer is safe".format(tested, tested.split(",")[0])))
+    else:
+        lines.append(("W", "blender", text + ": not tested itself, the versions around it are: "
+                      "{:s}".format(tested)))
     if info.get("kit_error"):
         lines.append(("E", "kit", "the helpers do not load in this Blender: " +
                       info["kit_error"]))

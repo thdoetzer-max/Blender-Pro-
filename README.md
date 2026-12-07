@@ -58,7 +58,7 @@ Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
 python3 tests/run_all.py /pfad/zu/blender     # oder ein Python mit dem bpy-Modul
 ```
 
-Getestet mit dem bpy-Modul von Blender 5.3 und 5.2. `tests/test_visual.py` vergleicht
+Getestet mit dem bpy-Modul von Blender 5.3, 5.2, 4.5, 4.4 und 4.2. `tests/test_visual.py` vergleicht
 gerenderte Szenen mit den Bildern in `tests/refs` (`--update` nach einer gewollten Änderung).
 `tests/test_bench.py` lässt einen geskripteten Agenten fünf Szenen-Aufträge erledigen und misst
 Erfolg, Tokens und Zeit.
@@ -83,7 +83,14 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
   Wer das Token hat, führt beliebigen Code als dieser Benutzer aus.
 - Lange C-Aufrufe (Rendern, Backen) lassen sich vom Timeout nicht unterbrechen.
 - Die Qualitätsprüfung findet kaputte Bilder, keine hässlichen.
-- Nicht getestet: Blender 4.x, Windows, macOS. `doctor` warnt bei einer ungetesteten Version.
+- Nicht getestet: Windows, macOS (`.github/workflows/tests.yml` ist bereit, GitHub Actions
+  startet in diesem Repository aber keine Läufe), Blender 4.x als Programm statt als bpy-Modul.
+  `doctor` warnt bei einer ungetesteten Version.
+- Blender 4.2 bis 4.5 stürzen ab, wenn ein zweiter Python-Thread läuft, während Operatoren
+  arbeiten (Datei laden, Undo). Dort schlafen die Threads des Kanals deshalb, solange ein
+  Schritt läuft, und ein SIGALRM alle 0,25 s übernimmt Zeitlimit, Abbruch und Fortschritt.
+  Unter Windows gibt es kein SIGALRM: Dort hat ein Schritt mit 4.x kein Zeitlimit. Das
+  bpy-Modul 4.4 braucht `numpy<2`.
 - Ohne GPU rendert `engine="AUTO"` (Standard) mit Cycles; EEVEE braucht auf der CPU (llvmpipe)
   rund 24 s je Bild.
 

@@ -30,6 +30,9 @@ FAILED = os.path.join(REFS, "failed")
 MEAN = 0.004
 STRONG = 0.1
 SHARE = 0.005
+# (MEAN, SHARE) of a scene that differs more between machines: the cloth is simulated, its folds
+# come out a little other on another CPU (0.006 and 1.3 % on a GitHub runner).
+TOLERANCE = {"cloth": (0.012, 0.03)}
 WIDTH = 192
 
 # The same render everywhere: Cycles on the CPU, few samples, denoised, a fixed seed, WIDTH
@@ -135,7 +138,8 @@ else:
     if not isinstance(found, list) or found[0] == "size":
         ok = False
     else:
-        ok = found[0] <= MEAN and found[1] <= SHARE
+        mean, share = TOLERANCE.get(name, (MEAN, SHARE))
+        ok = found[0] <= mean and found[1] <= share
     if not ok and keep:
         os.makedirs(FAILED, exist_ok=True)
         shutil.copy(picture, os.path.join(FAILED, name + ".png"))
@@ -206,8 +210,9 @@ def main():
                                               "control", keep=False)
                     check("a sphere in a slightly other color does not look as the reference",
                           not caught, str(numbers))
+                mean, share = TOLERANCE.get(name, (MEAN, SHARE))
                 check("{:s}: looks as its reference (mean difference at most {:g}, at most "
-                      "{:g}% of pixels by more than {:g})".format(name, MEAN, 100 * SHARE,
+                      "{:g}% of pixels by more than {:g})".format(name, mean, 100 * share,
                                                                    STRONG), ok, str(found))
         finally:
             os.chdir(HERE)

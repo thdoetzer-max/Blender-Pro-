@@ -16,6 +16,7 @@ import atexit
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,38 @@ def stop(process, timeout=30.0):
         process.kill()
         process.wait()
         return False
+
+
+# Ends a process at once. Windows has no SIGKILL: os.kill with SIGTERM terminates it there.
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
+def pid_alive(pid):
+    """Whether the process runs. On Windows os.kill(pid, 0) would end it: the API asks there."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied: it runs, as another user.
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    # An ended process whose parent has not waited for it yet is gone as well.
+    try:
+        with open("/proc/{:d}/stat".format(pid), encoding="utf-8") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
 
 
 def finish():

@@ -57,12 +57,15 @@ def test_lines():
           lines["blender"][1])
     check("ok running: version, pid, memory, jobs",
           lines["running"][1] == "Blender 5.3.0, pid 42, 300 MB, 0 render jobs", lines["running"][1])
-    older = levels(facts(info=dict(version="4.4.3", numbers=[4, 4])))["blender"]
+    older = levels(facts(info=dict(version="4.1.1", numbers=[4, 1])))["blender"]
     newer = levels(facts(info=dict(version="5.9.0", numbers=[5, 9])))["blender"]
-    check("an untested Blender: W, older or newer, what to do",
-          older[0] == "W" and "older than the tested 5.2, 5.3" in older[1] and
-          newer[0] == "W" and "newer than the tested" in newer[1] and "api NAME" in newer[1],
-          "{} | {}".format(older, newer))
+    between = levels(facts(info=dict(version="5.0.1", numbers=[5, 0])))["blender"]
+    check("an untested Blender: W, older, newer or between, what to do",
+          older[0] == "W" and "older than the tested 4.2, 4.4, 4.5, 5.2, 5.3" in older[1] and
+          "Blender 4.2 or newer" in older[1] and
+          newer[0] == "W" and "newer than the tested" in newer[1] and "api NAME" in newer[1] and
+          between[0] == "W" and "not tested itself" in between[1],
+          "{} | {} | {}".format(older, newer, between))
     video = levels(facts(info=dict(ffmpeg=False)))["video"]
     check("no FFmpeg: E video", video[0] == "E" and "no FFmpeg" in video[1], str(video))
     kit = levels(facts(info=dict(kit_error="AttributeError: 'Scene' object has no attribute "
@@ -149,6 +152,10 @@ def fake(directory, name, body):
 
 
 def test_fake_blenders():
+    if os.name == "nt":
+        # The fakes are shell scripts; what doctor makes of their ends is the same there.
+        print("test_fake_blenders: Windows runs no shell script as a program, not checked")
+        return
     with tempfile.TemporaryDirectory() as directory:
         broken = fake(directory, "python-broken", 'echo "error while loading shared libraries: '
                       'libGL.so.1: cannot open shared object file" >&2\nexit 127\n')
@@ -203,7 +210,8 @@ def changed(**values):
 def test_no_blender():
     with tempfile.TemporaryDirectory() as directory:
         empty = os.path.join(directory, "none")
-        with changed(install_patterns=lambda: [], environ=dict(
+        # module_python: the Python of the tests can have bpy (CI), that would be found.
+        with changed(install_patterns=lambda: [], module_python=lambda: None, environ=dict(
                 BLENDER_AI_FIRST_DIR=empty, PATH=directory, BLENDER_AI_FIRST_BLENDER=None)):
             code, text = cli("doctor")
         check("doctor without a Blender running or found: says so, what to do, exit 1",
@@ -213,6 +221,9 @@ def test_no_blender():
 
 
 def test_session_mode(directory):
+    if os.name == "nt":
+        print("test_session_mode: Windows has no mode bits for folders, not checked")
+        return
     probe = dict(code=0, tail=[], blender=dict(INFO), gpu=dict(HARDWARE))
     os.chmod(directory, 0o755)
     try:
@@ -244,6 +255,10 @@ def test_install_places():
         mac = make("Applications", "Blender.app", "Contents", "MacOS", "Blender")
         found = client.installed_blenders(client.install_patterns("darwin", {}, directory))
         check("macOS: Blender.app in Applications", found == [mac], str(found))
+        if os.name == "nt":
+            # Which of them runs is told by the mode bits, Windows has none.
+            print("test_install_places: Linux paths are not checked on Windows")
+            return
         make("blender-4.5.3-linux-x64", "blender")
         linux = make("blender-5.3.0-linux-x64", "blender")
         make("blender-9.9.9-linux-x64", "blender", run=False)

@@ -251,7 +251,10 @@ def command(args, brief):
     # Claude Code ignores the permissions of .claude/settings.json in a folder nobody trusted
     # yet, as these are: they go on the command line, as given there.
     allow, deny = permissions()
-    return ([args.claude, "-p", brief, "--output-format", "stream-json", "--verbose",
+    # A claude that is a Python script (a stand-in, as in the tests) runs with this Python:
+    # Windows runs no script by its first line.
+    claude = [sys.executable, args.claude] if args.claude.endswith(".py") else [args.claude]
+    return (claude + ["-p", brief, "--output-format", "stream-json", "--verbose",
              "--model", args.model, "--max-turns", str(args.turns),
              "--max-budget-usd", "{:g}".format(args.budget), "--permission-mode", "dontAsk",
              "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence",

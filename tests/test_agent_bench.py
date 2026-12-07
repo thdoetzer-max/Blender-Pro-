@@ -93,7 +93,8 @@ def main():
     blender = blender_path()
     base = tempfile.mkdtemp(prefix="aif-test-agent-bench-")
     try:
-        fake = os.path.join(base, "claude")
+        # On Windows as claude.py: agent_bench runs that with Python (no #! there).
+        fake = os.path.join(base, "claude.py" if os.name == "nt" else "claude")
         with open(fake, "w") as fh:
             fh.write(FAKE.format(python=sys.executable))
         os.chmod(fake, 0o755)

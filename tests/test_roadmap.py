@@ -124,14 +124,17 @@ def test_shading():
 
 
 def test_auto_engine():
+    # BLENDER_EEVEE_NEXT in Blender 4.2 to 4.5.
+    eevee = get("result = 'BLENDER_EEVEE' if bpy.app.version >= (5, 0, 0) else "
+                "'BLENDER_EEVEE_NEXT'")
     found = get('result = [render_setup(64, 36, engine="auto"), _aif["_gpu_device"]()]')
-    expect = "CYCLES" if found and found[1] in (None, "SOFTWARE") else "BLENDER_EEVEE"
+    expect = "CYCLES" if found and found[1] in (None, "SOFTWARE") else eevee
     check("engine AUTO: Cycles where the GPU is software (llvmpipe) or none, EEVEE on a real one",
           isinstance(found, list) and found[0] == expect, str(found))
     found = get('real = _aif["_gpu_device"]\n_aif["_gpu_device"] = lambda: "NVIDIA"\n'
                 'try:\n    result = render_setup(64, 36, engine="AUTO")\n'
                 'finally:\n    _aif["_gpu_device"] = real')
-    check("and EEVEE when the GPU is a real one", found == "BLENDER_EEVEE", str(found))
+    check("and EEVEE when the GPU is a real one", found == eevee, str(found))
     code, text = cli("run", "--quiet", "-c", 'render_setup(64, 36, engine="fast")')
     check("an unknown engine names AUTO among them", code == 1 and
           "use EEVEE, CYCLES, WORKBENCH or AUTO" in text, text.strip()[-120:])
@@ -145,9 +148,9 @@ def test_auto_engine():
     check("AUTO is the default; toon() moves a scene AUTO set to Cycles to EEVEE (Cycles has no "
           "Shader to RGB, toon would lose its two tones), and says so",
           code == 0 and text.startswith("toon(): the scene renders with EEVEE now, Cycles has no "
-                                        "toon shading\n[\"CYCLES\",\"BLENDER_EEVEE\"]"), text)
+                                        "toon shading\n[\"CYCLES\",\"%s\"]" % eevee), text)
     found = get(soft.format('    result = render_setup(64, 36)'))
-    check("AUTO takes EEVEE where toon materials are in use already", found == "BLENDER_EEVEE",
+    check("AUTO takes EEVEE where toon materials are in use already", found == eevee,
           str(found))
     found = get('render_setup(64, 36, engine="CYCLES")\ntoon("Toon", "#e63946", "#7b1e26")\n'
                 'result = bpy.context.scene.render.engine')

@@ -62,7 +62,32 @@ Environment variables:
 - ``BLENDER_AI_FIRST_PORT``: port of the channel (9977, any free port if it is in use).
 """
 
-import bpy
+import atexit as _atexit
+
+
+def _exit_last():
+    """
+    Runs last when Python ends, after the bpy module closed Blender: registered before
+    ``import bpy``. Blender 4.2 to 4.5 as the bpy module hang after that, a C++ destructor waits
+    forever once a Python function was in one of its handlers (load_post, ...). Ends at once.
+    """
+    if _exit_code is not None:
+        import os
+        import sys
+
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(_exit_code)
+
+
+# The exit code `_exit_last` ends with; None: the usual way (Blender 5, Blender the program).
+_exit_code = None
+_atexit.register(_exit_last)
+
+import bpy  # noqa: E402
 
 PORT_DEFAULT = 9977
 REQUEST_SIZE_MAX = 16 * 1024 * 1024
@@ -86,6 +111,10 @@ PROGRESS_QUIET = 30.0
 UNDO_STEP = "aif step "
 # Names in the line on what a step changed, more are counted.
 CHANGES_NAMES_MAX = 4
+# Connection threads started with the channel, more start when all are busy (`_server_run`).
+CONNECTION_THREADS = 4
+# Seconds between two looks at the job that runs, before Blender 5.0 (`_tick`).
+TICK = 0.25
 
 
 class _State:
@@ -145,7 +174,7 @@ _state = None
 # Running requests (main thread)
 
 def _memory_mb():
-    """Resident memory of Blender now, in MB. The peak where /proc is missing, None on Windows."""
+    """Resident memory of Blender now, in MB; the peak on macOS. None if it can not be read."""
     import os
     import sys
 
@@ -154,6 +183,8 @@ def _memory_mb():
             return round(int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576)
     except (OSError, ValueError, IndexError):
         pass
+    if os.name == "nt":
+        return _memory_mb_windows()
     try:
         import resource
     except ImportError:
@@ -161,6 +192,33 @@ def _memory_mb():
     # Kilobytes on Linux, bytes on macOS.
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(peak / (1048576 if sys.platform == "darwin" else 1024))
+
+
+def _memory_mb_windows():
+    """The working set of this process: GetProcessMemoryInfo of psapi."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                "PagefileUsage", "PeakPagefileUsage")]
+
+    try:
+        psapi, kernel32 = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters),
+                                               wintypes.DWORD]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters),
+                                          counters.cb):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return round(counters.WorkingSetSize / 1048576)
 
 
 def _status():
@@ -198,8 +256,9 @@ class _Terminate(BaseException):
 
 class _Watchdog:
     """
-    Raises `_Timeout` in the thread that creates it once ``seconds`` have passed (never for 0),
-    or the exception given to `fire` by another thread, unless `stop` was called before.
+    Raises `_Timeout` in the thread that creates it once ``seconds`` have passed (never for 0;
+    `_due` sends it), or the exception given to `fire` by another thread, unless `stop` was called
+    before.
     Only the first of them is sent.
 
     Python checks for this exception between its own instructions only. A long call into C
@@ -207,35 +266,42 @@ class _Watchdog:
     call returns and Python runs again. Code that must not wait for that asks `_cancelled`.
     """
     __slots__ = (
+        "due",
         "fired",
         "ident",
         "lock",
         "noticed",
         "running",
         "set_async_exc",
-        "timer",
     )
 
     def __init__(self, seconds):
         import ctypes
+        import signal
         import threading
+        import time
 
         # Prepared here, so `stop` runs as little Python as possible.
         self.ident = ctypes.c_ulong(threading.get_ident())
         self.set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
         # Checking `running` and sending the exception are one step under the lock,
         # so the exception is never sent after `stop`.
-        self.lock = threading.Lock()
+        # Reentrant: before Blender 5, `fire` runs in a signal handler on the main thread, also
+        # while `stop` holds it there.
+        self.lock = threading.RLock()
         self.running = True
         # The class of the exception once it was sent.
         self.fired = None
         # Set once the code asked `_cancelled` and learned that it has to end.
         self.noticed = False
-        self.timer = None
+        # time.monotonic() when the time is up, None for no limit. The connection thread of the
+        # step waits until then and fires (`_due`); before Blender 5 a SIGALRM (`_quiet`).
+        self.due = None
         if 0.0 < seconds < threading.TIMEOUT_MAX:
-            self.timer = threading.Timer(seconds, self.fire, (_Timeout,))
-            self.timer.daemon = True
-            self.timer.start()
+            self.due = time.monotonic() + seconds
+            if _quiet and hasattr(signal, "setitimer"):
+                # The tick of `_tick` comes when the time is up, if that is before the next one.
+                signal.setitimer(signal.ITIMER_REAL, min(TICK, seconds), TICK)
 
     def fire(self, exception):
         """
@@ -258,8 +324,152 @@ class _Watchdog:
                 # Sent but maybe not raised yet, the code ended in between.
                 # Take it back, it must not hit Blender's own code later.
                 self.set_async_exc(self.ident, None)
-        if self.timer is not None:
-            self.timer.cancel()
+
+
+class _Done:
+    """
+    What the connection thread of a job waits on: like ``threading.Event``, and `ring` wakes it
+    without setting it: the step began with a time limit, it waits until that is due then.
+    """
+    __slots__ = (
+        "condition",
+        "flag",
+        "rung",
+    )
+
+    def __init__(self):
+        import threading
+
+        self.condition = threading.Condition()
+        self.flag = False
+        self.rung = False
+
+    def set(self):
+        with self.condition:
+            self.flag = True
+            self.condition.notify_all()
+
+    def ring(self):
+        with self.condition:
+            self.rung = True
+            self.condition.notify_all()
+
+    def wait(self, timeout):
+        """True once set; False after ``timeout`` seconds or when rung."""
+        with self.condition:
+            if not self.flag and not self.rung:
+                self.condition.wait(timeout)
+            self.rung = False
+            return self.flag
+
+
+def _wait_time(job):
+    """
+    How long the connection thread of ``job`` waits before it looks again: 0.1 s at most; None,
+    until the job is done, before Blender 5 (`_quiet`).
+    """
+    import time
+
+    if _quiet:
+        return None
+    watchdog = job["watchdog"]
+    if watchdog is None or watchdog.due is None or watchdog.fired is not None:
+        return 0.1
+    return min(0.1, max(0.0, watchdog.due - time.monotonic()))
+
+
+def _due(job):
+    """
+    Fire `_Timeout` into the step of ``job`` once its time is up (its connection thread).
+    """
+    import time
+
+    watchdog = job["watchdog"]
+    if watchdog is not None and watchdog.due is not None and time.monotonic() >= watchdog.due:
+        watchdog.fire(_Timeout)
+
+
+# Blender before 5.0: no Python thread may run while a step runs, not even for a moment (see
+# `_quiet_install`). Its connection threads sleep until the step is done, the time limit comes
+# by SIGALRM. False for Blender 5.
+_quiet = False
+
+
+def _quiet_install():
+    """
+    Blender 4.2 to 4.5 crash, now and then, when another Python thread runs while a step runs
+    operators, as loading a file and pushing an undo step after it (they let go of Python's lock
+    and change its state meanwhile); 5.x does not. A thread that starts crashes them most. So
+    there: the connection threads are started before any step and sleep while one runs, and a
+    SIGALRM looks after the job instead (time limit, client gone, progress), which Python
+    handles on the main thread: `_tick` does there what the connection thread does in 5.x.
+    Where there is none (Windows), a step has no time limit and is not stopped when its client
+    left.
+    """
+    global _quiet
+    import signal
+
+    if bpy.app.version >= (5, 0, 0):
+        return
+    _quiet = True
+    if hasattr(signal, "setitimer"):
+        signal.signal(signal.SIGALRM, _tick)
+        # System calls that the tick interrupts in Blender's code go on.
+        signal.siginterrupt(signal.SIGALRM, False)
+
+
+def _tick(_number, _frame):
+    """
+    SIGALRM every TICK seconds while a job runs, before Blender 5.0: what the connection thread
+    does there in 5.x. Fires `_Timeout` once the time is up, `_ClientLeft` once the client hung
+    up, sends the progress line that is due. On the main thread between two Python instructions,
+    so without `_State.lock`, which that thread may hold just then.
+    """
+    try:
+        _tick_job()
+    except Exception as ex:
+        # Never into the code of the agent.
+        print("AI-first: the tick failed:", repr(ex), flush=True)
+
+
+def _tick_job():
+    import json
+    import signal
+    import time
+
+    job = _state.running if _state is not None else None
+    if job is None:
+        return
+    now = time.monotonic()
+    watchdog = job["watchdog"]
+    _due(job)
+    if watchdog is not None and watchdog.due is not None and watchdog.fired is None and \
+            0.0 < watchdog.due - now < TICK:
+        signal.setitimer(signal.ITIMER_REAL, watchdog.due - now, TICK)
+    if job["left"] is not None:
+        return
+    line = None
+    if job["request"].get("stream"):
+        line = _progress_line(job, job["progress_sent"], now)
+    try:
+        if _hung_up(job["connection"]):
+            raise OSError("hung up")
+        if line is not None:
+            job["stream"].write(json.dumps({"progress": line}).encode("utf-8") + b"\n")
+            job["stream"].flush()
+    except OSError:
+        job["left"] = now
+        watchdog = job["watchdog"]
+        if watchdog is not None:
+            watchdog.fire(_ClientLeft)
+
+
+def _ticking(on):
+    """Start `_tick` for the job that begins, or stop it after (Blender before 5.0)."""
+    import signal
+
+    if _quiet and hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, TICK if on else 0.0, TICK if on else 0.0)
 
 
 def _cancelled():
@@ -320,6 +530,9 @@ def _watch(watchdog):
     with _state.lock:
         job["watchdog"] = watchdog
         left = job["left"] is not None
+    # Its connection thread waits until the time of the step is up from now on (`_wait_time`).
+    if not _quiet:
+        job["done"].ring()
     if left:
         # It hung up before its code began.
         watchdog.fire(_ClientLeft)
@@ -508,10 +721,26 @@ def _directory_enter(cwd):
     try:
         os.chdir(cwd)
     except (OSError, TypeError, ValueError) as ex:
-        return "Blender can not work in the directory of the client {!r}: {:s}".format(
+        # Quoted, not repr(): that doubles the backslashes of a Windows path.
+        return "Blender can not work in the directory of the client '{!s}': {:s}".format(
             cwd, getattr(ex, "strerror", None) or str(ex),
         )
+    _pwd()
     return ""
+
+
+def _pwd():
+    """
+    $PWD as the working directory: Blender 4.x reads it for relative paths of operators
+    (save_as_mainfile, open_mainfile, ...) where it is set, not the directory Python went to.
+    """
+    import os
+
+    if "PWD" in os.environ:
+        try:
+            os.environ["PWD"] = os.getcwd()
+        except OSError:
+            pass
 
 
 def _directory_leave():
@@ -526,6 +755,7 @@ def _directory_leave():
         except OSError:
             # Removed since, the session paths are absolute and do not need it.
             pass
+        _pwd()
 
 
 def _namespace_prepare(namespace):
@@ -1094,16 +1324,21 @@ def _job_run(state, job):
     import time
 
     request = job["request"]
+    if _quiet and job["left"] is None and _hung_up(job["connection"]):
+        # Its connection thread sleeps there, nobody else looked.
+        job["left"] = time.monotonic()
     with state.lock:
         if job["left"] is not None and request.get("type", "exec") == "exec":
             return None
         state.running = job
         job["began"] = time.monotonic()
     try:
+        _ticking(True)
         response = _request_execute(request)
     except BaseException as ex:
         response = {"ok": False, "error": "Internal error: {!r}".format(ex)}
     finally:
+        _ticking(False)
         state.running = None
     if state.note and job["left"] is None:
         response["note"] = state.note
@@ -1339,10 +1574,10 @@ def _hint_close(exc, message, code, fix, suggested):
                       message)
     if match:
         return None if fix else _operator_close(*match.groups())
+    structs = (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)
     if isinstance(exc, AttributeError) and not fix:
         name, obj = getattr(exc, "name", None), getattr(exc, "obj", None)
-        if isinstance(name, str) and isinstance(
-                obj, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+        if isinstance(name, str) and isinstance(obj, structs):
             # Python finds a name spelled alike itself. These begin with or hold the wrong one:
             # "rotation" is rotation_euler, not the location Python offers.
             names = [n for n in _names(dir(obj)) if not n.startswith("_") and n not in suggested]
@@ -1352,6 +1587,14 @@ def _hint_close(exc, message, code, fix, suggested):
     node, frame = _failed_at(exc, code)
     if node is None:
         return None
+    if (isinstance(exc, AttributeError) and not fix and getattr(exc, "obj", None) is None and
+            isinstance(node, ast.Attribute)):
+        # Python 3.11 (Blender 4.x) gives no name and object for an attribute of Blender, and
+        # finds no name spelled alike: the expression has both, and the spelled alike come too.
+        obj = _tried(_value_of, node.value, frame)
+        if isinstance(obj, structs):
+            names = [n for n in _names(dir(obj)) if not n.startswith("_")]
+            return _names_line("close: ", _close(node.attr, names))
     # The key as it is: the message has its repr, with quotes escaped.
     key = exc.args[0] if isinstance(exc, KeyError) and exc.args else None
     match = re.fullmatch(r'bpy_prop_collection\[key\]: key "(.*)" not found',
@@ -1386,19 +1629,26 @@ def _failed_at(exc, code):
     """
     import ast
     import itertools
+    import os
     import types
 
     tb = exc.__traceback__
-    step = None
+    step = mine = None
     while tb is not None:
-        if step is None and tb.tb_frame.f_code.co_filename == CODE_NAME:
-            # The outermost frame of the agent's code: that of this step.
-            step = tb.tb_frame.f_code
+        if tb.tb_frame.f_code.co_filename == CODE_NAME:
+            mine = tb
+            if step is None:
+                # The outermost frame of the agent's code: that of this step.
+                step = tb.tb_frame.f_code
         if tb.tb_next is None:
             break
         tb = tb.tb_next
     if tb is None or step is None:
         return None, None
+    if mine is not None and os.path.normcase(tb.tb_frame.f_code.co_filename).endswith(
+            os.path.normcase(os.path.join("bpy", "ops.py"))):
+        # An operator raised in the Python of bpy.ops (Blender 4.x): the call in the agent's code.
+        tb = mine
     frame = tb.tb_frame
     if frame.f_code.co_filename != CODE_NAME or not hasattr(frame.f_code, "co_positions"):
         # Raised in kit.py or in Python of Blender: not the agent's expression.
@@ -1578,7 +1828,7 @@ def _connection_handle(state, connection):
             if response is None:
                 job = {
                     "request": request,
-                    "done": threading.Event(),
+                    "done": _Done(),
                     "response": None,
                     # Set once the answer is written (or the client is gone).
                     "sent": threading.Event(),
@@ -1586,14 +1836,20 @@ def _connection_handle(state, connection):
                     "left": None,
                     # Stops the code of the job while it runs.
                     "watchdog": None,
+                    # For `_tick`, before Blender 5.0.
+                    "connection": connection,
+                    "stream": stream,
+                    "progress_sent": [None, None],
                 }
                 state.jobs.put(job)
                 # Done wakes this at once. In between, look every 0.1 s whether the client
-                # is still there: the agent's tool may have killed it after its time limit.
+                # is still there: the agent's tool may have killed it after its time limit;
+                # and whether the time of the step is up, then at that time.
                 sent = [None, None]
-                while not job["done"].wait(0.1):
+                while not job["done"].wait(_wait_time(job)):
                     if state.closed:
                         break
+                    _due(job)
                     if _hung_up(connection):
                         _client_left(state, job)
                         job["sent"].set()
@@ -1602,7 +1858,8 @@ def _connection_handle(state, connection):
                         "stream") else None
                     if line is not None:
                         try:
-                            stream.write(json.dumps({"progress": line}).encode("utf-8") + b"\n")
+                            stream.write(json.dumps({"progress": line}).encode("utf-8") +
+                                         b"\n")
                             stream.flush()
                         except OSError:
                             _client_left(state, job)
@@ -1627,20 +1884,53 @@ def _connection_handle(state, connection):
 
 
 def _server_run(state, sock):
+    """
+    Take the connections. Connection threads are kept and used again, a new one starts only when
+    all are busy: in Blender 4.2 to 4.5 a thread that starts while a step runs can crash it
+    (`_quiet_install`). Four are started before any step.
+    """
+    import queue
     import threading
 
+    waiting = queue.Queue()
+    lock = threading.Lock()
+    idle = [0]
+
+    def work(ready):
+        ready.set()
+        while True:
+            connection = waiting.get()
+            try:
+                _connection_handle(state, connection)
+            except Exception as ex:
+                print("AI-first: a connection failed:", repr(ex), flush=True)
+            finally:
+                with lock:
+                    idle[0] += 1
+
+    def worker():
+        # Up and waiting before its first request can start a step.
+        ready = threading.Event()
+        threading.Thread(target=work, args=(ready,), name="ai_first_connection",
+                         daemon=True).start()
+        ready.wait()
+
+    for _ in range(CONNECTION_THREADS):
+        worker()
+    idle[0] = CONNECTION_THREADS
     while True:
         try:
             connection, _address = sock.accept()
         except OSError:
             # The socket was closed.
             return
-        threading.Thread(
-            target=_connection_handle,
-            args=(state, connection),
-            name="ai_first_connection",
-            daemon=True,
-        ).start()
+        with lock:
+            spare = idle[0] > 0
+            if spare:
+                idle[0] -= 1
+        if not spare:
+            worker()
+        waiting.put(connection)
 
 
 def _directory_private(directory):
@@ -1794,6 +2084,7 @@ def serve():
     """
     import atexit
     import queue
+    import time
 
     global _state
 
@@ -1807,6 +2098,7 @@ def serve():
     ), flush=True)
     _noui()
     _undo_watch()
+    _quiet_install()
     job = None
     try:
         while not state.quit:
@@ -1816,6 +2108,10 @@ def serve():
                 continue
             response = _job_run(state, job)
             _job_finish(job, response or {"ok": False, "error": "Not run, its client left"})
+            if _quiet:
+                # Its connection thread sends the answer before the next job runs operators.
+                job["sent"].wait(5.0)
+                time.sleep(0.002)
     except (KeyboardInterrupt, _Terminate):
         pass
     finally:
@@ -1866,4 +2162,11 @@ if __name__ == "__main__":
         import sys
         print("server.py runs headless only: blender -b --factory-startup --python server.py")
         sys.exit(1)
-    serve()
+    if bpy.app.binary_path == "" and bpy.app.version < (5, 0, 0):
+        _exit_code = 0
+    try:
+        serve()
+    except BaseException:
+        if _exit_code is not None:
+            _exit_code = 1
+        raise

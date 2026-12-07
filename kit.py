@@ -630,6 +630,11 @@ def text(body, mat, name=None, loc=(0, 0, 0), rot=(90, 0, 0), size=1.0, extrude=
     return ob
 
 
+def _strips(editor):
+    """The strips of a sequence editor: `strips` since Blender 4.4, `sequences` before."""
+    return editor.strips if hasattr(editor, "strips") else editor.sequences
+
+
 def _fcurves(data):
     """The F-curves of the action of an ID. Blender 4.4 and newer keep them per slot."""
     anim = data.animation_data
@@ -807,7 +812,12 @@ _UNUSED = ("meshes", "curves", "cameras", "lights", "materials", "node_groups", 
 
 def _purge():
     """Remove the data that nothing uses, so that names start clean. Removing a material can
-    leave its image unused, so again a few times."""
+    leave its image unused, so again a few times. Before Blender 4.3 the file holds the brushes,
+    whose grease pencil brushes keep materials ("Dots Stroke"): they let go of them first."""
+    for brush in getattr(bpy.data, "brushes", ()):
+        settings = getattr(brush, "gpencil_settings", None)
+        if settings is not None and getattr(settings, "material", None) is not None:
+            settings.material = None
     for _round in range(8):
         unused = [d for kind in _UNUSED for d in getattr(bpy.data, kind) if d.users == 0]
         if not unused:
@@ -2261,8 +2271,13 @@ def _shape_load(path, name):
     # recursive: an asset file can link groups of another one (the dynamics use Edge Length of
     # the essentials), those are appended too instead of staying linked to Blender's install.
     # reuse_local_id: the inner groups that two assets share are appended once.
-    with bpy.data.libraries.load(path, assets_only=True, recursive=True,
-                                 reuse_local_id=True) as (_source, target):
+    try:
+        loading = bpy.data.libraries.load(path, assets_only=True, recursive=True,
+                                          reuse_local_id=True)
+    except TypeError:
+        # Blender 4.x: neither. A group linked from another file of the install stays linked.
+        loading = bpy.data.libraries.load(path, assets_only=True)
+    with loading as (_source, target):
         target.node_groups = [name]
     group = target.node_groups[0]
     for new in set(bpy.data.node_groups) - before:
@@ -3505,7 +3520,7 @@ def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
     # picture from a Render Layers node.
     legacy = effects is None
     if legacy and not hasattr(scene, "compositing_node_group"):
-        raise RuntimeError("post() needs Blender 5: this one has no compositing node group")
+        return _post_scene_nodes(scene, amounts)
     if legacy:
         old = scene.compositing_node_group
         if old is not None and old.name != _POST:
@@ -3556,6 +3571,68 @@ def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
     effect.node_group = tree
     effect.enable_for_render = True
     return tree
+
+
+def _post_scene_nodes(scene, amounts):
+    """post() before Blender 5: nodes in the scene's own compositing tree, between its Render
+    Layers and Composite node, all named "{_POST} ...". No grain there (no noise node)."""
+    scene.use_nodes = True
+    tree = scene.node_tree
+    for node in [node for node in tree.nodes if node.name.startswith(_POST)]:
+        tree.nodes.remove(node)
+
+    def first(kind):
+        return next((n for n in tree.nodes if n.bl_idname == kind), None) or tree.nodes.new(kind)
+
+    layers = first("CompositorNodeRLayers")
+    composite = first("CompositorNodeComposite")
+    socket = layers.outputs["Image"]
+
+    def add(kind, label):
+        node = tree.nodes.new(kind)
+        node.name = _POST + " " + label
+        node.label = label
+        node.location = (200 * (len(tree.nodes) - 2), 0)
+        return node
+
+    def chain(node, into=0):
+        tree.links.new(socket, node.inputs[into])
+        return node.outputs[0]
+
+    if amounts["bloom"]:
+        glare = add("CompositorNodeGlare", "Bloom")
+        glare.glare_type = 'BLOOM'
+        glare.quality = 'HIGH'
+        glare.threshold = 1.0
+        # mix -1 is the picture alone, 0 both alike, 1 the glow alone.
+        glare.mix = max(-0.9, min(0.5, amounts["bloom"] - 1.0))
+        socket = chain(glare)
+    if amounts["aberration"]:
+        lens = add("CompositorNodeLensdist", "Aberration")
+        lens.inputs["Dispersion"].default_value = 0.1 * min(1.0, amounts["aberration"])
+        socket = chain(lens)
+    if amounts["contrast"]:
+        bright = add("CompositorNodeBrightContrast", "Contrast")
+        bright.inputs["Contrast"].default_value = 50.0 * amounts["contrast"]
+        socket = chain(bright)
+    if amounts["vignette"]:
+        ellipse = add("CompositorNodeEllipseMask", "Vignette Mask")
+        ellipse.width = ellipse.height = 0.95
+        ellipse.inputs["Value"].default_value = 1.0
+        blur = add("CompositorNodeBlur", "Vignette Blur")
+        blur.use_relative = True
+        blur.factor_x = blur.factor_y = 30.0
+        tree.links.new(ellipse.outputs[0], blur.inputs[0])
+        mix = add("CompositorNodeMixRGB", "Vignette")
+        mix.blend_type = 'MULTIPLY'
+        mix.inputs[0].default_value = min(1.0, amounts["vignette"])
+        tree.links.new(blur.outputs[0], mix.inputs[2])
+        socket = chain(mix, 1)
+    if amounts["grain"]:
+        print("post(): no grain before Blender 5, the rest is set")
+    tree.links.new(socket, composite.inputs["Image"])
+    scene.render.use_compositing = True
+    return tree if any(amounts.values()) else None
 
 
 # -----------------------------------------------------------------------------
@@ -4200,13 +4277,8 @@ def _type_name(item):
 
 def _animated(owner, prefix=""):
     """["location 1-24", ...]: the animated paths and the frames of their first and last key."""
-    from bpy_extras import anim_utils
-    data = getattr(owner, "animation_data", None)
-    if not data or not data.action:
-        return []
-    bag = anim_utils.action_get_channelbag_for_slot(data.action, data.action_slot)
     spans = {}
-    for curve in bag.fcurves if bag else ():
+    for curve in _fcurves(owner) if hasattr(owner, "animation_data") else ():
         start, end = curve.range()
         low, high = spans.get(curve.data_path, (start, end))
         spans[curve.data_path] = (min(low, start), max(high, end))
@@ -4390,14 +4462,17 @@ def aif_export(path, pattern=None, modifiers=True):
     low, high = _asset_box(obs)
     unit = max(1e-6, (high - low).length * 1e-4)
     sent = _asset_counts(obs, unit)
+    # Absolute: the USD and Alembic readers of Windows take a relative path from the drive's
+    # root (C:\out\table.usdc), not from the working directory.
+    full = os.path.abspath(path)
     with ctx(obs):
-        _asset_op(operator)(filepath=path, **settings)
+        _asset_op(operator)(filepath=full, **settings)
     # Read back: what came in is compared and removed, with its data.
     before = set(bpy.data.objects)
     datas = {kind: set(getattr(bpy.data, kind)) for kind in ("meshes", "materials", "images",
                                                             "cameras", "lights", "actions")}
     _object_mode()
-    _asset_op(_IMPORT[ending][0])(filepath=path, **_IMPORT[ending][1])
+    _asset_op(_IMPORT[ending][0])(filepath=full, **_IMPORT[ending][1])
     came = [ob for ob in bpy.data.objects if ob not in before]
     back = _asset_counts(came, unit)
     bpy.data.batch_remove(came)
@@ -4421,7 +4496,7 @@ def aif_deliver(path):
     import bpy as _bpy
     with contextlib.suppress(RuntimeError):
         _bpy.ops.file.pack_all()
-    _bpy.ops.wm.save_as_mainfile(filepath=path, relative_remap=True)
+    _bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(path), relative_remap=True)
     with contextlib.suppress(RuntimeError):
         _bpy.ops.file.make_paths_relative()
         _bpy.ops.wm.save_mainfile()
@@ -4818,7 +4893,7 @@ def aif_save_image(pixels, path, quality=85):
     try:
         image.pixels.foreach_set(data[::-1].ravel())
         image.file_format = 'PNG' if path.lower().endswith(".png") else 'JPEG'
-        image.save(filepath=path, quality=quality)
+        image.save(filepath=os.path.abspath(path), quality=quality)
     finally:
         bpy.data.images.remove(image)
     return [width, height]
@@ -5118,7 +5193,7 @@ def aif_encode(directory, video, fps=None, quality="high", audio=None):
         scene.frame_end = len(names)
         scene.view_settings.view_transform = 'Standard'
         editor = scene.sequence_editor_create()
-        strip = editor.strips.new_image("Frames", os.path.join(directory, names[0]), 1, 1)
+        strip = _strips(editor).new_image("Frames", os.path.join(directory, names[0]), 1, 1)
         for name in names[1:]:
             strip.elements.append(name)
         image = scene.render.image_settings
@@ -5129,7 +5204,7 @@ def aif_encode(directory, video, fps=None, quality="high", audio=None):
         scene.render.ffmpeg.codec = 'H264'
         scene.render.ffmpeg.constant_rate_factor = rates[quality]
         if audio is not None:
-            editor.strips.new_sound("Sound", audio, 2, 1)
+            _strips(editor).new_sound("Sound", audio, 2, 1)
             scene.render.ffmpeg.audio_codec = 'AAC'
         scene.render.filepath = video
         bpy.ops.render.render(animation=True, scene=scene.name)
@@ -5216,14 +5291,10 @@ def aif_preview(path, count=8, columns=4, width=240):
 
 def _key_range(*owners):
     """(first, last) frame of the keys of the owners, None when none of them is animated."""
-    from bpy_extras import anim_utils
     frames = []
     for owner in owners:
-        data = getattr(owner, "animation_data", None)
-        if data and data.action:
-            bag = anim_utils.action_get_channelbag_for_slot(data.action, data.action_slot)
-            for curve in bag.fcurves if bag else ():
-                frames.extend(curve.range())
+        for curve in _fcurves(owner) if hasattr(owner, "animation_data") else ():
+            frames.extend(curve.range())
     return (min(frames), max(frames)) if frames else None
 
 
@@ -5669,12 +5740,15 @@ def _api_instance(rna):
         if data is not None and len(data):
             roots.append(data[0])
     queue, seen = [root for root in roots if root is not None], set()
+    old = bpy.app.version < (5, 0, 0)
     while queue:
         item = queue.pop(0)
         if isinstance(item, cls):
             return item
         kind = item.bl_rna.identifier
-        if kind in seen:
+        if kind in seen or old and isinstance(item, bpy.types.Paint):
+            # Before Blender 5 the paint settings of a mode not used yet (UvSculpt.palette in
+            # 4.2) hold pointers whose reading crashes Blender.
             continue
         seen.add(kind)
         for prop in _api_props(item.bl_rna):

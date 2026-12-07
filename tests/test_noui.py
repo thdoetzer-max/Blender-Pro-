@@ -108,7 +108,10 @@ result = {
 RENDER = '''
 import numpy as np
 scene = bpy.context.scene
-scene.render.engine = {engine!r}
+engine = {engine!r}
+if engine == 'BLENDER_EEVEE' and bpy.app.version < (5, 0, 0):
+    engine = 'BLENDER_EEVEE_NEXT'
+scene.render.engine = engine
 scene.eevee.taa_render_samples = 4
 scene.cycles.samples = 4
 scene.cycles.device = 'CPU'
