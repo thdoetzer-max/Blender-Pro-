@@ -140,11 +140,30 @@ Run again, each changes what has its name: no copies.
   ink(ob, width=0.03)   dark outline around a mesh object; again: the new width
   material(name)   (material, node tree) with the tree emptied, to build your own nodes
 A material made again with its name is rebuilt in place, its objects keep it.
+## textures: image files and patterns into a material
+  texture(mat_or_name, path, kind="color", projection="UV", scale=1.0)   image file into the
+      material: kind color, roughness metal normal bump alpha (read as data); projection
+      BOX needs no UV map; a name makes a white pbr() first; returns the material
+  noise(mat, scale=5, detail=2, colors=("#ffffff", "#000000"), into="color")   cloudy noise:
+      dirt, rock; into: color roughness metal bump alpha; colors may be numbers (0.2, 0.8)
+  voronoi(mat, scale=5, colors=("#ffffff", "#000000"), into="color")   cells, first color in
+      the middle of each
+  checker(mat, scale=5, colors=("#ffffff", "#000000"), into="color")   checkerboard
+  bricks(mat, scale=2.5, colors=("#a04a32", "#7c3a2a"), mortar="#c8c0b0", into="color")
+      bricks in level rows on walls and floors; into="bump": sunk mortar
+  stripes(mat, scale=5, colors=("#ffffff", "#000000"), into="color", axis="Z")   bands of the
+      colors along axis (X Y Z, "XY", or (x, y, z))
+Patterns sit on the object (they move with it, no UV map needed); scale: per unit of the mesh.
+A texture again into the same input replaces the one before.
 ## light: lights and the world
   light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), color=None, target=None, **data)
       kind: SUN POINT SPOT AREA; target (x, y, z) or an object aims it; **data sets the
       light: size=, spot_size=, ...
   world(color, strength=1)   background color, it lights the scene too
+  hdri(name="studio", strength=1.0, rot=0)   world lit by an HDRI Blender ships: city
+      courtyard forest interior night studio sunrise sunset; or an image file; rot: degrees
+  sky(elevation=35, rotation=0, strength=1.0)   physical daylight sky with its sun, shadows
+      in Cycles and EEVEE; elevation over the horizon, rotation clockwise from +Y, degrees
 ## camera: cameras and what they see
   camera(loc, target, lens=35, ortho=None, name="Camera")   scene camera that looks at
       target (point or object); ortho: orthographic with that scale
@@ -2218,6 +2237,500 @@ def essentials(name=None, target=None, **inputs):
             holder.node_tree = group
     _shape_set(holder, group, inputs)
     return holder
+
+
+# -----------------------------------------------------------------------------
+# Wave 7b, textures and world light: an image file or a pattern into an input of a material,
+# and a world that lights the scene, from an HDRI Blender ships or from a physical sky. Each
+# saves the agent a page of node code that it gets wrong first: data maps read as sRGB, a normal
+# map without its Normal Map node, patterns that stretch, the Sky Texture renamed in 5.x.
+
+# The inputs of a shader that a texture goes to, by `into`, as the shaders name them.
+_TEX_INPUTS = {"color": ("Base Color", "Color"), "roughness": ("Roughness",),
+               "metal": ("Metallic",), "normal": ("Normal",), "bump": ("Normal",),
+               "alpha": ("Alpha",)}
+# Other names an agent gives an input.
+_TEX_ALIASES = {"base color": "color", "base_color": "color", "metallic": "metal",
+                "height": "bump", "opacity": "alpha"}
+# Maps of numbers, not colors: read as stored (Non-Color). Through sRGB a roughness of 0.5
+# would come out as 0.21, and a normal map would bend every normal. Alpha too: the alpha of an
+# image is the same in every color space, and a mask without alpha is a gray to read as is.
+_TEX_DATA = ("roughness", "metal", "normal", "bump", "alpha")
+# Bump node: (distance, strength). A height of 0 to 1 is a relief this deep, in units of the
+# mesh. Blender's default of 1 mm hardly shows on a pattern of 5 per unit.
+_TEX_BUMP = (0.02, 1.0)
+# The ramp of noise() spans this part of its value: the noise is rarely below 0.3 or above 0.7,
+# a ramp from 0 to 1 would show the two colors mixed to a gray.
+_TEX_NOISE_SPAN = (0.3, 0.7)
+# The mean color of an image for look --fast is read only from images up to this many pixels:
+# a bigger one costs more time than the hint is worth.
+_TEX_MEAN_PIXELS = 1 << 20
+# The physical sky, by its name in Blender 5 and in 4.x (Nishita).
+_SKY_TYPES = ('MULTIPLE_SCATTERING', 'NISHITA')
+# The physical sky is as bright as real daylight: at strength 1 the Standard view that
+# render_setup() sets shows it white, and every lit thing too. It is multiplied by this first,
+# so that strength 1 is a blue sky over a lit ground, in Standard as in AgX.
+_SKY_EXPOSURE = 0.03
+
+
+def _tex_into(into):
+    """The input a texture goes to: color roughness metal normal bump alpha."""
+    name = str(into).lower().strip()
+    name = _TEX_ALIASES.get(name, name)
+    if name not in _TEX_INPUTS:
+        raise ValueError("no input {!r} for a texture, use: {:s}".format(
+            into, " ".join(_TEX_INPUTS)))
+    return name
+
+
+def _tex_slot(into):
+    """The input a texture takes: a normal map and a bump both feed Normal, one replaces the
+    other."""
+    return "normal" if into in ("normal", "bump") else into
+
+
+def _tex_material(target):
+    """The material itself, the active one of an object, or the one of a name: a new white
+    pbr() if there is none, so that add("plane", texture("Wood", "wood.jpg")) works."""
+    if isinstance(target, bpy.types.Material):
+        return target
+    if isinstance(target, bpy.types.Object):
+        if target.active_material is None:
+            raise ValueError("{:s} has no material to put a texture into".format(target.name))
+        return target.active_material
+    if isinstance(target, str):
+        return bpy.data.materials.get(target) or pbr(target, "#ffffff")
+    raise TypeError("{!r} is no material, object or name of a material".format(target))
+
+
+def _tex_socket(sockets, identifier):
+    """A socket by its identifier: the inputs of a Mix node share their names (three A)."""
+    return next(socket for socket in sockets if socket.identifier == identifier)
+
+
+def _tex_node(tree, kind, slot, **settings):
+    """A new node of the texture of an input, marked with it: the next texture of that input
+    removes it first, so a step that runs again stacks no nodes."""
+    node = tree.nodes.new(kind)
+    node["aif_into"] = slot
+    for name, value in settings.items():
+        setattr(node, name, value)
+    return node
+
+
+def _tex_toon(emission):
+    """(ramp, diffuse BSDF) when the Emission node ends a toon() material, else None. toon():
+    diffuse light -> Shader to RGB -> a ramp of the shadow and the lit color -> Emission, with
+    the Multiply node of a texture before the Emission once it has one."""
+    socket = emission.inputs["Color"]
+    node = socket.links[0].from_node if socket.is_linked else None
+    if node is not None and node.type == 'MIX' and node.get("aif_into") == "color":
+        socket = _tex_socket(node.inputs, "A_Color")
+        node = socket.links[0].from_node if socket.is_linked else None
+    if node is None or node.type != 'VALTORGB' or not node.inputs[0].is_linked:
+        return None
+    to_rgb = node.inputs[0].links[0].from_node
+    if to_rgb.type != 'SHADERTORGB' or not to_rgb.inputs[0].is_linked:
+        return None
+    return node, to_rgb.inputs[0].links[0].from_node
+
+
+def _tex_toon_color(tree, ramp, emission):
+    """The input for the color of a toon() material. The texture is its lit color, the shadow
+    keeps the share of the lit color it had: the ramp gives white and that share, a Multiply
+    node mixes in the texture. Run again, the ramp gives the same."""
+    elements = ramp.color_ramp.elements
+    shadow, lit = elements[0], elements[-1]
+    share = [min(1.0, dark / light) if light > 1e-6 else 1.0
+             for dark, light in zip(shadow.color[:3], lit.color[:3])]
+    shadow.color = (*share, 1.0)
+    lit.color = (1.0, 1.0, 1.0, 1.0)
+    mix = _tex_node(tree, "ShaderNodeMix", "color", data_type='RGBA', blend_type='MULTIPLY')
+    _tex_socket(mix.inputs, "Factor_Float").default_value = 1.0
+    tree.links.new(ramp.outputs[0], _tex_socket(mix.inputs, "A_Color"))
+    tree.links.new(_tex_socket(mix.outputs, "Result_Color"), emission.inputs["Color"])
+    return _tex_socket(mix.inputs, "B_Color")
+
+
+def _tex_target(mat, into):
+    """(node tree, input socket) that a texture of `into` goes to, once the nodes of the texture
+    that went there before are removed. The input is on the first shader behind the Material
+    Output that has it: a Principled BSDF, the Emission of flat(), a BSDF in a Mix Shader."""
+    tree = _nodes(mat)
+    outputs = [node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL']
+    out = next((node for node in outputs if node.is_active_output),
+               outputs[0] if outputs else None)
+    if out is None or not out.inputs["Surface"].is_linked:
+        raise ValueError("material {:s} has no shader at its Material Output: make it with "
+                         "pbr(), toon() or flat()".format(mat.name))
+    first = out.inputs["Surface"].links[0].from_node
+    toon = _tex_toon(first) if first.type == 'EMISSION' else None
+    slot = _tex_slot(into)
+    if toon is not None and into == "color":
+        _tex_drop(tree, slot)
+        return tree, _tex_toon_color(tree, toon[0], first)
+    # The shaders behind the output, the nearest first; of toon() its diffuse BSDF (a bump
+    # there shades the steps of light).
+    shaders, todo = [], [toon[1]] if toon else []
+    todo.append(first)
+    while todo:
+        node = todo.pop(0)
+        if node not in shaders:
+            shaders.append(node)
+            todo += [link.from_node for socket in node.inputs if socket.type == 'SHADER'
+                     for link in socket.links]
+    for node in shaders:
+        socket = next((s for s in node.inputs if s.name in _TEX_INPUTS[into] and s.enabled),
+                      None)
+        if socket is not None:
+            _tex_drop(tree, slot)
+            return tree, socket
+    raise ValueError("material {:s}: {:s} has no input for {:s}".format(
+        mat.name, first.name, into) + (", flat() is unlit: color only"
+                                       if first.type == 'EMISSION' and not toon else ""))
+
+
+def _tex_drop(tree, slot):
+    """Remove the nodes of the texture that fed the input before."""
+    for node in [node for node in tree.nodes if node.get("aif_into") == slot]:
+        tree.nodes.remove(node)
+
+
+def _tex_scale(scale):
+    """(x, y, z) of a scale given as a number or as (x, y) or (x, y, z)."""
+    if isinstance(scale, (int, float)):
+        return (float(scale),) * 3
+    values = [float(value) for value in scale]
+    if len(values) not in (2, 3):
+        raise ValueError("scale is a number, (x, y) or (x, y, z), not {!r}".format(scale))
+    return tuple(values + [1.0] * (3 - len(values)))
+
+
+def _tex_coords(tree, slot, source, scale=1.0):
+    """The output of a Texture Coordinate node (UV, Object ...), scaled by a Mapping node."""
+    coords = _tex_node(tree, "ShaderNodeTexCoord", slot)
+    vector = coords.outputs[source]
+    if _tex_scale(scale) != (1.0, 1.0, 1.0):
+        mapping = _tex_node(tree, "ShaderNodeMapping", slot)
+        mapping.inputs["Scale"].default_value = _tex_scale(scale)
+        tree.links.new(vector, mapping.inputs["Vector"])
+        vector = mapping.outputs["Vector"]
+    return vector
+
+
+def _tex_feed(tree, value, socket, into, invert=False):
+    """Link the texture to the input: a normal map through a Normal Map node, a height through
+    a Bump node, the rest as it is."""
+    slot = _tex_slot(into)
+    if into == "normal":
+        node = _tex_node(tree, "ShaderNodeNormalMap", slot)
+        tree.links.new(value, node.inputs["Color"])
+        value = node.outputs["Normal"]
+    elif into == "bump":
+        node = _tex_node(tree, "ShaderNodeBump", slot, invert=invert)
+        node.inputs["Distance"].default_value, node.inputs["Strength"].default_value = _TEX_BUMP
+        tree.links.new(value, node.inputs["Height"])
+        value = node.outputs["Normal"]
+    tree.links.new(value, socket)
+
+
+def _tex_image(path, data=False):
+    """The image of a file, loaded once per file and color space: the next texture of it reuses
+    the image (read again from the file, which may have changed). A file used as color and as
+    data is two images. A relative path is one in the agent's directory, where steps run."""
+    import difflib
+    full = os.path.abspath(bpy.path.abspath(str(path)))
+    if not os.path.isfile(full):
+        folder = os.path.dirname(full)
+        names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+        close = difflib.get_close_matches(os.path.basename(full), names, 3)
+        raise FileNotFoundError("no image file {:s}{:s}".format(
+            str(path), ", close: " + ", ".join(close) if close else ""))
+    for image in bpy.data.images:
+        if image.source == 'FILE' and image.library is None and \
+                (image.colorspace_settings.name == 'Non-Color') == data and \
+                os.path.normcase(os.path.abspath(bpy.path.abspath(image.filepath))) == \
+                os.path.normcase(full):
+            image.reload()
+            return image
+    image = bpy.data.images.load(full, check_existing=False)
+    if data:
+        image.colorspace_settings.name = 'Non-Color'
+    return image
+
+
+def _tex_mean(image):
+    """The median color of the image, linear, for Workbench (look --fast) that shows a material
+    or world in one color. None for a big image. The median: the sun of an HDRI is a few pixels
+    a thousand times brighter than the rest."""
+    import numpy as np
+    width, height = image.size
+    if not width or not height or width * height > _TEX_MEAN_PIXELS:
+        return None
+    pixels = np.empty(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    middle = np.clip(np.median(pixels.reshape(-1, 4)[:, :3], axis=0), 0.0, 1.0)
+    # The pixels of a byte image are its stored values, sRGB; of a float image linear.
+    return tuple(float(c) for c in middle) if image.is_float else col(tuple(
+        float(c) for c in middle))
+
+
+def texture(mat_or_name, path, kind="color", projection="UV", scale=1.0):
+    """An image file into an input of a material: its color; as data (Non-Color) its roughness,
+    metal, normal (through a Normal Map node), bump (a height, through a Bump node) or alpha
+    (the alpha of the image, or its gray when it has none). projection UV reads the UV map of
+    the mesh, BOX projects from the sides of the object and needs none. Returns the material."""
+    into = _tex_into(kind)
+    projection = str(projection).upper()
+    if projection not in ("UV", "BOX"):
+        raise ValueError("projection is UV (the UV map of the mesh) or BOX (needs none), not "
+                         "{!r}".format(projection))
+    image = _tex_image(path, into in _TEX_DATA)
+    # depth: bits of a pixel, 32 for 8-bit RGBA. An image without alpha: its gray is the mask.
+    output = "Alpha" if into == "alpha" and image.depth in (32, 64, 128) else "Color"
+    mat = _tex_material(mat_or_name)
+    tree, socket = _tex_target(mat, into)
+    slot = _tex_slot(into)
+    node = _tex_node(tree, "ShaderNodeTexImage", slot, image=image)
+    if projection == "BOX":
+        node.projection = 'BOX'
+        node.projection_blend = 0.2
+        tree.links.new(_tex_coords(tree, slot, "Object", scale), node.inputs["Vector"])
+    elif _tex_scale(scale) != (1.0, 1.0, 1.0):
+        tree.links.new(_tex_coords(tree, slot, "UV", scale), node.inputs["Vector"])
+    _tex_feed(tree, node.outputs[output], socket, into)
+    if into == "color":
+        mean = _tex_mean(image)
+        if mean is not None:
+            mat.diffuse_color = (*mean, 1.0)
+    return mat
+
+
+def _tex_colors(colors):
+    """RGBA of the colors of a pattern: "#rrggbb", sRGB (r, g, b), or numbers, which are gray
+    as they are (linear): a roughness of 0.4 is 0.4."""
+    if isinstance(colors, str) or len(colors) < 2:
+        raise ValueError("colors: two or more, as ('#ffffff', '#000000'), or numbers (0.2, 0.8)")
+    return [(float(c),) * 3 + (1.0,) if isinstance(c, (int, float)) else (*col(c), 1.0)
+            for c in colors]
+
+
+def _tex_start(mat, into):
+    """(material, node tree, input socket, into, slot) for a pattern."""
+    into = _tex_into(into)
+    mat = _tex_material(mat)
+    tree, socket = _tex_target(mat, into)
+    return mat, tree, socket, into, _tex_slot(into)
+
+
+def _tex_ramp(tree, slot, value, colors, low=0.0, high=1.0, steps=False):
+    """A Color Ramp from the value to the colors, spread from low to high; steps: each color a
+    band of its own, without blending."""
+    ramp = _tex_node(tree, "ShaderNodeValToRGB", slot)
+    elements = ramp.color_ramp.elements
+    if steps:
+        ramp.color_ramp.interpolation = 'CONSTANT'
+    while len(elements) < len(colors):
+        elements.new(1.0)
+    # In this order: positions that grow, so no element moves past another.
+    for i, (element, color) in enumerate(zip(elements, colors)):
+        element.position = i / len(colors) if steps else \
+            low + (high - low) * i / (len(colors) - 1)
+        element.color = color
+    tree.links.new(value, ramp.inputs[0])
+    return ramp.outputs[0]
+
+
+def _tex_pattern(mat, kind, into, scale, coords="Object"):
+    """Start a pattern: (material, tree, input, into, slot, the node of the pattern), the node
+    at the coordinates of the object, `scale` per unit of its mesh."""
+    mat, tree, socket, into, slot = _tex_start(mat, into)
+    node = _tex_node(tree, kind, slot)
+    node.inputs["Scale"].default_value = scale
+    if coords == "Object":
+        tree.links.new(_tex_coords(tree, slot, "Object"), node.inputs["Vector"])
+    else:
+        tree.links.new(coords(tree, slot), node.inputs["Vector"])
+    return mat, tree, socket, into, slot, node
+
+
+def noise(mat, scale=5, detail=2, colors=("#ffffff", "#000000"), into="color"):
+    """Cloudy noise: dirt, rock, clouds, uneven roughness. Returns the material."""
+    colors = _tex_colors(colors)
+    mat, tree, socket, into, slot, node = _tex_pattern(mat, "ShaderNodeTexNoise", into, scale)
+    node.inputs["Detail"].default_value = detail
+    _tex_feed(tree, _tex_ramp(tree, slot, node.outputs[0], colors, *_TEX_NOISE_SPAN), socket,
+              into)
+    return mat
+
+
+def voronoi(mat, scale=5, colors=("#ffffff", "#000000"), into="color"):
+    """Cells: the first color in the middle of each, the last at its edge. Returns the material."""
+    colors = _tex_colors(colors)
+    mat, tree, socket, into, slot, node = _tex_pattern(mat, "ShaderNodeTexVoronoi", into, scale)
+    # Distance: 0 in the middle of a cell, about 0.7 at its corners.
+    _tex_feed(tree, _tex_ramp(tree, slot, node.outputs["Distance"], colors, 0.0, 0.7), socket,
+              into)
+    return mat
+
+
+def checker(mat, scale=5, colors=("#ffffff", "#000000"), into="color"):
+    """A checkerboard in 3D, `scale` squares per unit of the mesh. Returns the material."""
+    colors = _tex_colors(colors)
+    if len(colors) != 2:
+        raise ValueError("checker: two colors")
+    mat, tree, socket, into, slot, node = _tex_pattern(mat, "ShaderNodeTexChecker", into, scale)
+    node.inputs["Color1"].default_value, node.inputs["Color2"].default_value = colors
+    _tex_feed(tree, node.outputs["Color"], socket, into)
+    return mat
+
+
+def _tex_brick_coords(tree, slot):
+    """Coordinates for bricks, a flat pattern: on a wall (x + y, z), so that the rows lie level
+    whichever way the wall faces; where the mesh faces up or down, a floor, (x, y)."""
+    coords = _tex_node(tree, "ShaderNodeTexCoord", slot)
+    split = _tex_node(tree, "ShaderNodeSeparateXYZ", slot)
+    tree.links.new(coords.outputs["Object"], split.inputs[0])
+    along = _tex_node(tree, "ShaderNodeMath", slot, operation='ADD')
+    tree.links.new(split.outputs["X"], along.inputs[0])
+    tree.links.new(split.outputs["Y"], along.inputs[1])
+    wall = _tex_node(tree, "ShaderNodeCombineXYZ", slot)
+    tree.links.new(along.outputs[0], wall.inputs["X"])
+    tree.links.new(split.outputs["Z"], wall.inputs["Y"])
+    normal = _tex_node(tree, "ShaderNodeSeparateXYZ", slot)
+    tree.links.new(coords.outputs["Normal"], normal.inputs[0])
+    level = _tex_node(tree, "ShaderNodeMath", slot, operation='ABSOLUTE')
+    tree.links.new(normal.outputs["Z"], level.inputs[0])
+    floor = _tex_node(tree, "ShaderNodeMath", slot, operation='GREATER_THAN')
+    tree.links.new(level.outputs[0], floor.inputs[0])
+    floor.inputs[1].default_value = 0.7
+    pick = _tex_node(tree, "ShaderNodeMix", slot, data_type='VECTOR')
+    tree.links.new(floor.outputs[0], _tex_socket(pick.inputs, "Factor_Float"))
+    tree.links.new(wall.outputs[0], _tex_socket(pick.inputs, "A_Vector"))
+    tree.links.new(coords.outputs["Object"], _tex_socket(pick.inputs, "B_Vector"))
+    return _tex_socket(pick.outputs, "Result_Vector")
+
+
+def bricks(mat, scale=2.5, colors=("#a04a32", "#7c3a2a"), mortar="#c8c0b0", into="color"):
+    """Bricks in rows, on walls that face any way and on floors; the bricks vary between the
+    colors. As a bump the mortar is sunk. Returns the material."""
+    colors = _tex_colors(colors)
+    if len(colors) != 2:
+        raise ValueError("bricks: two colors, the bricks vary between them")
+    mortar = _tex_colors([mortar, mortar])[0]
+    mat, tree, socket, into, slot, node = _tex_pattern(
+        mat, "ShaderNodeTexBrick", into, scale, _tex_brick_coords)
+    node.inputs["Color1"].default_value, node.inputs["Color2"].default_value = colors
+    node.inputs["Mortar"].default_value = mortar
+    if into == "bump":
+        # Its factor is 1 in the mortar: inverted, the mortar is low.
+        _tex_feed(tree, node.outputs[1], socket, into, invert=True)
+    else:
+        _tex_feed(tree, node.outputs["Color"], socket, into)
+    return mat
+
+
+def stripes(mat, scale=5, colors=("#ffffff", "#000000"), into="color", axis="Z"):
+    """Bands of the colors in turn along the axis: "Z" level stripes on every side, "X", "XY"
+    (diagonal) or a direction (x, y, z). `scale` rounds of all colors per unit of the mesh.
+    Returns the material."""
+    colors = _tex_colors(colors)
+    if isinstance(axis, str):
+        letters = axis.upper()
+        if not letters or any(letter not in "XYZ" for letter in letters):
+            raise ValueError("axis is X, Y, Z, a few of them (XZ) or (x, y, z)")
+        direction = Vector([float(letter in letters) for letter in "XYZ"])
+    else:
+        direction = Vector(axis)
+    if direction.length < 1e-9:
+        raise ValueError("axis has no direction")
+    mat, tree, socket, into, slot = _tex_start(mat, into)
+    along = _tex_node(tree, "ShaderNodeVectorMath", slot, operation='DOT_PRODUCT')
+    tree.links.new(_tex_coords(tree, slot, "Object"), along.inputs[0])
+    along.inputs[1].default_value = direction.normalized() * scale
+    rounds = _tex_node(tree, "ShaderNodeMath", slot, operation='FRACT')
+    tree.links.new(along.outputs["Value"], rounds.inputs[0])
+    _tex_feed(tree, _tex_ramp(tree, slot, rounds.outputs[0], colors, steps=True), socket, into)
+    return mat
+
+
+def _sky_world():
+    """(world, its node tree, a Background node at its output): the world of the scene with
+    its nodes replaced, made if the scene has none."""
+    scene = bpy.context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    tree = _nodes(scene.world)
+    tree.nodes.clear()
+    background = tree.nodes.new("ShaderNodeBackground")
+    out = tree.nodes.new("ShaderNodeOutputWorld")
+    tree.links.new(background.outputs[0], out.inputs["Surface"])
+    return scene.world, tree, background
+
+
+def _sky_hdri_file(name):
+    """The file of an HDRI: one of those Blender ships (datafiles/studiolights/world) by its
+    name, or a file of the agent."""
+    folder = bpy.utils.system_resource('DATAFILES', path=os.path.join(
+        "studiolights", "world")) or ""
+    files = {os.path.splitext(item)[0].lower(): os.path.join(folder, item)
+             for item in (sorted(os.listdir(folder)) if os.path.isdir(folder) else [])
+             if item.lower().endswith((".exr", ".hdr"))}
+    text = str(name)
+    if text.lower() in files:
+        return files[text.lower()]
+    if os.path.splitext(text)[1] or "/" in text or os.sep in text:
+        return text
+    raise ValueError("no HDRI {!r}: {:s}, or an image file".format(name, " ".join(files)))
+
+
+def hdri(name="studio", strength=1.0, rot=0):
+    """The world lit by an HDRI: one that ships with Blender, by name, or an image file. rot
+    turns it around Z, in degrees. Returns the world."""
+    image = _tex_image(_sky_hdri_file(name))
+    world, tree, background = _sky_world()
+    coords = tree.nodes.new("ShaderNodeTexCoord")
+    mapping = tree.nodes.new("ShaderNodeMapping")
+    mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot))
+    environment = tree.nodes.new("ShaderNodeTexEnvironment")
+    environment.image = image
+    tree.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
+    tree.links.new(mapping.outputs["Vector"], environment.inputs["Vector"])
+    tree.links.new(environment.outputs["Color"], background.inputs["Color"])
+    background.inputs["Strength"].default_value = strength
+    # The background of Workbench (look --fast).
+    mean = _tex_mean(image)
+    if mean is not None:
+        world.color = mean
+    return world
+
+
+def sky(elevation=35, rotation=0, strength=1.0):
+    """A physical daylight sky with its sun as the world. The sun casts the shadows, in Cycles
+    and in EEVEE (which takes it out of the world as a light): no sun light is needed. Its
+    place: `elevation` degrees over the horizon, `rotation` degrees clockwise from +Y seen from
+    above (90: from +X). Returns the world."""
+    world, tree, background = _sky_world()
+    node = tree.nodes.new("ShaderNodeTexSky")
+    kinds = node.bl_rna.properties["sky_type"].enum_items.keys()
+    kind = next((kind for kind in _SKY_TYPES if kind in kinds), None)
+    if kind is None:
+        raise RuntimeError("this Blender has no physical sky, only " + " ".join(kinds))
+    node.sky_type = kind
+    node.sun_elevation = math.radians(max(-90.0, min(90.0, elevation)))
+    node.sun_rotation = math.radians(rotation % 360.0)
+    exposure = tree.nodes.new("ShaderNodeMix")
+    exposure.label = "Exposure"
+    exposure.data_type = 'RGBA'
+    exposure.blend_type = 'MULTIPLY'
+    _tex_socket(exposure.inputs, "Factor_Float").default_value = 1.0
+    _tex_socket(exposure.inputs, "B_Color").default_value = (_SKY_EXPOSURE,) * 3 + (1.0,)
+    tree.links.new(node.outputs["Color"], _tex_socket(exposure.inputs, "A_Color"))
+    tree.links.new(_tex_socket(exposure.outputs, "Result_Color"), background.inputs["Color"])
+    background.inputs["Strength"].default_value = strength
+    # The background of Workbench (look --fast): a clear sky.
+    world.color = col("#8fb0dc")
+    return world
 
 
 # -----------------------------------------------------------------------------

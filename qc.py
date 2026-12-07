@@ -451,6 +451,31 @@ def _twins(scene):
     return pairs
 
 
+def _qc7_reads_uv(material):
+    """True when an image texture of the material takes its place on the image from a UV map:
+    its Vector input is free (UV is the default) or comes from a UV output. Without a UV map
+    every point of the mesh reads the same pixel."""
+    tree = material.node_tree
+    if tree is None:
+        return False
+    for node in tree.nodes:
+        if node.type != 'TEX_IMAGE' or node.image is None or node.projection != 'FLAT':
+            continue
+        vector = node.inputs["Vector"]
+        if not vector.is_linked:
+            return True
+        source = vector.links[0].from_node
+        # Through a Mapping node, look at what feeds it.
+        if source.type == 'MAPPING' and source.inputs["Vector"].is_linked:
+            link = source.inputs["Vector"].links[0]
+            source, socket = link.from_node, link.from_socket.name
+        else:
+            socket = vector.links[0].from_socket.name
+        if source.type == 'UVMAP' or (source.type == 'TEX_COORD' and socket == "UV"):
+            return True
+    return False
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -556,6 +581,13 @@ def qc_scene():
     if bare:
         found.append(["E", "no-material", "in the picture without a material (plain gray): " +
                       _names(bare)])
+
+    flat = [ob.name for ob in objects if ob.name in seen and ob.type == 'MESH' and
+            not ob.data.uv_layers and any(_qc7_reads_uv(slot.material)
+                                          for slot in ob.material_slots if slot.material)]
+    if flat:
+        found.append(["W", "no-uv", "an image texture reads a UV map the mesh does not have "
+                      "(one flat color): " + _names(flat) + "; uv(ob) or projection='BOX'"])
 
     # Workbench renders with its own light and without the material nodes.
     if scene.render.engine != 'BLENDER_WORKBENCH':
