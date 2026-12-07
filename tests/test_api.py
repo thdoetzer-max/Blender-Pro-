@@ -135,8 +135,9 @@ def test_find():
           code == 0 and starting(lines, "type FCurveSample") and
           not starting(lines, "FCurveSample.co"), short(lines))
     code, lines = api("find", "emission", "color")
+    # Blender 5.4 adds ShaderNodeBsdfOpenPBR, with an input of that name too.
     check("api find searches the inputs of nodes too",
-          code == 0 and lines[:1] == ["ShaderNodeBsdfPrincipled input Emission Color: Color"],
+          code == 0 and "ShaderNodeBsdfPrincipled input Emission Color: Color" in lines[:2],
           short(lines))
     code, lines = api("find", "from_pydata")
     check("and what Blender's own Python adds to a type",

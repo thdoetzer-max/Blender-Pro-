@@ -175,18 +175,22 @@ def test_real():
     version = client.Blender().session.get("blender") or ""
     # Blender 5.0 and older: the differences of their versions for the agent's code.
     notes = ["W versions"] if version < "5.1" else []
+    # A version the tests did not run on, as a daily build (nightly.yml): W, not ok.
+    numbers = tuple(int(n) for n in version.split(" ")[0].split(".")[:2])
+    tested = numbers in client.TESTED
+    blender = "ok blender" if tested else "W blender"
     check("doctor with the running Blender: what it probes on stderr, a line each",
           "probing " in text and sorted(lines) == sorted([
-              "ok blender", "ok cycles", "ok disk", "ok kit", "ok memory", "ok running",
+              blender, "ok cycles", "ok disk", "ok kit", "ok memory", "ok running",
               "ok session", "ok video", "W gpu" if "W gpu" in lines else "ok gpu"] + notes),
           text.strip())
     code, text = cli("doctor", "--fix")
     check("doctor --fix where all is well: the same lines, nothing fixed",
           code == 0 and "fixed" not in text and "ok session" in text, text.strip())
-    check("it probes the Blender that runs, a version the tests ran on",
-          "(tested)" in lines.get("ok blender", "") and
-          client.Blender().session["executable"] in lines.get("ok blender", ""),
-          lines.get("ok blender", ""))
+    check("it probes the Blender that runs; a version the tests ran on, or W",
+          ("(tested)" in lines.get(blender, "")) == tested and
+          client.Blender().session["executable"] in lines.get(blender, ""),
+          lines.get(blender, ""))
     check("no E: exit 0", code == 0, str(code))
     check("the running Blender: its pid", "pid {:d},".format(client.Blender().session["pid"])
           in lines.get("ok running", ""), lines.get("ok running", "") + version)

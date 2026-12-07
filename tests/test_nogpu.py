@@ -10,6 +10,7 @@ can draw: the variable is set and cleared in it while it runs.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -75,7 +76,10 @@ def test_stand_in():
               isinstance(state, list) and state[0].startswith("BLENDER_EEVEE") and
               state[1] == [None] and state[2] == ["Ball", "Box", "Ground"], str(state))
         code, text = cli("render", "out/job", "--detach")
-        cli("wait", "--timeout", "100")
+        # A Blender that draws EEVEE on the CPU (llvmpipe) takes up to 30 s a frame.
+        for _ in range(5):
+            if re.search(r": (done|failed|cancelled)", cli("wait", "--timeout", "100")[1]):
+                break
         jobs = sorted(os.listdir("out/job")) if os.path.isdir("out/job") else []
         # The Blender of the tests was not started off: the job draws. start --no-gpu below.
         check("render --detach works too", len(jobs) == 4, text + " " + str(jobs))
