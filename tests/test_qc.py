@@ -156,7 +156,7 @@ def test_client(directory):
           code == 1 and re.fullmatch(r"line 2 of your code\nline \d+ of kit\.py in add\n"
                                      r"ValueError: no kind 'teapot', kinds: [a-z ]+\n", text),
           text.strip().replace("\n", " | "))
-    run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_scene = 7")
+    run("col = 1; key = 2; material = 3; camera = 4; flat = 5; scene = 6; aif_summary = 7")
     code, text = cli("run", "-c",
                      "result = toon('Shadow Test', '#ffffff', '#000000').name")
     check("variables of the agent named like helpers do not break the other helpers",
@@ -168,7 +168,7 @@ def test_client(directory):
     check("the helper the agent overwrote is its own variable now",
           code == 1 and "line 1 of your code" in text and "not callable" in text,
           text.strip().replace("\n", " | "))
-    run("for name in ('col', 'key', 'material', 'camera', 'flat', 'aif_scene'):\n"
+    run("for name in ('col', 'key', 'material', 'camera', 'flat', 'aif_summary'):\n"
         "    globals()[name] = _aif[name]")
     code, text = cli("run", "-c",
                      "result = flat('Back', '#ffffff').name")

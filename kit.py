@@ -50,9 +50,10 @@ One expression returns its value, else set `result = ...`; print() works. Vector
 back as lists, floats with 6 digits. Paths are relative to your directory. Warnings about
 your code come on stderr.
 Other commands: start | stop | scene | inspect NAME | look FILE [--frame N] [--fast] |
-render DIR | video DIR FILE | sheet DIR FILE | check [DIR] [--video FILE] | save FILE |
-checkpoint [NAME] | restore NAME | reset (forget your variables) | stats.
-run stops code after --timeout S (600, 0: never).
+preview FILE [--count 8] (frames of the animation in one fast picture) |
+render DIR [--every N] [--missing] | video DIR FILE | sheet DIR FILE |
+check [DIR] [--video FILE] | save FILE | checkpoint [NAME] | restore NAME |
+reset (forget your variables) | stats [--reset]. run stops code after --timeout S (600, 0: never).
 check prints only problems: E must be fixed, W is a hint.
 """
 
@@ -703,39 +704,6 @@ def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EE
 
 # -----------------------------------------------------------------------------
 # Used by the commands of client.py
-
-def aif_scene(limit=25):
-    """A summary of the scene that is short enough to read often."""
-    scene = bpy.context.scene
-    render = scene.render
-    kinds = {}
-    for ob in scene.objects:
-        kinds[ob.type] = kinds.get(ob.type, 0) + 1
-    lines = [
-        "frames {:d}-{:d} at {:d} fps, now {:d}; render {:d}x{:d} {:s}; camera {:s}".format(
-            scene.frame_start, scene.frame_end, render.fps, scene.frame_current,
-            render.resolution_x, render.resolution_y, render.engine,
-            scene.camera.name if scene.camera else "NONE"),
-        "objects: " + (", ".join("{:d} {:s}".format(n, k.lower()) for k, n in sorted(kinds.items()))
-                       or "none"),
-    ]
-    # Objects that share a name up to the number are listed once.
-    groups = {}
-    for ob in scene.objects:
-        groups.setdefault(ob.name.split(".")[0], []).append(ob)
-    for i, (name, obs) in enumerate(groups.items()):
-        if i == limit:
-            lines.append("... and {:d} more names".format(len(groups) - limit))
-            break
-        ob = obs[0]
-        text = "{:s} {:s} at ({:.1f}, {:.1f}, {:.1f})".format(name, ob.type.lower(), *ob.location)
-        if len(obs) > 1:
-            text = "{:s} x{:d}, first {:s}".format(name, len(obs), text[len(name) + 1:])
-        if ob.animation_data and ob.animation_data.action:
-            text += " animated"
-        lines.append(text)
-    return "\n".join(lines)
-
 
 def _num(value):
     """2 decimals at most, no trailing zeros: 2.50 -> 2.5, 1.00 -> 1, -0.00 -> 0."""
