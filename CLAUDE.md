@@ -14,7 +14,9 @@ else uses it. You see the scene only through the commands below.
 1. New scene: `run -c "bpy.ops.wm.read_homefile(use_factory_startup=True)"` as a step of its
    own, then `clear(N)` in the next step (N = number of frames).
 2. Build in small steps. More than a few lines of code: write them to `out/step.py` and
-   `run out/step.py`. Before a risky step: `checkpoint NAME`, back with `restore NAME`.
+   `run out/step.py`. A step that may fail half way: `run --atomic out/step.py` (the scene
+   goes back if it fails). Before a risky series of steps: `checkpoint NAME`, back with
+   `restore NAME`; one step back: `undo`.
 3. Look before you render: `scene`, `inspect NAME`, `look out/look.jpg --fast` for the layout,
    `look out/look.jpg` for the real picture; then read the picture. Subject cut off or out
    of view: `frame()`.
@@ -34,6 +36,8 @@ else uses it. You see the scene only through the commands below.
 - Blender crashed: `start` names the checkpoints to `restore NAME` and its output file.
 - Do not call operators that open a dialog or wait for mouse or keys. There is no window.
 - Do not `stop` Blender unless the user asks.
+- After `run` one line on stderr says what changed: `+` added, `-` removed, `~ N moved`;
+  `Name.001 (copy: step ran twice?)` means you ran a step again.
 - Stale variables after a long session: `reset` (keeps the helpers). `ping` shows `rss_mb`;
   growing step after step means data piles up.
 - Warnings about your code come on stderr: fix them, they mean deprecated or wrong API.
