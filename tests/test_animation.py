@@ -115,9 +115,10 @@ def test_track():
     new_scene(24)
     get(BALL)
     code, text = cli("track", "Ball", "--step", "23")
-    lines = text.strip().split("\n")
+    lines = text.strip().split("\n") + ["", "", ""]
     check("track NAME: x y z, the lowest point and the speed at each frame, in a few lines",
           code == 0 and lines[0] == "Ball: frame x y z bottom speed" and
+          len(lines[2].split()) == 6 and
           lines[1].split() == ["1", "0", "0", "1", "0"] and
           lines[2].split()[:5] == ["24", "0", "0", "5", "4"] and
           abs(float(lines[2].split()[5]) - 4 / (23 / 24)) < 0.05, text.strip())
