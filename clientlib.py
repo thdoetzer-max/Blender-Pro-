@@ -782,13 +782,20 @@ def command_error(error):
                      if not re.match(r"line \d+ of (your code|kit\.py|qc\.py)", line))
 
 
-def syntax_error(code):
+def blender_python(version):
+    """The Python of a Blender by its version ("4.5.17 LTS"): 3.11 before 5.1."""
+    numbers = tuple(int(n) for n in re.findall(r"\d+", version or "")[:2])
+    return (3, 11) if len(numbers) == 2 and numbers < (5, 1) else BLENDER_PYTHON
+
+
+def syntax_error(code, python=BLENDER_PYTHON):
     """One line on a mistake in the syntax of the code, and the line of the code with a caret
     when it is short. None for valid code. Checked here, so a typo costs no request to Blender.
+    `python`: the version of the Python of Blender.
 
     Its line numbers are those of the errors that Blender finds when the code runs.
     """
-    if sys.version_info < BLENDER_PYTHON:
+    if sys.version_info < python:
         # An older Python here could reject what Blender runs. Blender finds the mistake then.
         return None
     try:
@@ -1126,6 +1133,29 @@ def headless_command(blender):
     return [blender, "-b", "--factory-startup", "--python", MODULE]
 
 
+def _open_output(path):
+    """The file Blender writes its output to. On Windows opened so that it can be renamed and
+    removed while Blender has it open (FILE_SHARE_DELETE), as on Linux and macOS."""
+    if os.name != "nt":
+        return open(path, "wb")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                         wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                         wintypes.HANDLE]
+        # GENERIC_WRITE; share read, write and delete; CREATE_ALWAYS; FILE_ATTRIBUTE_NORMAL.
+        handle = kernel32.CreateFileW(path, 0x40000000, 0x7, None, 2, 0x80, None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return os.fdopen(msvcrt.open_osfhandle(handle, os.O_WRONLY), "wb")
+    except (OSError, AttributeError):
+        return open(path, "wb")
+
+
 def launch(command, directory):
     """Start Blender so that it outlives this client. Returns (process, file of its output)."""
     import subprocess
@@ -1138,7 +1168,7 @@ def launch(command, directory):
     else:
         detach = dict(start_new_session=True)
     try:
-        with open(output, "wb") as fh:
+        with _open_output(output) as fh:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=fh,
                                        stderr=subprocess.STDOUT, **detach)
     except OSError:
@@ -1283,7 +1313,11 @@ def runs_channel(pid):
     """
     import subprocess
     if os.name == "nt":
-        # A ps there (Git's, MSYS) knows other process IDs. The program it runs has to do.
+        # A ps there (Git's, MSYS) knows other process IDs: Windows itself is asked. Without
+        # the command line, the program it runs has to do.
+        command = _process_command_windows(pid)
+        if command is not None:
+            return os.path.basename(MODULE) in command
         image = _process_image_windows(pid)
         return image is None or os.path.basename(image).lower().startswith(("python", "blender"))
     try:
@@ -1296,6 +1330,42 @@ def runs_channel(pid):
         except (OSError, subprocess.SubprocessError):
             return False
     return os.path.basename(MODULE) in command
+
+
+def _process_command_windows(pid):
+    """The command line of a process on Windows 8.1 and newer, None if it can not be read."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Text(ctypes.Structure):  # UNICODE_STRING
+        _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
+                    ("Buffer", ctypes.c_void_p)]
+
+    try:
+        kernel32, ntdll = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                    ctypes.c_void_p, wintypes.ULONG,
+                                                    ctypes.POINTER(wintypes.ULONG)]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    except (OSError, AttributeError):
+        return None
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = wintypes.ULONG(0)
+        # ProcessCommandLineInformation (60): first the size, then the text.
+        ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))
+        if not size.value:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if ntdll.NtQueryInformationProcess(handle, 60, buffer, size, ctypes.byref(size)) != 0:
+            return None
+        text = Text.from_buffer(buffer)
+        return ctypes.wstring_at(text.Buffer, text.Length // 2) if text.Buffer else ""
+    finally:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 
 def _process_image_windows(pid):
@@ -1713,11 +1783,11 @@ def build_parser():
     return parser
 
 
-def agent_code(args, stdin):
+def agent_code(args, stdin, python=BLENDER_PYTHON):
     """(code to run, characters of it read from a file or stdin, problem). The problem is None,
     or a few short lines on a file that can not be read or on code that is no valid Python."""
     if args.code is not None:
-        return args.code, 0, syntax_error(args.code)
+        return args.code, 0, syntax_error(args.code, python)
     if args.file in (None, "-"):
         code = sys.stdin.read() if stdin is None else stdin
     else:
@@ -1726,7 +1796,7 @@ def agent_code(args, stdin):
                 code = fh.read()
         except (OSError, UnicodeDecodeError) as ex:
             return None, 0, "{:s}: {:s}".format(args.file, getattr(ex, "strerror", None) or str(ex))
-    return code, len(code), syntax_error(code)
+    return code, len(code), syntax_error(code, python)
 
 
 def target(path):
@@ -1770,7 +1840,8 @@ def command(args, blender, out, stdin):
     elif name in ("checkpoint", "restore"):
         return checkpoint(args, blender, out), 0
     elif name == "run":
-        code, extra, problem = agent_code(args, stdin)
+        code, extra, problem = agent_code(args, stdin,
+                                          blender_python(blender.session.get("blender")))
         if problem:
             out(problem, sys.stderr)
             return 1, extra

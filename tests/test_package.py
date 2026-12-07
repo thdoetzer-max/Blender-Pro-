@@ -7,6 +7,7 @@ init from this folder works too, and start finds a bpy in its own Python.
 
 The Docker image (Dockerfile) is built and tried by hand: docker build -t blender-ai-first .
 """
+import ast
 import os
 import shutil
 import subprocess
@@ -111,9 +112,14 @@ def test_find(blender):
                       "clientlib.install_patterns = lambda *a: []; "
                       "os.environ['PATH'] = ''; print(clientlib.find_blender())".format(ROOT)])
     if os.path.basename(blender).startswith("python"):
+        try:
+            found, hint = ast.literal_eval(text.strip().splitlines()[-1])
+        except (ValueError, SyntaxError, IndexError, TypeError):
+            found = hint = None
+        # samefile: macOS names a Python of the tool cache by its framework path.
         check("start without --blender takes the bpy module of its own Python",
-              code == 0 and "({!r}, None)".format(blender) in text or
-              "('{}', None)".format(os.path.realpath(blender)) in text, text)
+              code == 0 and hint is None and isinstance(found, str) and os.path.exists(found)
+              and os.path.samefile(found, blender), text)
 
 
 def main():

@@ -120,9 +120,12 @@ def _shaded(node):
     """True for a node whose result depends on light: a BSDF, also inside a node group."""
     if node.type == 'GROUP':
         return node.node_tree is not None and any(_shaded(n) for n in node.node_tree.nodes)
-    if node.type in {'BSDF_TRANSPARENT', 'BSDF_RAY_PORTAL'}:
+    # By bl_idname: Blender 4.4 calls the Diffuse BSDF of node.type DIFFUSE_BSDF, not BSDF_DIFFUSE.
+    kind = node.bl_idname
+    if kind in {'ShaderNodeBsdfTransparent', 'ShaderNodeBsdfRayPortal'}:
         return False  # see-through, the same with and without light
-    return node.type.startswith('BSDF_') or node.type in {'SUBSURFACE_SCATTERING', 'EEVEE_SPECULAR'}
+    return kind.startswith('ShaderNodeBsdf') or kind in {'ShaderNodeSubsurfaceScattering',
+                                                         'ShaderNodeEeveeSpecular'}
 
 
 def _needs_light(material):
@@ -189,7 +192,11 @@ def _scene_animated(scene):
             return True
     # Video strips and movie or image sequence textures change by themselves.
     editor = scene.sequence_editor
-    return bool(editor and editor.strips_all) or any(
+    strips = ()
+    if editor:
+        # sequences_all before Blender 4.4.
+        strips = editor.strips_all if hasattr(editor, "strips_all") else editor.sequences_all
+    return bool(strips) or any(
         image.source in {'MOVIE', 'SEQUENCE'} and image.users for image in bpy.data.images)
 
 

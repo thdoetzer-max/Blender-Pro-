@@ -1,6 +1,6 @@
 """Visual regression: scenes made by the helpers and recipes, rendered small with fixed
-settings, compared with the reference pictures in tests/refs (tests/refs/4 for Blender 4.x,
-which renders bloom and the sky otherwise). A change of a helper that
+settings, compared with the reference pictures in tests/refs (tests/refs/4 for Blender 4.4 and
+4.5, tests/refs/4.2 for 4.2: they render bloom, sky, cloth otherwise). A change of a helper that
 changes what a scene looks like fails here, with a picture of the change.
 
     python3 tests/test_visual.py /path/to/blender [--update]   # or a Python with bpy
@@ -32,8 +32,9 @@ MEAN = 0.004
 STRONG = 0.1
 SHARE = 0.005
 # (MEAN, SHARE) of a scene that differs more between machines: the cloth is simulated, its folds
-# come out a little other on another CPU (0.006 and 1.3 % on a GitHub runner).
-TOLERANCE = {"cloth": (0.012, 0.03)}
+# come out a little other on another CPU (0.006 and 1.3 % on a GitHub runner). The bloom of 4.4
+# and 4.5 differs by 0.007 all over the picture, no pixel by 0.1; a bloom of 1.0 for 1.2 by 0.009.
+TOLERANCE = {"cloth": (0.012, 0.03), "post": (0.008, SHARE), "night": (0.008, SHARE)}
 WIDTH = 192
 
 # The same render everywhere: Cycles on the CPU, few samples, denoised, a fixed seed, WIDTH
@@ -181,8 +182,13 @@ def main():
         os.makedirs(out)
         os.chdir(work)
         shutil.rmtree(FAILED, ignore_errors=True)
-        # Blender 4.x renders bloom and the sky of a world otherwise: references of its own.
-        refs = REFS if get("result = bpy.app.version >= (5, 0, 0)") else os.path.join(REFS, "4")
+        # Blender 4.x renders bloom and the sky of a world otherwise, 4.2 also cloth and some
+        # light: references of their own, refs/4.2 before refs/4.
+        major, minor = get("result = bpy.app.version[:2]")
+        refs = REFS if major >= 5 else next(
+            (path for path in (os.path.join(REFS, "{}.{}".format(major, minor)),
+                               os.path.join(REFS, str(major))) if os.path.isdir(path)),
+            os.path.join(REFS, str(major)))
         try:
             new_scene(1)
             cli("run", "-c", INKED)

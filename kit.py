@@ -3604,8 +3604,13 @@ def _post_scene_nodes(scene, amounts):
         glare.glare_type = 'BLOOM'
         glare.quality = 'HIGH'
         glare.threshold = 1.0
-        # mix -1 is the picture alone, 0 both alike, 1 the glow alone.
-        glare.mix = max(-0.9, min(0.5, amounts["bloom"] - 1.0))
+        if "Strength" in glare.inputs:
+            # Blender 4.4 and 4.5: the strength of Blender 5; they leave mix aside.
+            glare.inputs["Strength"].default_value = amounts["bloom"]
+        else:
+            # 4.2: mix -1 is the picture alone, 1 the glow alone. -1 + 0.2 * bloom matches the
+            # strength of 4.5 (measured from 0.5 to 3).
+            glare.mix = max(-0.95, min(0.5, -1.0 + 0.2 * amounts["bloom"]))
         socket = chain(glare)
     if amounts["aberration"]:
         lens = add("CompositorNodeLensdist", "Aberration")
@@ -5176,6 +5181,10 @@ def aif_encode(directory, video, fps=None, quality="high", audio=None):
         raise ValueError("quality is {:s}, not {!r}".format(" ".join(rates), quality))
     if audio is not None and not os.path.isfile(audio):
         raise FileNotFoundError("no sound file {:s}".format(audio))
+    if audio is not None and not bpy.app.build_options.audaspace:
+        # The bpy module of Blender 4.2 has no sound.
+        raise RuntimeError("this Blender has no sound (built without Audaspace): make the video "
+                           "without --audio, then ffmpeg -i FILM -i SOUND -c:v copy -shortest OUT")
     source = bpy.context.scene
     names = _frames_of_scene(directory)
     width, height = _picture_size(os.path.join(directory, names[0]))

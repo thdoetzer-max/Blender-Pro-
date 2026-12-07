@@ -62,10 +62,40 @@ jobs:
       - name: doctor
         continue-on-error: true
         run: python client.py doctor --blender "${{ steps.python.outputs.python-path }}"
+      # Each engine in a Python of its own and through the channel: where Blender ends, the
+      # log says which and how (the crash file of Blender is printed after the tests).
+      - name: engines (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          @'
+          import os, sys, bpy
+          scene = bpy.context.scene
+          scene.render.engine = sys.argv[1]
+          scene.render.resolution_x, scene.render.resolution_y = 64, 36
+          scene.render.filepath = os.path.join(os.environ["RUNNER_TEMP"], sys.argv[1] + ".png")
+          bpy.ops.render.render(write_still=True)
+          print(sys.argv[1], "renders", flush=True)
+          '@ | Set-Content $env:RUNNER_TEMP\engine.py
+          foreach ($engine in "BLENDER_WORKBENCH", "BLENDER_EEVEE", "CYCLES") {
+            python -X faulthandler $env:RUNNER_TEMP\engine.py $engine 2>&1 | Select-Object -Last 15
+            "$engine exit $LASTEXITCODE"
+          }
+          python client.py start
+          python client.py look $env:RUNNER_TEMP\probe.jpg --fast
+          "look --fast exit $LASTEXITCODE"
+          python client.py stop
+          Get-ChildItem $HOME\.blender-ai-first -Filter *.out -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Get-Content $_.FullName -Tail 25 }
       - name: tests
         run: python -u tests/run_all.py "${{ steps.python.outputs.python-path }}"
         env:
           PYTHONIOENCODING: utf-8
+      - name: Crash files of Blender
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem $env:TEMP -Recurse -Filter *.crash.txt -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object { $_.FullName; Get-Content $_.FullName -TotalCount 60 }
       - name: Pictures of failed visual tests
         if: failure()
         uses: actions/upload-artifact@v5

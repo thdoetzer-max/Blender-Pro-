@@ -45,7 +45,8 @@ SCENES = {
               "- the subjects sit at x 0.2"),
     "blend": (FLAT + 'add("cube", flat("Gray", "#9aa3ad"), "Box", loc=(0, 0, 1))\n'
               'camera((5, -7, 3), (0, 0, 1))\nframe(["Box"], margin=0.3)\n',
-              "- the subjects (0.63) hardly stand out from around them (0.63)"),
+              # 0.63 in Blender 5, 0.64 in 4.x: a pattern (^...).
+              r"^- the subjects \(0\.6\d\) hardly stand out from around them \(0\.6\d\)"),
     "room": (BASE + BOX + 'key(box, 1, location=(2.5, 0, 1))\nkey(box, 24, location=(4.5, 0, 1))\n'
              'camera((0, -14, 2), (0, 0, 1), lens=40)\n',
              "- no room ahead: the subjects move right but 1"),
@@ -81,7 +82,8 @@ def test_scenes():
                   all(line[:2] in ("+ ", "~ ") for line in lines[1:]), "\n".join(lines))
         else:
             check("{:s}: {:s}".format(name, wanted), code == 0 and head and
-                  any(line.startswith(wanted) for line in fixes) and
+                  any(re.match(wanted, line) if wanted.startswith("^") else
+                      line.startswith(wanted) for line in fixes) and
                   head.group(2) == "{:d} to fix".format(len(fixes)), "\n".join(lines))
     check("each broken rule costs score: all under 10, the good one 10",
           scores.pop("good") == 10 and all(s is not None and s < 10 for s in scores.values()),

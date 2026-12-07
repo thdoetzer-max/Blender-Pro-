@@ -83,14 +83,18 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
   Wer das Token hat, führt beliebigen Code als dieser Benutzer aus.
 - Lange C-Aufrufe (Rendern, Backen) lassen sich vom Timeout nicht unterbrechen.
 - Die Qualitätsprüfung findet kaputte Bilder, keine hässlichen.
-- Nicht getestet: Windows, macOS (`.github/workflows/tests.yml` ist bereit, GitHub Actions
-  startet in diesem Repository aber keine Läufe), Blender 4.x als Programm statt als bpy-Modul.
-  `doctor` warnt bei einer ungetesteten Version.
+- Windows und macOS laufen in der CI (`.github/workflows/tests.yml`, GitHub Actions, bpy 5.3).
+  Ein Windows-Rechner ohne GPU hat kein OpenGL 4.3: EEVEE, Workbench, `look` und `sheet`
+  brauchen dort Mesa llvmpipe (`opengl32.dll` und `libgallium_wgl.dll` neben `python.exe` bzw.
+  `blender.exe`), `doctor` meldet das als `E gpu`. SIGTERM, SIGPIPE und Ordnerrechte gibt es
+  unter Windows nicht, ihre Tests laufen dort nicht. Nicht getestet: Blender 4.x als Programm
+  statt als bpy-Modul. `doctor` warnt bei einer ungetesteten Version.
 - Blender 4.2 bis 4.5 stürzen ab, wenn ein zweiter Python-Thread läuft, während Operatoren
   arbeiten (Datei laden, Undo). Dort schlafen die Threads des Kanals deshalb, solange ein
   Schritt läuft, und ein SIGALRM alle 0,25 s übernimmt Zeitlimit, Abbruch und Fortschritt.
   Unter Windows gibt es kein SIGALRM: Dort hat ein Schritt mit 4.x kein Zeitlimit. Das
-  bpy-Modul 4.4 braucht `numpy<2`.
+  bpy-Modul 4.4 braucht `numpy<2`, das von 4.2 hat keinen Ton (`video --audio` sagt es). Einmal
+  in vielen Läufen stürzte 4.5 beim Rendern ab (Segfault in Python 3.11), nicht reproduzierbar.
 - Ohne GPU rendert `engine="AUTO"` (Standard) mit Cycles; EEVEE braucht auf der CPU (llvmpipe)
   rund 24 s je Bild.
 
