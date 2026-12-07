@@ -21,11 +21,11 @@ replaces or rebuilds what has it, and the scene does not fill up with copies (Bo
 # commands is made from them. A new helper or command: an entry in the topic of its area. A
 # topic without entries is not listed in the core yet.
 REFERENCE = """\
-Code you `run` has bpy, math, random, Vector and these helpers. One expression returns its
-value, else set `result = ...`; print() works. Paths are relative to your directory.
-Colors: "#rrggbb", "#rgb" or (r, g, b) 0-1, sRGB (col(color): linear for bpy). rot= is in
-degrees, all else as in bpy. A name that exists is replaced, a material rebuilt in place: steps
-can run again. Assign to a helper's name and it is yours (back: key = _aif["key"]).
+`run` code has bpy, math, random, Vector and these helpers. One expression returns its value,
+else set `result = ...`; print() works. Paths are relative to your directory.
+Colors: "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1. rot= in degrees, the rest as in bpy. A name
+that exists is replaced, a material rebuilt: steps can run again. A helper's name you assign
+is yours (back: key = _aif["key"]).
   clear(frames=1, fps=24)   remove all objects and unused data, set the frame range
   add(kind, mat, name=None, loc=(0,0,0), rot=(0,0,0), scale=None, **op)   new mesh object;
       kind: plane cube circle sphere ico cylinder cone torus monkey grid
@@ -36,7 +36,7 @@ can run again. Assign to a helper's name and it is yours (back: key = _aif["key"
   camera(loc, target, lens=35)   scene camera, looks at target; frame() moves it to fit all
   key(ob, frame, location=(0,0,2), rot_z=90, interp="LINEAR")   set values, keyframe them
   render_setup(width, height, samples=32, engine="EEVEE")   or CYCLES, WORKBENCH
-`check` prints only problems: E must be fixed, W is a hint.
+`check` prints problems only: fix every E, W is a hint.
 ## session: the Blender, your code, files
   start [--blender PATH]   a headless Blender, unless one runs; prints its state
   stop   quit Blender, only when the user asks
@@ -226,7 +226,10 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   film(transparent=None, motion_blur=None, time_limit=None, denoise=None)   picture settings,
       None leaves one as it is; time_limit: seconds a frame may take, EEVEE and Cycles
   gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
-## compositing: effects on the rendered picture; no helpers yet, use bpy
+## compositing: effects on the rendered picture
+  post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0)   effects in every frame, look
+      and still: bloom glow round bright parts (1 is clear), vignette darker corners 0-1,
+      grain 0-1, contrast -1 to 1, aberration color fringes 0-1; post(): none
 ## check: see the scene and find problems
   scene   short summary of the scene
   inspect NAME   facts about objects (* and ? work), defaults left out
@@ -3367,6 +3370,59 @@ def gpu():
     if hasattr(scene, "cycles"):
         scene.cycles.device = 'CPU'
     return "CPU"
+
+
+# -----------------------------------------------------------------------------
+# Wave 13, compositing: effects on every rendered picture in one call, built from the node
+# groups Blender ships, as a compositor effect of Blender 5 (the scene's node tree of 4.x is
+# deprecated there). Done by hand: an empty node group, its interface, group nodes, links.
+
+_POST = "AI Post"
+# The effects in the order they work on the picture: (argument, node group, its input).
+_POST_STEPS = (("bloom", "Bloom", "Strength"), ("aberration", "Chromatic Aberration", "Factor"),
+               ("contrast", "Tune Image", "Contrast"), ("vignette", "Vignette", "Factor"),
+               ("grain", "Film Grain", "Factor"))
+
+
+def post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0):
+    """Effects on the rendered picture, in every frame, look and still: bloom (a glow around
+    bright parts, 1 is clear), vignette (darker corners, 0 to 1), grain (film grain, 0 to 1),
+    contrast (-1 to 1), aberration (color fringes, 0 to 1). All 0: no effects. Again: the
+    effects are set anew. Returns the compositor node tree, or None."""
+    scene = bpy.context.scene
+    amounts = {"bloom": bloom, "aberration": aberration, "contrast": contrast,
+               "vignette": vignette, "grain": grain}
+    effects = getattr(scene, "compositor_effects", None)
+    if effects is None:
+        raise RuntimeError("post() needs Blender 5: this one has no compositor effects")
+    old = effects.get(_POST)
+    if not any(amounts.values()):
+        if old is not None:
+            effects.remove(old)
+        return None
+    tree = bpy.data.node_groups.get(_POST)
+    if tree is None or tree.bl_idname != 'CompositorNodeTree':
+        tree = bpy.data.node_groups.new(_POST, 'CompositorNodeTree')
+    tree.nodes.clear()
+    tree.interface.clear()
+    tree.interface.new_socket("Image", in_out='INPUT', socket_type='NodeSocketColor')
+    tree.interface.new_socket("Image", in_out='OUTPUT', socket_type='NodeSocketColor')
+    begin = tree.nodes.new("NodeGroupInput")
+    end = tree.nodes.new("NodeGroupOutput")
+    socket = begin.outputs[0]
+    for step, (argument, group, setting) in enumerate(_POST_STEPS):
+        if not amounts[argument]:
+            continue
+        node = essentials(group, tree, **{setting: amounts[argument]})
+        node.location = (200 * (step + 1), 0)
+        tree.links.new(socket, node.inputs[0])
+        socket = node.outputs[0]
+    end.location = (200 * (len(_POST_STEPS) + 1), 0)
+    tree.links.new(socket, end.inputs[0])
+    effect = old or effects.new(name=_POST)
+    effect.node_group = tree
+    effect.enable_for_render = True
+    return tree
 
 
 # -----------------------------------------------------------------------------
