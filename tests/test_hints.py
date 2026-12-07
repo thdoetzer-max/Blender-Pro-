@@ -418,32 +418,33 @@ def test_robust(work):
 
 
 def test_shadowed(seen):
-    """A helper's name taken by a variable of the agent: said when it happens, and when the
-    agent calls it later."""
+    """A helper's name taken by a variable of the agent (mesh = ob.data, for frame in ...):
+    nothing is said then, it is the agent's name; a call to it later gets a hint."""
     run(NEW_SCENE)
-    code, text = cli("run", "--quiet", "-c", "for frame, angle in ((1, 30), (12, 50)):\n    pass")
-    check("a step that takes a helper's name: one note, the helper, what it is now, way back",
-          code == 0 and text == 'note: frame is your int now, no longer the helper frame(); '
-          'back: frame = _aif["frame"]\n', text)
+    code, text = cli("run", "--quiet", "-c", "for frame, angle in ((1, 30), (12, 50)):\n    pass\n"
+                     "mesh = bpy.data.objects['Cube'].data")
+    check("a step that takes helpers' names: nothing said, it costs no tokens",
+          code == 0 and text == "", text)
     code, text = cli("run", "--quiet", "-c", "x = 2\nframe(['Camera'])")
     seen.append(text)
-    check("calling it later: the error and a hint that names the helper and how to get it back",
+    check("calling one later: the error and a hint that names the helper and how to get it back",
           code == 1 and text.rstrip().endswith('TypeError: \'int\' object is not callable\n'
                                                 'hint: frame is your int, no longer the helper '
                                                 'frame(): frame = _aif["frame"]'), short(text))
-    code, text = cli("run", "--quiet", "-c", "key = 3\ncamera = None")
-    check("two at once: one note naming both",
-          code == 0 and text == 'note: camera, key are yours now, no longer the helpers; back: '
-          'camera = _aif["camera"]\n', text)
-    code, text = cli("run", "--quiet", "-c", "del add")
-    check("one deleted: it is gone", code == 0 and text.startswith("note: add is gone now"), text)
-    code, text = cli("run", "--quiet", "-c", 'frame = _aif["frame"]\nkey = _aif["key"]\n'
-                     'camera = _aif["camera"]\nadd = _aif["add"]\nx = 3\nresult = frame.__name__')
-    check("the helpers back, and steps that take none: no note", code == 0 and
-          text == '"frame"\n', text)
+    code, text = cli("run", "--quiet", "-c", "camera = bpy.data.objects['Camera']\n"
+                     "camera((0, -6, 2), (0, 0, 0))")
+    check("an object in a helper's name: the hint names its type",
+          code == 1 and text.rstrip().endswith('hint: camera is your Object, no longer the helper '
+                                                'camera(): camera = _aif["camera"]'), short(text))
+    code, text = cli("run", "--quiet", "-c", 'frame = _aif["frame"]\ncamera = _aif["camera"]\n'
+                     'mesh = _aif["mesh"]\nresult = frame.__name__')
+    check("the helpers back as the hint says", code == 0 and text == '"frame"\n', text)
     code, text = cli("run", "--quiet", "-c", "y = len(3)")
     check("a TypeError of another kind: no such hint", code == 1 and "hint:" not in text,
           short(text))
+    code, text = cli("run", "--quiet", "-c", "z = 3\nz()")
+    check("a call to a variable that was never a helper: no such hint",
+          code == 1 and "hint:" not in text, short(text))
 
 
 def main():

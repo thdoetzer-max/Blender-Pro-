@@ -759,11 +759,7 @@ def _step(code, namespace, timeout, request):
     except Exception as ex:
         # Never a reason not to run the step.
         print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
-    kept = _helpers_kept(namespace)
     response = _code_answer(code, namespace, timeout)
-    lost = _helpers_lost(namespace, kept)
-    if lost:
-        response["stderr"] = response.get("stderr", "") + lost
     if _state.quit:
         # SIGTERM stopped it, Blender ends now.
         return response
@@ -784,39 +780,6 @@ def _step(code, namespace, timeout, request):
     except Exception as ex:
         print("AI-first: no undo for this step:", repr(ex), file=sys.stderr, flush=True)
     return response
-
-
-def _helpers_kept(namespace):
-    """Names of the agent's namespace that are the helpers of kit.py and qc.py still."""
-    import types
-
-    kit = namespace.get("_aif")
-    if not isinstance(kit, dict):
-        return set()
-    return {name for name, value in kit.items() if not name.startswith("_") and
-            isinstance(value, types.FunctionType) and namespace.get(name) is value}
-
-
-def _helpers_lost(namespace, kept):
-    """
-    A line on helpers that a step made the agent's own (``for frame in ...`` takes frame()), so
-    the step that calls one later does not fail on "'int' object is not callable" unexplained.
-    Empty when there are none.
-    """
-    kit = namespace.get("_aif")
-    if not isinstance(kit, dict):
-        return ""
-    lost = sorted(name for name in kept if namespace.get(name) is not kit.get(name))
-    if not lost:
-        return ""
-    if len(lost) == 1:
-        name = lost[0]
-        what = ("your {:s}".format(type(namespace[name]).__name__) if name in namespace else
-                "gone")
-        return "note: {0:s} is {1:s} now, no longer the helper {0:s}(); back: {0:s} = " \
-               "_aif[\"{0:s}\"]\n".format(name, what)
-    return "note: {:s} are yours now, no longer the helpers; back: {:s} = _aif[\"{:s}\"]\n".format(
-        ", ".join(lost), lost[0], lost[0])
 
 
 def _undo_clean():

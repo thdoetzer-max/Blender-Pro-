@@ -32,4 +32,4 @@ briefs (`tests/test_bench.py`) done by a scripted agent at 500 to 1100 tokens an
 | 17 | Recovery | crash recovery at `start`, detached renders with `jobs`/`wait`, live progress of long steps | client, server |
 | 18 | Parallel | frames split across several headless Blenders, merged in order | client |
 | 19 | Compatibility | missing GPU context reported, Blender 5.2 and 5.3 (undo history mirrored, compositor node group, Glare bloom), Windows/macOS install paths, `doctor`, crash hint on GPU errors | all |
-| 20 | Evaluation | scene briefs as benchmark, scripted agent runs (success, tokens, time), helpers taken by variables said at once, independent final verification | tests, server, kit |
+| 20 | Evaluation | scene briefs as benchmark, scripted agent runs (success, tokens, time), a call to a helper taken by a variable gets a hint, independent final verification | tests, server, kit |
