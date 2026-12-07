@@ -686,6 +686,18 @@ def qc_scene():
                                 for name, share in sorted(loose.items())[:4]) +
                       "; rig(ob, bones) with weights AUTO"])
 
+    sims = _phys_caches(scene)  # noqa: F821, from kit.py
+    unbaked = sorted({owner for owner, cache in sims if not cache.is_baked})
+    if unbaked:
+        found.append(["W", "sim-unbaked", "simulations not baked, a frame jumped to shows the "
+                      "start (look --frame, render --every): bake(): " + _names(unbaked)])
+    short = sorted({(owner, cache.frame_end) for owner, cache in sims
+                    if cache.frame_end < scene.frame_end})
+    if short:
+        found.append(["W", "sim-range", "the simulation stops before the film ends at {:d}: "
+                      "{:s}; bake() sets the range".format(scene.frame_end, ", ".join(
+                          "{:s} at {:d}".format(owner, end) for owner, end in short[:4]))])
+
     default = [ob.name for ob in objects if _DEFAULT_NAME.match(ob.name)]
     if len(default) >= 3:
         found.append(["W", "default-names", "{:d} objects still have default names: {:s}".format(
