@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py",
          "test_recovery.py", "test_noui.py", "test_commands.py", "test_helpers.py",
          "test_kit.py", "test_kit_fixes.py", "test_qc.py", "test_qc_more.py",
-         "test_qc_fixes.py", "test_help.py", "test_e2e.py"]
+         "test_qc_fixes.py", "test_help.py", "test_hints.py", "test_e2e.py"]
 
 
 def main():
