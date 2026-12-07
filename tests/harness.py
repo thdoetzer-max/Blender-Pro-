@@ -149,8 +149,13 @@ def start(blender, directory, timeout=120.0):
 
 
 def stop(process, timeout=30.0):
-    """End the Blender: a quit request, then kill if it does not go."""
+    """End the Blender: a quit request, then kill if it does not go. One that ended before
+    (a crash under load, once in many runs) leaves the end of its output in the test's."""
     import client
+    if process.poll() not in (None, 0):
+        tail = "\n".join(output(process).strip().splitlines()[-40:])
+        print("Blender ended with code {:d} during the test, the end of its output:\n{:s}"
+              .format(process.returncode, tail), flush=True)
     try:
         client.Blender(pid=process.pid).request(type="quit")
     except (client.BlenderError, OSError, ValueError, RuntimeError):
