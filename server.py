@@ -30,6 +30,11 @@ arrays of Blender become lists, sets sorted lists, floats keep 6 significant dig
 longer than ``RESULT_SIZE_MAX`` is left out, a line in ``"stderr"`` says so. ``"stderr"`` (only
 there when not empty) has what the code wrote to stderr and the warnings of its own lines.
 
+Code that fails answers ``{"ok": false, "error": "<its trace>"}``. When its fix is known (a name of
+Blender 4.x that 5.x lacks, an operator whose poll failed), or names come close to a wrong key,
+attribute or operator, at most two short lines at the end of the trace say so (``hint: ...``,
+``close: ...``).
+
 Code that runs longer than ``"timeout"`` seconds is stopped with an error, so a runaway loop does
 not cost the scene (no limit when it is missing or 0). With ``"kit": VERSION`` the code runs only
 when the helper kit of client.py is loaded in that version, else the error is ``KIT_MISSING``.
@@ -581,7 +586,7 @@ def _code_answer(code, namespace, timeout):
         error = _trace_without_last_line() + "\nBlender was ended (SIGTERM) while the code ran\n"
     except BaseException:
         # Also `SystemExit`, the code of the agent must not end Blender by accident.
-        error = traceback.format_exc()
+        error = _hinted(traceback.format_exc(), code)
     ms = round((time.perf_counter() - time_start) * 1000.0, 1)
 
     response = {"ok": not error, "stdout": stdout.getvalue(), "ms": ms}
@@ -651,6 +656,372 @@ def _job_run(state, job):
 def _job_finish(job, response):
     job["response"] = response
     job["done"].set()
+
+
+# -----------------------------------------------------------------------------
+# Errors that name the fix (main thread, right after the agent's code failed)
+
+# At most this many lines are added to an error, one line each: every error costs the agent
+# the tokens to read them.
+HINTS_MAX = 2
+# Characters of a line of names; a collection can hold thousands, it is cut.
+HINT_WIDTH = 110
+# Names of a collection or an object looked at, at most. More would slow the answer.
+NAMES_MAX = 5000
+
+# Errors whose fix is known: mostly names of Blender 4.x and older that 5.x does not have, as the
+# agent writes them from what it learned. A pattern of the error ("Type: message") and the line
+# that names the fix; {0} is the first group of the pattern, {compositor} how this Blender takes a
+# compositor node group. Every fix was checked on Blender 5.3 (tests/test_hints.py runs them).
+FIXES = (
+    (r'"bpy\.ops\.(?:im|ex)port_(?:mesh|scene)\.(obj|stl|ply)"',
+     "5.x: bpy.ops.wm.{0}_import / bpy.ops.wm.{0}_export"),
+    (r'"bpy\.ops\.wm\.collada_',
+     "Collada is gone in 5.x: bpy.ops.wm.usd_export or bpy.ops.export_scene.gltf"),
+    (r"'Scene' object has no attribute 'node_tree'",
+     "5.x: tree = bpy.data.node_groups.new('Comp', 'CompositorNodeTree'); {compositor}"),
+    (r"'Action' object has no attribute '(fcurves|groups)'",
+     "5.x: action.layers[0].strips[0].channelbag(ob.animation_data.action_slot).{0}"),
+    (r"'SceneEEVEE' object has no attribute '\w*bloom",
+     "no bloom in 5.x EEVEE: compositor node CompositorNodeGlare, inputs['Type'] 'Bloom'"),
+    (r"'SceneEEVEE' object has no attribute '\w*ssr", "5.x: scene.eevee.use_raytracing"),
+    (r"'SceneEEVEE' object has no attribute '\w*gtao",
+     "5.x: scene.eevee.use_fast_gi, fast_gi_method 'AMBIENT_OCCLUSION_ONLY', fast_gi_distance"),
+    (r"'SceneEEVEE' object has no attribute '(use_motion_blur|motion_blur_shutter)'",
+     "5.x: scene.render.{0}"),
+    (r"'SceneEEVEE' object has no attribute 'use_soft_shadows'",
+     "soft shadows are always on in 5.x, a light's shadow_soft_size sets how soft"),
+    (r"'Material' object has no attribute 'shadow_method'",
+     "5.x: ob.visible_shadow = False on the object"),
+    (r"'Mesh' object has no attribute '(?:use_auto_smooth|auto_smooth_angle)'|"
+     r'keyword "use_auto_smooth" unrecognized',
+     "5.x: bpy.ops.object.shade_auto_smooth(angle=A) or mesh.set_sharp_from_angle(angle=A)"),
+    (r"'Mesh' object has no attribute 'calc_normals'",
+     "normals are always up to date in 5.x, leave the call out"),
+    (r"'Mesh' object has no attribute 'calc_normals_split'", "5.x: mesh.corner_normals"),
+    (r"'SequenceEditor' object has no attribute 'sequences(_all)?'",
+     "5.x: sequence_editor.strips{0}"),
+    (r"'module' object has no attribute '(\w*)Sequence'", "5.x: bpy.types.{0}Strip"),
+    (r"Node type CompositorNodeComposite undefined",
+     "5.x: a NodeGroupOutput node, its socket: tree.interface.new_socket('Image', "
+     "in_out='OUTPUT', socket_type='NodeSocketColor')"),
+    (r"Node type CompositorNodeMixRGB undefined",
+     "5.x compositor: ShaderNodeMix, data_type 'RGBA'"),
+    (r"Node type CompositorNode(Math|ValToRGB) undefined", "5.x compositor: ShaderNode{0}"),
+    (r"Node type ShaderNodeTexMusgrave undefined",
+     "5.x: ShaderNodeTexNoise, its noise_type has the Musgrave kinds ('FBM', 'MULTIFRACTAL', ...)"),
+    (r'enum "FFMPEG" not found',
+     "5.x: image_settings.media_type = 'VIDEO' first, then file_format = 'FFMPEG'"),
+    (r'key "(?:Emission|Specular|Subsurface|Transmission|Clearcoat|Clearcoat Roughness|Sheen)" '
+     r'not found',
+     "Principled BSDF 4.0+: Emission Color, Specular IOR Level, Subsurface Weight, "
+     "Transmission Weight, Coat Weight, Sheen Weight"),
+    (r"No module named 'bgl'", "bgl is gone, use the gpu module"),
+    (r"'Object' object has no attribute 'select'", "ob.select_set(True)"),
+    (r"'Object' object has no attribute 'hide'",
+     "ob.hide_set(True), or ob.hide_viewport, hide_render"),
+    (r'bpy_prop_collection: attribute "link" not found',
+     "objects go into a collection: bpy.context.collection.objects.link(ob)"),
+    (r"'Scene' object has no attribute 'update'", "bpy.context.view_layer.update()"),
+    (r"Element-wise multiplication: not supported between 'Matrix'",
+     "matrix products use @: matrix @ vector"),
+    (r"should contain 4 items, not 3", "4 values: a color with alpha (r, g, b, 1), a quaternion"),
+    (r"should contain 3 items, not 4", "3 values: this color has no alpha, (r, g, b)"),
+)
+
+# What an operator whose poll failed most likely lacks, by the start of its name, the first that
+# fits. The agent's code runs with a 3D view in the context (_context_override): what is missing
+# is a mode, an active object, or an editor that a Blender without a window does not have.
+POLL = (
+    ("mesh.", "{op} needs edit mode, now {mode}: bpy.ops.object.mode_set(mode='EDIT') with the "
+              "mesh active, or bmesh"),
+    ("uv.", "{op} needs edit mode with faces selected, now {mode}: "
+            "bpy.ops.object.mode_set(mode='EDIT') with the mesh active"),
+    (("curve.", "armature.", "font.", "lattice."),
+     "{op} needs edit mode, now {mode}: bpy.ops.object.mode_set(mode='EDIT') with it active"),
+    ("pose.", "{op} needs pose mode, now {mode}: bpy.ops.object.mode_set(mode='POSE') with the "
+              "armature active"),
+    (("object.", "rigidbody.", "sculpt.", "paint."),
+     "{op} needs an active object, now {active} in {mode}: run it in "
+     "with bpy.context.temp_override(active_object=ob):"),
+    ("transform.", "{op} needs a 3D view and a selection: set ob.location, ob.rotation_euler, "
+                   "ob.scale instead"),
+    ("node.", "{op} needs a node editor, there is none: tree.nodes.new(TYPE), "
+              "tree.links.new(output, input)"),
+    ("sequencer.", "{op} needs a sequencer, there is none: "
+                   "scene.sequence_editor_create().strips.new_movie(...)"),
+    (("graph.", "action."), "{op} needs an animation editor, there is none: change "
+                            "fcurve.keyframe_points directly"),
+    ("anim.", "{op} needs an animation editor, there is none: ob.keyframe_insert('location', "
+              "frame=F)"),
+    ("image.", "{op} needs an image editor, there is none: image.save() or "
+               "image.save_render(path)"),
+    ("", "{op} needs another mode or editor, now {active} in {mode}; the data API needs neither"),
+)
+
+
+def _hinted(error, code):
+    """
+    ``error``, the trace of the exception that ended the agent's ``code``, with at most two lines
+    that tell the fix: what a 4.x name is in 5.x, what an operator whose poll failed lacks, the
+    names close to a wrong one. Called in the except block that caught it. The lines must never
+    cost the error itself: whatever goes wrong while looking for them, they are left out.
+    """
+    import sys
+
+    try:
+        hints = _hints(sys.exc_info()[1], code, error)
+    except BaseException:
+        # Even a SIGTERM: its handler has set `quit` already, Blender ends after this answer.
+        return error
+    if not hints:
+        return error
+    return error.rstrip("\n") + "\n" + "".join(line + "\n" for line in hints[:HINTS_MAX])
+
+
+def _hints(exc, code, error):
+    """
+    The lines for `_hinted`, at most `HINTS_MAX`. One that can not be found is left out, the
+    others still come.
+    """
+    import re
+
+    message = "{:s}: {!s}".format(type(exc).__name__, exc)
+    hints = []
+    fix = _tried(_hint_fix, message)
+    if fix:
+        hints.append(fix)
+    else:
+        match = re.match(r"RuntimeError: Operator bpy\.ops\.(\w+\.\w+)\.poll\(\)", message)
+        if match:
+            hints.append(_tried(_hint_poll, match.group(1)))
+    # Python names one close attribute itself, at the end of its message in the trace.
+    suggested = re.findall(r"Did you mean: '(\w+)'\?", error[-500:])
+    hints.append(_tried(_hint_close, exc, message, code, fix, suggested))
+    return [line for line in hints if line][:HINTS_MAX]
+
+
+def _tried(function, *args):
+    """What `function` returns, None when it fails: a hint is never worth an error of its own."""
+    try:
+        return function(*args)
+    except Exception:
+        return None
+
+
+def _hint_fix(message):
+    """The line of `FIXES` for the error, None when none fits."""
+    import re
+
+    for pattern, text in FIXES:
+        match = re.search(pattern, message)
+        if match:
+            # Blender 5.3 deprecates the property that 5.0 brought, its effects replace it.
+            effects = "compositor_effects" in bpy.types.Scene.bl_rna.properties
+            return "hint: " + text.format(*match.groups(""), compositor=(
+                "scene.compositor_effects.new('Comp').node_group = tree" if effects else
+                "scene.compositing_node_group = tree"
+            ))
+    return None
+
+
+def _hint_poll(op):
+    """What the operator ``op`` ("mesh.subdivide") likely lacks, with the mode and active object."""
+    active = bpy.context.view_layer.objects.active
+    for start, text in POLL:
+        if op.startswith(start):
+            return "hint: " + text.format(
+                op=op, mode=bpy.context.mode, active=active.name if active else "none",
+            )
+    return None
+
+
+def _hint_close(exc, message, code, fix, suggested):
+    """
+    The keys, attributes or operators close to the wrong one that the error names, in one line.
+    Or what is None: no active object, or a .get() that found nothing. Attributes and operators
+    close to one that a known fix replaces would only distract from it.
+    """
+    import ast
+    import re
+
+    match = re.search(r'Calling operator "bpy\.ops\.(\w+)\.(\w+)" error, could not be found',
+                      message)
+    if match:
+        return None if fix else _operator_close(*match.groups())
+    if isinstance(exc, AttributeError) and not fix:
+        name, obj = getattr(exc, "name", None), getattr(exc, "obj", None)
+        if isinstance(name, str) and isinstance(
+                obj, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
+            # Python finds a name spelled alike itself. These begin with or hold the wrong one:
+            # "rotation" is rotation_euler, not the location Python offers.
+            names = [n for n in _names(dir(obj)) if not n.startswith("_") and n not in suggested]
+            return _names_line("close: ", _close(name, names, alike=False))
+
+    # The rest needs the expression of the agent's code that failed, and its value.
+    node, frame = _failed_at(exc, code)
+    if node is None:
+        return None
+    # The key as it is: the message has its repr, with quotes escaped.
+    key = exc.args[0] if isinstance(exc, KeyError) and exc.args else None
+    match = re.fullmatch(r'bpy_prop_collection\[key\]: key "(.*)" not found',
+                         key if isinstance(key, str) else "", re.S)
+    if match and isinstance(node, ast.Subscript):
+        return _keys_line(match.group(1), _value_of(node.value, frame))
+    match = re.search(r'keyword "(\w+)" unrecognized', message)
+    if match and isinstance(node, ast.Call):
+        op = _value_of(node.func, frame)
+        names = [n for n in op.get_rna_type().properties.keys() if n != "rna_type"]
+        return (_names_line("close: ", _close(match.group(1), names)) or
+                _names_line("takes: ", names))
+    if message.startswith("AttributeError: 'NoneType' object") and isinstance(node, ast.Attribute):
+        value = node.value
+        text = ast.unparse(value)
+        if re.search(r"context\.(?:object|active_object)$|objects\.active$", text):
+            return ("hint: {:s} is None, no object is active: bpy.data.objects[NAME], or "
+                    "bpy.context.view_layer.objects.active = ob".format(text))
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and
+                value.func.attr == "get" and value.args and
+                isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str)):
+            line = _keys_line(value.args[0].value, _value_of(value.func.value, frame))
+            return line and "get({!r}) found nothing; {:s}".format(value.args[0].value, line)
+    return None
+
+
+def _failed_at(exc, code):
+    """
+    (the expression of the agent's code that raised, the frame it ran in), or (None, None).
+    Python 3.11 and newer keep the columns of every instruction: those of the one that raised
+    find the expression in the parsed code.
+    """
+    import ast
+    import itertools
+    import types
+
+    tb = exc.__traceback__
+    step = None
+    while tb is not None:
+        if step is None and tb.tb_frame.f_code.co_filename == CODE_NAME:
+            # The outermost frame of the agent's code: that of this step.
+            step = tb.tb_frame.f_code
+        if tb.tb_next is None:
+            break
+        tb = tb.tb_next
+    if tb is None or step is None:
+        return None, None
+    frame = tb.tb_frame
+    if frame.f_code.co_filename != CODE_NAME or not hasattr(frame.f_code, "co_positions"):
+        # Raised in kit.py or in Python of Blender: not the agent's expression.
+        return None, None
+    # A function of an earlier step has the columns of that step's code, not of `code`.
+    codes = [step]
+    for each in codes:
+        codes.extend(const for const in each.co_consts if isinstance(const, types.CodeType))
+    if not any(each is frame.f_code for each in codes):
+        return None, None
+    position = next(itertools.islice(frame.f_code.co_positions(), tb.tb_lasti // 2, None), None)
+    if position is None or None in position:
+        return None, None
+    line, end_line, column, end_column = position
+    found = None
+    for node in ast.walk(ast.parse(code)):
+        if not isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+            continue
+        if (node.end_lineno, node.end_col_offset) != (end_line, end_column):
+            continue
+        if (node.lineno, node.col_offset) == (line, column):
+            return node, frame
+        # An attribute over several lines starts where its name does.
+        found = node
+    return found, frame
+
+
+def _value_of(node, frame):
+    """
+    The value of an expression of the agent's code in the frame it failed in. Only one that looks
+    things up is run again, names, attributes, subscripts and .get() of constants: anything else
+    could change the scene. ValueError for those.
+    """
+    import ast
+
+    for part in ast.walk(node):
+        if isinstance(part, ast.Call):
+            func = part.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "get" and not part.keywords and
+                    all(isinstance(arg, ast.Constant) for arg in part.args)):
+                raise ValueError("not a lookup")
+        elif isinstance(part, ast.Attribute):
+            if part.attr.startswith("_"):
+                raise ValueError("not a lookup")
+        elif not isinstance(part, (ast.Name, ast.Constant, ast.Subscript, ast.Load, ast.UnaryOp,
+                                   ast.USub)):
+            raise ValueError("not a lookup")
+    expression = compile(ast.Expression(body=node), CODE_NAME, "eval")
+    return eval(expression, frame.f_globals, frame.f_locals)
+
+
+def _names(values):
+    """The strings among the first `NAMES_MAX` values, each once."""
+    import itertools
+
+    return list(dict.fromkeys(
+        value for value in itertools.islice(values, NAMES_MAX) if isinstance(value, str)
+    ))
+
+
+def _close(name, names, alike=True, cutoff=0.6):
+    """
+    At most 4 of ``names`` close to ``name``: those that begin with it, those that hold it, the
+    shortest first; with ``alike`` also those that difflib finds spelled alike.
+    """
+    import difflib
+
+    low = name.lower()
+    if not low:
+        return []
+    names = [n for n in names if n != name]
+    found = sorted((n for n in names if n.lower().startswith(low)), key=len)
+    if len(low) > 2:
+        found += sorted((n for n in names if low in n.lower() and n not in found), key=len)
+    if alike:
+        lowered = {}
+        for n in names:
+            lowered.setdefault(n.lower(), n)
+        found += [lowered[n] for n in difflib.get_close_matches(low, list(lowered), 4, cutoff)
+                  if lowered[n] not in found]
+    return found[:4]
+
+
+def _names_line(start, names):
+    """``start`` and the names, cut to `HINT_WIDTH`. None for no names."""
+    if not names:
+        return None
+    line = start + ", ".join(names)
+    return line if len(line) <= HINT_WIDTH else line[:HINT_WIDTH - 4].rstrip(", ") + " ..."
+
+
+def _keys_line(key, collection):
+    """The keys of a bpy collection close to ``key``; all of them when it has few."""
+    keys = _names(collection.keys())
+    if not keys:
+        return "keys: none, it is empty"
+    return (_names_line("close: ", _close(key, keys)) or
+            (_names_line("keys: ", keys) if len(keys) <= 8 else None))
+
+
+def _operator_close(module, name):
+    """The operators close to ``bpy.ops.module.name``, which does not exist."""
+    import difflib
+
+    modules = [n for n in dir(bpy.ops) if not n.startswith("_")]
+    if module not in modules:
+        modules = difflib.get_close_matches(module, modules, 2, 0.75)
+    else:
+        modules = [module]
+    names = ["{:s}.{:s}".format(part, op) for part in modules
+             for op in dir(getattr(bpy.ops, part)) if not op.startswith("_")]
+    found = _close("{:s}.{:s}".format(module, name), names, cutoff=0.8)[:2]
+    return _names_line("close: ", ["bpy.ops." + n for n in found])
 
 
 # -----------------------------------------------------------------------------
