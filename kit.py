@@ -30,15 +30,18 @@ place: steps can run again.
   text(body, mat, name=None, loc=(0,0,0), rot=(90,0,0), size=1, extrude=0.05,
       align="CENTER")          3D text centered on loc, read from -Y
   light(kind, name, energy, loc=(0,0,0), rot=(0,0,0), color=None, target=None, **data)
-      kind: SUN POINT SPOT AREA; target=(x,y,z) aims it
+      kind: SUN POINT SPOT AREA; target=(x,y,z) or an object aims it
   world(color, strength=1)     background color
   key(ob, frame, *paths, interp="LINEAR", **values)   set values and keyframe them:
-      key(ob, 24, location=(0,0,2)); also energy=, lens= of ob.data, strength=, color= of
-      a material or world; interp until the next key: BEZIER EASE_IN EASE_OUT CONSTANT ...
-  camera(loc, target, lens=35, ortho=None, name="Camera")  looks at target; ortho: scale
+      key(ob, 24, location=(0,0,2)); one axis: location_z=2; rot=, rot_z= in degrees;
+      energy=, lens= of ob.data, strength=, color= of a material or world are found;
+      other paths: key(ob, 24, "data.energy") keys as is, **{"data.energy": 5} sets;
+      interp until the next key: BEZIER EASE_IN EASE_OUT CONSTANT ...
+  camera(loc, target, lens=35, ortho=None, name="Camera")  looks at target (point or
+      object); ortho: scale
   cut(frame, cam)              cam is the scene camera from frame on
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE")
-      engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH
+      engine: EEVEE, CYCLES (CPU, denoised) or WORKBENCH; sizes rounded up to even (video)
   frame(objects=None, cam=None, margin=0.1)  dolly camera to fit them; None: all but big planes
   parent(child, parent)        child keeps its place; parent None: unparent
   delete(pattern)              remove objects matching ("Tree*") and their unused data; count
@@ -146,7 +149,9 @@ def gradient(name, stops, axis="Y"):
     coords = tree.nodes.new("ShaderNodeTexCoord")
     split = tree.nodes.new("ShaderNodeSeparateXYZ")
     ramp = tree.nodes.new("ShaderNodeValToRGB")
-    stops = sorted(stops)
+    # By position only: two stops at one place would compare their colors, "#fff" with a tuple.
+    stops = sorted(stops, key=lambda stop: stop[0])
+    axis = axis.upper()
     elements = ramp.color_ramp.elements
     while len(elements) < len(stops):
         elements.new(1.0)
@@ -258,6 +263,21 @@ def _smooth(mesh, smooth):
         mesh.auto_smooth_angle = math.radians(smooth)
 
 
+def _object_mode():
+    """Leave edit (or another) mode, which code of the agent can leave on. The add operators
+    would else put a new mesh into the edited object, and the others refuse to run."""
+    if bpy.context.mode != 'OBJECT' and bpy.context.object is not None:
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def _aim_point(target):
+    """(x, y, z) of a point, or where an object is in the world."""
+    if isinstance(target, bpy.types.Object):
+        bpy.context.view_layer.update()
+        return target.matrix_world.translation.copy()
+    return Vector(target)
+
+
 def finish(mat, smooth=True, name=None):
     """Give the object that an operator just added its material and name."""
     ob = bpy.context.active_object
@@ -288,8 +308,11 @@ def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=N
     if kind not in _ADD:
         raise ValueError("no kind {!r}, kinds: {:s}".format(kind, " ".join(_ADD)))
     operator, smooth_default = _ADD[kind]
+    _object_mode()
     getattr(bpy.ops.mesh, operator)(location=loc, rotation=_radians(rot), **op)
     ob = finish(mat, smooth_default if smooth is None else smooth, name)
+    if isinstance(scale, (int, float)):
+        scale = (scale, scale, scale)
     if scale is not None:
         ob.scale = scale
     if ink_width:
@@ -357,16 +380,62 @@ def _property(owner, name):
     return owner, name
 
 
+def _split_path(path):
+    """'modifiers["A.1"].width' -> ('modifiers["A.1"]', 'width'): at the last dot outside []."""
+    depth = 0
+    for i in range(len(path) - 1, -1, -1):
+        depth += {"]": 1, "[": -1}.get(path[i], 0)
+        if path[i] == "." and depth == 0:
+            return path[:i], path[i + 1:]
+    return "", path
+
+
+# Names of add() that key() takes too, and whether the values are degrees.
+_KEY_ALIASES = {"loc": ("location", False), "rot": ("rotation_euler", True)}
+
+
+def _key_target(ob, path):
+    """(owner, name, index, degrees) of a path of key(): "location", "data.energy",
+    "location[2]", "location_z" or ("location", 2). Index -1 is the whole array."""
+    index = -1
+    if isinstance(path, tuple):
+        path, index = path
+    match = re.fullmatch(r"(.+)\[(\d+)\]", path) or re.fullmatch(r"(.+)\.([xyzw])", path)
+    if match:
+        path, number = match.groups()
+        index = int(number) if number.isdigit() else "xyzw".index(number)
+    head, name = _split_path(path)
+    # Blender reads names in double quotes only: modifiers['Bevel'] -> modifiers["Bevel"].
+    head = re.sub(r"\['([^'\]]*)'\]", r'["\1"]', head)
+    owner = ob
+    if head:
+        try:
+            owner = ob.path_resolve(head)
+        except ValueError:
+            raise ValueError("no {!r} in {:s}".format(head, ob.name)) from None
+
+    def resolve(name):
+        name, degrees = _KEY_ALIASES.get(name, (name, False))
+        return (*_property(owner, name), degrees)
+    found = resolve(name)
+    # One axis: location_z, rot_x, scale_y; unless that is the name of a property (shift_x).
+    axis = re.fullmatch(r"(\w+)_([xyzw])", name)
+    if index < 0 and axis and not hasattr(found[0], found[1]):
+        index = "xyzw".index(axis.group(2))
+        found = resolve(axis.group(1))
+    return found[0], found[1], index, found[2]
+
+
 # Easing of the interpolation, for the names that are not one of Blender.
 _EASE = {"EASE_IN": ("SINE", 'EASE_IN'), "EASE_OUT": ("SINE", 'EASE_OUT')}
 
 
-def _interpolate(owner, name, frame, interp):
+def _interpolate(owner, name, index, frame, interp):
     """Set the interpolation of the keys at that frame, from them to the next key."""
     kind, easing = _EASE.get(interp, (interp, 'AUTO'))
     path = owner.path_from_id(name)
     for curve in _fcurves(owner.id_data):
-        if curve.data_path != path:
+        if curve.data_path != path or index >= 0 and curve.array_index != index:
             continue
         # Keys are sorted by frame and mostly made in order: from the end it is a short way.
         for point in reversed(curve.keyframe_points):
@@ -387,22 +456,28 @@ def key(ob, frame, *paths, interp="LINEAR", **values):
     if interp not in kinds and interp not in _EASE:
         raise ValueError("no interp {!r}, use LINEAR, BEZIER, EASE_IN, EASE_OUT, CONSTANT, "
                          "BOUNCE ...".format(interp))
-    targets = [_property(ob, path) for path in paths]
+    targets = [_key_target(ob, path)[:3] for path in paths]
     for path, value in values.items():
-        owner, name = _property(ob, path)
+        owner, name, index, degrees = _key_target(ob, path)
+        if degrees:
+            value = math.radians(value) if index >= 0 else _radians(value)
         current = getattr(owner, name)
-        if isinstance(value, str) and not isinstance(current, str):
+        if isinstance(value, str) and not isinstance(current, str) and index < 0:
             # A color, for a property of 3 values (light) or 4 (node input).
             value = (*col(value), 1.0)[:len(current)]
-        setattr(owner, name, value)
-        targets.append((owner, name))
-    for owner, name in targets:
-        owner.keyframe_insert(name, frame=frame)
-        _interpolate(owner, name, frame, interp)
+        if index >= 0:
+            current[index] = value
+        else:
+            setattr(owner, name, value)
+        targets.append((owner, name, index))
+    for owner, name, index in targets:
+        owner.keyframe_insert(name, index=index, frame=frame)
+        _interpolate(owner, name, index, frame, interp)
     return ob
 
 
 def light(kind, name, energy, loc=(0, 0, 0), rot=(0, 0, 0), color=None, target=None, **data):
+    _object_mode()
     bpy.ops.object.light_add(type=kind.upper(), location=loc, rotation=_radians(rot))
     ob = _replace(name, bpy.context.active_object)
     ob.data.energy = energy
@@ -410,7 +485,7 @@ def light(kind, name, energy, loc=(0, 0, 0), rot=(0, 0, 0), color=None, target=N
         ob.data.color = col(color)
     if target is not None:
         # A light shines along its -Z axis.
-        direction = Vector(target) - Vector(loc)
+        direction = _aim_point(target) - Vector(loc)
         ob.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
     for path, value in data.items():
         setattr(ob.data, path, value)
@@ -421,7 +496,14 @@ def world(color, strength=1.0):
     scene = bpy.context.scene
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
-    background = next(n for n in _nodes(scene.world).nodes if n.type == 'BACKGROUND')
+    tree = _nodes(scene.world)
+    background = next((n for n in tree.nodes if n.type == 'BACKGROUND'), None)
+    if background is None:
+        # A tree the agent emptied or built without one: a background at the world output.
+        background = tree.nodes.new("ShaderNodeBackground")
+        out = next((n for n in tree.nodes if n.type == 'OUTPUT_WORLD' and n.is_active_output),
+                   None) or tree.nodes.new("ShaderNodeOutputWorld")
+        tree.links.new(background.outputs[0], out.inputs["Surface"])
     background.inputs["Color"].default_value = (*col(color), 1)
     background.inputs["Strength"].default_value = strength
     # The background of Workbench (look --fast).
@@ -444,6 +526,12 @@ def _purge():
         bpy.data.batch_remove(unused)
 
 
+def _set_fps(render, fps):
+    """A frame rate such as 24 or 29.97: Blender keeps it as fps / fps_base."""
+    render.fps = max(1, round(fps))
+    render.fps_base = render.fps / fps
+
+
 def clear(frames=1, fps=24):
     _remove(list(bpy.data.objects))
     _purge()
@@ -451,17 +539,20 @@ def clear(frames=1, fps=24):
     scene.timeline_markers.clear()
     scene.frame_start = 1
     scene.frame_end = frames
-    scene.render.fps = fps
+    _set_fps(scene.render, fps)
     # Straight moves between keyframes unless the agent asks for something else, also for the
     # keyframe operators.
     bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
 
 
 def camera(loc, target, lens=35, ortho=None, name="Camera"):
+    # Before the old target goes, which may be the object given.
+    point = _aim_point(target)
+    _object_mode()
     aim = bpy.data.objects.new(name + " Target", None)
     bpy.context.collection.objects.link(aim)
     aim = _replace(name + " Target", aim)
-    aim.location = target
+    aim.location = point
     bpy.ops.object.camera_add(location=loc)
     cam = _replace(name, bpy.context.active_object)
     cam.data.lens = lens
@@ -491,12 +582,14 @@ def delete(pattern):
     """Remove the objects whose names match the pattern (* ? [ ] work), or the objects given,
     and their data that no object uses now. Returns how many objects were removed."""
     import fnmatch
-    if isinstance(pattern, str):
-        objects = [ob for ob in bpy.data.objects if fnmatch.fnmatchcase(ob.name, pattern)]
-    elif isinstance(pattern, bpy.types.Object):
-        objects = [pattern]
-    else:
-        objects = list(pattern)
+    objects = []
+    # A list may hold names and patterns too.
+    for item in [pattern] if isinstance(pattern, (str, bpy.types.Object)) else pattern:
+        if isinstance(item, str):
+            objects += [ob for ob in bpy.data.objects if fnmatch.fnmatchcase(ob.name, item)]
+        else:
+            objects.append(item)
+    objects = list(dict.fromkeys(objects))
     _remove(objects)
     return len(objects)
 
@@ -564,11 +657,14 @@ def ring(ob, count, radius, center=(0, 0), face=True):
 def modifier(ob, kind, name=None, **settings):
     """Add a modifier and set its settings. The one of that name is set again instead, so that
     running a step again does not stack a second one."""
-    kind = kind.upper()
+    kind = kind.upper().replace(" ", "_")
     kinds = bpy.types.Modifier.bl_rna.properties["type"].enum_items
+    # The names Blender shows work too: "Subdivision Surface" is SUBSURF, "Geometry Nodes" NODES.
+    shown = {item.name.upper().replace(" ", "_"): item.identifier for item in kinds}
+    kind = kind if kind in kinds else shown.get(kind, kind)
     if kind not in kinds:
         import difflib
-        close = difflib.get_close_matches(kind, kinds.keys(), 3)
+        close = difflib.get_close_matches(kind, list(dict.fromkeys([*kinds.keys(), *shown])), 3)
         raise ValueError("no modifier kind {!r}{:s}".format(
             kind, ", close: " + " ".join(close) if close else ""))
     name = name or kinds[kind].name
@@ -621,9 +717,16 @@ def frame(objects=None, cam=None, margin=0.1):
         raise ValueError("margin is a share of the picture, 0 to 0.5")
     scene = bpy.context.scene
     cam = cam or scene.camera
+    if cam is None or cam.type != 'CAMERA':
+        raise RuntimeError("no camera: make one with camera(...)" if cam is None else
+                           "{:s} is no camera".format(cam.name))
     depsgraph = bpy.context.evaluated_depsgraph_get()
     if objects is None:
         objects = _subjects(scene, depsgraph)
+    # One object or names do too.
+    if isinstance(objects, (str, bpy.types.Object)):
+        objects = [objects]
+    objects = [bpy.data.objects[o] if isinstance(o, str) else o for o in objects]
     # The orientation that the constraints give, in view coordinates: the camera looks along -Z.
     view = cam.evaluated_get(depsgraph).matrix_world.normalized()
     to_view = view.inverted()
@@ -666,35 +769,40 @@ def frame(objects=None, cam=None, margin=0.1):
 def _engine(scene, engine, samples):
     """Set the render engine: EEVEE, CYCLES or WORKBENCH (BLENDER_EEVEE and the like work too)."""
     name = engine.upper().replace("BLENDER_", "").replace("_NEXT", "")
-    if name == "EEVEE":
-        engines = [e.identifier for e in
-                   bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
-        scene.render.engine = 'BLENDER_EEVEE' if 'BLENDER_EEVEE' in engines else \
-            'BLENDER_EEVEE_NEXT'
-    elif name == "CYCLES":
-        try:
-            scene.render.engine = 'CYCLES'
-        except TypeError:
-            raise RuntimeError("this Blender has no Cycles") from None
+    # The engines are tried by name. The list of the property is no help: Blender fills it by a
+    # function that bl_rna does not call, it names EEVEE alone in Blender 5.
+    names = {"EEVEE": ('BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT'), "CYCLES": ('CYCLES',),
+             "WORKBENCH": ('BLENDER_WORKBENCH',)}
+    if name not in names:
+        raise ValueError("no engine {!r}, use EEVEE, CYCLES or WORKBENCH".format(engine))
+    for identifier in names[name]:
+        # BLENDER_EEVEE_NEXT in Blender 4.2 to 4.5, BLENDER_EEVEE before and after.
+        with contextlib.suppress(TypeError):
+            scene.render.engine = identifier
+            break
+    else:
+        raise RuntimeError("this Blender has no " + name.title())
+    if name == "CYCLES":
         # A GPU can not be counted on in a headless Blender.
         scene.cycles.device = 'CPU'
         scene.cycles.samples = samples
         import _cycles
         scene.cycles.use_denoising = bool(getattr(_cycles, "with_openimagedenoise", False))
-    elif name == "WORKBENCH":
-        scene.render.engine = 'BLENDER_WORKBENCH'
-    else:
-        raise ValueError("no engine {!r}, use EEVEE, CYCLES or WORKBENCH".format(engine))
 
 
 def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EEVEE"):
     scene = bpy.context.scene
     _engine(scene, engine, samples)
-    scene.render.resolution_x = width
-    scene.render.resolution_y = height
+    # Even: H.264 takes no odd width or height, and the frames are rendered before the video.
+    scene.render.resolution_x = 2 * math.ceil(width / 2)
+    scene.render.resolution_y = 2 * math.ceil(height / 2)
     scene.render.resolution_percentage = 100
-    scene.render.fps = fps
-    scene.render.image_settings.file_format = 'PNG'
+    _set_fps(scene.render, fps)
+    image = scene.render.image_settings
+    if hasattr(image, "media_type"):
+        # Blender 5: a video output knows no PNG, the type comes first.
+        image.media_type = 'IMAGE'
+    image.file_format = 'PNG'
     scene.eevee.taa_render_samples = samples
     if flat_colors:
         # No tone mapping, so the colors on screen are the colors that were chosen.
@@ -751,9 +859,25 @@ def _kind(ob):
     return ob.type.lower()
 
 
+def _lowest_z(ob):
+    """The lowest z in the world of the object as it renders (with its modifiers): what stands
+    on the ground has 0 there."""
+    import numpy as np
+    shown = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    matrix = np.array(shown.matrix_world)
+    if shown.type == 'MESH' and len(shown.data.vertices):
+        points = np.empty(len(shown.data.vertices) * 3, dtype=np.float64)
+        shown.data.vertices.foreach_get("co", points)
+        points = points.reshape(-1, 3)
+    else:
+        points = np.array([tuple(corner) for corner in shown.bound_box])
+    return float((points @ matrix[2, :3] + matrix[2, 3]).min())
+
+
 def _facts(ob):
-    """One to three lines about the object, what has its default value is left out."""
-    head = "{:s}: {:s} at {:s}".format(ob.name, _kind(ob), _vec(ob.location))
+    """One to three lines about the object, what has its default value is left out. Where it is
+    is said in the world, also for a child."""
+    head = "{:s}: {:s} at {:s}".format(ob.name, _kind(ob), _vec(ob.matrix_world.translation))
     if len(ob.rotation_mode) == 3:
         rotation = ob.rotation_euler
     else:
@@ -764,7 +888,7 @@ def _facts(ob):
     if any(abs(s - 1) > 1e-5 for s in ob.scale):
         head += " scale " + _vec(ob.scale)
     if ob.type in _GEOMETRY_TYPES and any(ob.dimensions):
-        head += " size " + _vec(ob.dimensions)
+        head += " size " + _vec(ob.dimensions) + " bottom z " + _num(_lowest_z(ob))
     if ob.parent:
         head += ", parent " + ob.parent.name
     details = []
@@ -858,8 +982,11 @@ def aif_save_image(pixels, path, quality=85):
 
 
 def _shrink(pixels, width):
-    """Nearest-neighbor resize to the given width, good enough for a preview."""
+    """Nearest-neighbor resize to the given width, good enough for a preview. Never wider: the
+    pixels would only repeat, and cost the agent more tokens to read than the picture is worth."""
     import numpy as np
+    if width >= pixels.shape[1]:
+        return pixels
     height_new = max(1, round(pixels.shape[0] * width / pixels.shape[1]))
     rows = (np.arange(height_new) * pixels.shape[0] / height_new).astype(int)
     cols = (np.arange(width) * pixels.shape[1] / width).astype(int)
@@ -920,8 +1047,27 @@ def _changed(changes):
             setattr(owner, name, value)
 
 
+@contextlib.contextmanager
+def _png(image):
+    """PNG files for a while, whatever the scene writes otherwise: the commands that read the
+    frames (look, video, sheet, check) read PNG only."""
+    before = [(name, getattr(image, name)) for name in (
+        "media_type", "file_format", "color_mode", "color_depth") if hasattr(image, name)]
+    try:
+        if hasattr(image, "media_type"):
+            image.media_type = 'IMAGE'
+        image.file_format = 'PNG'
+        yield
+    finally:
+        # In this order: a file format exists for its media type only.
+        for name, value in before:
+            with contextlib.suppress(TypeError):
+                setattr(image, name, value)
+
+
 def aif_look(path, width=480, frame=None, fast=False):
-    """Render one frame small, `fast` with Workbench. Returns [width, height] of the picture."""
+    """Render one frame small, `fast` with Workbench. Returns [width, height] of the picture,
+    which is never wider than the render."""
     import tempfile
     scene = bpy.context.scene
     render = scene.render
@@ -932,45 +1078,84 @@ def aif_look(path, width=480, frame=None, fast=False):
     with tempfile.TemporaryDirectory() as directory:
         png = os.path.join(directory, "look.png")
         try:
-            with _changed(changes + (_fast_settings(scene) if fast else [])):
+            with _changed(changes + (_fast_settings(scene) if fast else [])), \
+                    _png(render.image_settings):
                 aif_render_frame(frame_before if frame is None else frame, png)
         finally:
             scene.frame_set(frame_before)
         return aif_save_image(_shrink(aif_pixels(png)[:, :, :3], width), path)
 
 
+_FRAME_FILE = re.compile(r"(-?\d+)\.png", re.IGNORECASE)
+
+
+def _frames_of_scene(directory):
+    """The files of the frames of the scene in the directory, as `render` names them (0001.png),
+    in the order of their numbers. Other pictures, and frames past the end that an earlier,
+    longer render left, are not part of the animation."""
+    scene = bpy.context.scene
+    first, last = scene.frame_start, scene.frame_end
+    numbered = {}
+    for name in os.listdir(directory):
+        match = _FRAME_FILE.fullmatch(name)
+        if match and first <= int(match.group(1)) <= last:
+            numbered[int(match.group(1))] = name
+    if not numbered:
+        raise RuntimeError("No frames {:d}-{:d} in {:s}".format(first, last, directory))
+    return [numbered[number] for number in sorted(numbered)]
+
+
+def _picture_size(path):
+    """(width, height) of a picture, from the head of a PNG file without loading it."""
+    with open(path, "rb") as fh:
+        head = fh.read(24)
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+    image = bpy.data.images.load(path, check_existing=False)
+    try:
+        return tuple(image.size)
+    finally:
+        bpy.data.images.remove(image)
+
+
 def aif_sheet(directory, path, count=8, columns=4, width=320):
     """Several frames of an animation in one small picture. Returns [width, height]."""
     import numpy as np
-    names = sorted(n for n in os.listdir(directory) if n.endswith(".png"))
-    if not names:
-        raise RuntimeError("No frames in " + directory)
-    count = min(count, len(names))
+    names = _frames_of_scene(directory)
+    count = max(1, min(count, len(names)))
+    columns = max(1, min(columns, count))
     picks = [names[round(i * (len(names) - 1) / max(1, count - 1))] for i in range(count)]
-    cells = [_shrink(aif_pixels(os.path.join(directory, n))[:, :, :3], width) for n in picks]
-    height = cells[0].shape[0]
+    paths = [os.path.join(directory, name) for name in picks]
+    # No wider than the frames, and all as wide as the narrowest of them.
+    width = min([width] + [_picture_size(p)[0] for p in paths])
+    cells = [_shrink(aif_pixels(p)[:, :, :3], width) for p in paths]
+    height = max(cell.shape[0] for cell in cells)
     rows = math.ceil(count / columns)
     sheet = np.zeros((rows * height, columns * width, 3), dtype=np.float32)
     for i, cell in enumerate(cells):
         y, x = (i // columns) * height, (i % columns) * width
-        sheet[y:y + height, x:x + width] = cell[:height]
+        sheet[y:y + cell.shape[0], x:x + width] = cell
     return aif_save_image(sheet, path)
 
 
 def aif_encode(directory, video, fps=None):
-    """Cut the frames into an H.264 video inside Blender. Needs a Blender with FFmpeg."""
+    """Cut the frames into an H.264 video inside Blender, in the size of the frames. Needs a
+    Blender with FFmpeg."""
     if not bpy.app.build_options.codec_ffmpeg:
         raise RuntimeError("This Blender was built without FFmpeg")
     source = bpy.context.scene
-    names = sorted(n for n in os.listdir(directory) if n.endswith(".png"))
-    if not names:
-        raise RuntimeError("No frames in " + directory)
+    names = _frames_of_scene(directory)
+    width, height = _picture_size(os.path.join(directory, names[0]))
+    if width % 2 or height % 2:
+        # H.264 takes no odd size. Said here with the way out, before a scene is made for it.
+        raise RuntimeError("frames are {:d}x{:d}, a video needs an even width and height: "
+                           "render_setup() rounds them".format(width, height))
     scene = bpy.data.scenes.new("Edit")
     try:
-        scene.render.resolution_x = source.render.resolution_x
-        scene.render.resolution_y = source.render.resolution_y
+        scene.render.resolution_x = width
+        scene.render.resolution_y = height
         scene.render.resolution_percentage = 100
-        scene.render.fps = fps or source.render.fps
+        _set_fps(scene.render, fps or source.render.fps / source.render.fps_base)
         scene.frame_start = 1
         scene.frame_end = len(names)
         scene.view_settings.view_transform = 'Standard'
@@ -995,22 +1180,9 @@ def aif_encode(directory, video, fps=None):
 # -----------------------------------------------------------------------------
 # For the commands render, preview and scene of client.py
 
-@contextlib.contextmanager
-def _png(image):
-    """PNG files for a while, whatever the scene writes otherwise: the commands that read the
-    frames (video, sheet, check) read PNG only."""
-    before = [(name, getattr(image, name)) for name in (
-        "media_type", "file_format", "color_mode", "color_depth") if hasattr(image, name)]
-    try:
-        if hasattr(image, "media_type"):
-            image.media_type = 'IMAGE'
-        image.file_format = 'PNG'
-        yield
-    finally:
-        # In this order: a file format exists for its media type only.
-        for name, value in before:
-            with contextlib.suppress(TypeError):
-                setattr(image, name, value)
+def _cancelled():
+    """True when the agent's client has gone and a long loop should stop early."""
+    return False  # CANCEL HOOK: return the server's cancel check here once server.py has one.
 
 
 def _render_frames(frames, path):
@@ -1021,7 +1193,10 @@ def _render_frames(frames, path):
     try:
         with _changed([(scene.render, "filepath", scene.render.filepath)]), \
                 _png(scene.render.image_settings):
-            for frame in frames:
+            for done, frame in enumerate(frames):
+                if _cancelled():
+                    raise RuntimeError("cancelled after {:d} of {:d} frames".format(
+                        done, len(frames)))
                 aif_render_frame(frame, path(frame))
     finally:
         scene.frame_set(frame_before)
@@ -1056,8 +1231,9 @@ def aif_preview(path, count=8, columns=4, width=240):
         1, min(100, math.ceil(100 * width / render.resolution_x))))]
     with tempfile.TemporaryDirectory() as directory:
         with _changed(changes + _fast_settings(scene)):
+            # Named like the frames of `render`, which is what aif_sheet() takes.
             _render_frames(frames, lambda frame: os.path.join(
-                directory, "{:06d}.png".format(frame - first)))
+                directory, "{:04d}.png".format(frame)))
         return aif_sheet(directory, path, len(frames), min(columns, len(frames)), width)
 
 
@@ -1094,7 +1270,8 @@ def aif_summary(limit=25):
         groups.setdefault(ob.name.split(".")[0], []).append(ob)
     for name, obs in list(groups.items())[:limit]:
         ob = obs[0]
-        text = "{:s} {:s} at {:s}".format(name, ob.type.lower(), _vec(ob.location))
+        # In the world: the location of a child is relative to its parent.
+        text = "{:s} {:s} at {:s}".format(name, ob.type.lower(), _vec(ob.matrix_world.translation))
         if len(obs) > 1:
             text = "{:s} x{:d}, first {:s}".format(name, len(obs), text[len(name) + 1:])
         keys = _key_range(ob, ob.data)
