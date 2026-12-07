@@ -756,6 +756,7 @@ def serve():
     print("AI-first: channel on 127.0.0.1:{:d}, session file {:s}".format(
         state.port, state.session_path,
     ), flush=True)
+    _noui()
     job = None
     try:
         while not state.quit:
@@ -781,6 +782,24 @@ def serve():
         atexit.unregister(_atexit)
         _server_stop(state)
         _state = None
+
+
+def _noui():
+    """
+    Remove Blender's user interface, nobody sees it here (noui.py, next to this file).
+    """
+    import os
+    import sys
+
+    try:
+        directory = os.path.dirname(os.path.abspath(__file__))
+        if directory not in sys.path:
+            sys.path.append(directory)
+        import noui
+        noui.strip()
+    except Exception as ex:
+        # The channel works with the interface too.
+        print("AI-first: the user interface stays:", ex, flush=True)
 
 
 if __name__ == "__main__":
