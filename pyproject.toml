@@ -1,0 +1,30 @@
+# pip install .          the tool; Blender itself comes from elsewhere (start --blender PATH)
+# pip install ".[bpy]"   with Blender as the bpy module, FFmpeg included (Python 3.13)
+# Then: blender-ai-first init DIR, and in DIR: python3 client.py start
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blender-ai-first"
+version = "0.22.0"
+description = "A headless Blender for AI agents: one command a step, short answers, checks"
+readme = "README.md"
+license = {text = "GPL-2.0-or-later"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+bpy = ["bpy>=5.2"]
+
+[project.scripts]
+blender-ai-first = "blender_ai_first.clientlib:main"
+
+[tool.setuptools]
+# The files of this folder are the package: server.py, kit.py and qc.py are loaded into Blender
+# by their path next to clientlib.py, so they stay side by side.
+package-dir = {"blender_ai_first" = "."}
+packages = ["blender_ai_first"]
+
+[tool.setuptools.package-data]
+blender_ai_first = ["CLAUDE.md", ".claude/settings.json"]

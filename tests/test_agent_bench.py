@@ -84,6 +84,8 @@ def rows_of(stdout):
 
 
 def show(code, stdout, stderr):
+    # repr: the lines of the inner bench stay on one line, run_all counts lines that start
+    # with FAIL.
     return "exit {}, out {!r}, err {!r}".format(code, stdout[-700:], stderr[-300:])
 
 
@@ -185,7 +187,8 @@ def main():
               written["summary"].get("model") == "sonnet" and len(written.get("rows", [])) == 1,
               str(written.get("summary")))
         check("a line says the success rate in words",
-              "sonnet: 1 of 1 briefs done (100%), median 3610 tokens (610 fresh)" in result[1], result[1][-300:])
+              "sonnet: 1 of 1 briefs done (100%), median 3610 tokens (610 fresh)" in result[1],
+              repr(result[1][-300:]))
 
         result = bench(blender, fake, log, "nothing", "--briefs", "night", "--runs", "2")
         data = rows_of(result[1]) or {"rows": [], "summary": {}}
@@ -198,7 +201,7 @@ def main():
                                                                  "640x360"),
               data["rows"][0]["why"] if data["rows"] else "")
         check("the table shows the reason under the run",
-              "    not proven: out/night.png" in result[1], result[1][-400:])
+              "    not proven: out/night.png" in result[1], repr(result[1][-400:]))
 
         result = bench(blender, fake, log, "error", "--briefs", "night")
         data = rows_of(result[1]) or {"rows": [{}]}

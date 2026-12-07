@@ -1,0 +1,127 @@
+"""The package: pip install blender-ai-first[bpy] gives the tool and Blender as the bpy module
+(FFmpeg inside). Builds the wheel, installs it into a new venv (without bpy: the Blender of the
+tests drives), and works the way an agent does: init a folder, help, start, run, look, stop.
+init from this folder works too, and start finds a bpy in its own Python.
+
+    python3 tests/test_package.py /path/to/blender       # or a Python with the bpy module
+
+The Docker image (Dockerfile) is built and tried by hand: docker build -t blender-ai-first .
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from harness import ROOT, blender_path, check, finish  # noqa: E402
+
+CLIENT = os.path.join(ROOT, "client.py")
+
+
+def run(argv, cwd=None, environ=None, timeout=300):
+    done = subprocess.run(argv, cwd=cwd, env=environ, capture_output=True, text=True,
+                          timeout=timeout)
+    return done.returncode, done.stdout + done.stderr
+
+
+def test_wheel(base, blender):
+    wheels = os.path.join(base, "wheels")
+    # Built from a copy: setuptools leaves build/ and an .egg-info in the folder it builds.
+    source = os.path.join(base, "source")
+    shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(
+        ".git", "out", "tests", "build", "*.egg-info", "__pycache__", "worktrees"))
+    # pip gets setuptools for the build; without a package index, the one installed is tried.
+    for isolation in ([], ["--no-build-isolation"]):
+        code, text = run([sys.executable, "-m", "pip", "wheel", source, "--no-deps", "-w",
+                          wheels, "-q"] + isolation, timeout=600)
+        if code == 0:
+            break
+    built = [name for name in os.listdir(wheels)] if os.path.isdir(wheels) else []
+    if not check("the wheel builds", code == 0 and len(built) == 1, text[-500:]):
+        return
+    wheel = os.path.join(wheels, built[0])
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+        entry = [archive.read(n).decode() for n in names if n.endswith("entry_points.txt")]
+    package = {"blender_ai_first/" + n for n in ("clientlib.py", "server.py", "kit.py", "qc.py",
+                                                 "noui.py", "CLAUDE.md",
+                                                 ".claude/settings.json")}
+    check("it holds the code side by side, CLAUDE.md and the settings, no tests",
+          package <= names and not any("/tests/" in n or n.startswith("tests/") for n in names),
+          " ".join(sorted(names))[:600])
+    check("and the command blender-ai-first", entry and
+          "blender-ai-first = blender_ai_first.clientlib:main" in entry[0], str(entry))
+    venv = os.path.join(base, "venv")
+    code, text = run([sys.executable, "-m", "venv", venv])
+    python = os.path.join(venv, "bin", "python")
+    code, text = run([python, "-m", "pip", "install", "-q", "--no-deps", wheel])
+    if not check("it installs into a new venv", code == 0, text[-400:]):
+        return
+    work = os.path.join(base, "agent")
+    command = os.path.join(venv, "bin", "blender-ai-first")
+    code, text = run([command, "init", work])
+    with open(os.path.join(work, "client.py"), encoding="utf-8") as fh:
+        launcher = fh.read()
+    check("blender-ai-first init DIR: client.py of the package, CLAUDE.md, the settings",
+          code == 0 and "from blender_ai_first import clientlib" in launcher and
+          os.path.isfile(os.path.join(work, "CLAUDE.md")) and
+          os.path.isfile(os.path.join(work, ".claude", "settings.json")), text)
+    session = os.path.join(base, "session")
+    os.makedirs(session, mode=0o700)
+    environ = dict(os.environ, BLENDER_AI_FIRST_DIR=session, BLENDER_AI_FIRST_PORT="0")
+    steps = [["help"], ["start", "--blender", blender],
+             ["run", "-c", "clear(1); add('cube', '#c0392b', 'Box'); "
+                           "camera((4, -6, 3), (0, 0, 0)); light('SUN', 'Sun', 3)"],
+             ["look", "out/a.jpg", "--fast"], ["check"], ["stop"]]
+    answers = [run([python, "client.py"] + step, cwd=work, environ=environ) for step in steps]
+    check("in it, the installed client works as the agent uses it: help, start, run, look, "
+          "check, stop", all(code == 0 for code, _t in answers) and
+          answers[3][1].startswith("out/a.jpg 480x270"), str(answers)[-700:])
+
+
+def test_here(base):
+    work = os.path.join(base, "here")
+    environ = dict(os.environ, BLENDER_AI_FIRST_DIR=os.path.join(base, "nowhere"))
+    code, text = run([sys.executable, CLIENT, "init", work], environ=environ)
+    with open(os.path.join(work, "client.py"), encoding="utf-8") as fh:
+        launcher = fh.read()
+    check("init from this folder: a client.py that loads the code from here",
+          code == 0 and "sys.path.insert(0, {!r})".format(ROOT) in launcher, text)
+    code, text = run([sys.executable, "client.py", "recipe"], cwd=work, environ=environ)
+    check("and it runs: recipe, without a Blender", code == 0 and text.startswith("Recipes"),
+          text[:200])
+    code, text = run([sys.executable, CLIENT, "init", work], environ=environ)
+    check("init does not replace what is there, --force does",
+          code == 1 and text == "There already: client.py CLAUDE.md .claude/settings.json; "
+          "init --force replaces them\n" and
+          run([sys.executable, CLIENT, "init", work, "--force"], environ=environ)[0] == 0, text)
+    code, text = run([sys.executable, CLIENT, "init", ROOT], environ=environ)
+    check("init of the folder of the code says it has them", code == 1 and
+          "is the folder of the code" in text, text)
+
+
+def test_find(blender):
+    code, text = run([blender, "-c", "import sys; sys.path.insert(0, {!r}); import clientlib; "
+                      "import os; os.environ.pop('BLENDER_AI_FIRST_BLENDER', None); "
+                      "clientlib.install_patterns = lambda *a: []; "
+                      "os.environ['PATH'] = ''; print(clientlib.find_blender())".format(ROOT)])
+    if os.path.basename(blender).startswith("python"):
+        check("start without --blender takes the bpy module of its own Python",
+              code == 0 and "({!r}, None)".format(blender) in text or
+              "('{}', None)".format(os.path.realpath(blender)) in text, text)
+
+
+def main():
+    blender = os.path.abspath(blender_path())
+    with tempfile.TemporaryDirectory() as base:
+        test_here(base)
+        test_find(blender)
+        test_wheel(base, blender)
+    return finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

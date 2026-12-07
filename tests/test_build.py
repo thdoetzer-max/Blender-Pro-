@@ -160,7 +160,8 @@ def test_build():
     code, text = cli("build", "scene.json")
     jay = get('result = [o.name for o in bpy.data.objects if o.type == "MESH"]')
     check("a JSON file is a scene file too", code == 0 and jay == ["Jay"], text + str(jay))
-    write("more.yaml", "objects:\n  - {add: sphere, name: Extra, mat: '#ffffff', loc: [3, 0, 1]}\n")
+    write("more.yaml",
+          "objects:\n  - {add: sphere, name: Extra, mat: '#ffffff', loc: [3, 0, 1]}\n")
     code, text = cli("build", "more.yaml", "--add")
     both = get('result = sorted(o.name for o in bpy.data.objects if o.type == "MESH")')
     check("--add builds into the scene as it is", code == 0 and both == ["Extra", "Jay"],

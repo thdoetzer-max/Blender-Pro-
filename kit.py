@@ -283,6 +283,8 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   build_scene(spec)   build as a helper: spec a dict as in the file; returns the code it ran
   recipe [NAME] [--to FILE]   tested code to start a common scene from: turntable drop wave
       night product title cloth path; prints it and the commands after it; --to: writes it
+  init [DIR] [--force]   a folder for an agent (.): client.py, CLAUDE.md, .claude/settings.json;
+      also as blender-ai-first init after pip install blender-ai-first[bpy]
 ## recovery: go back, stopped steps, crashes
   checkpoint [NAME]   keep the scene as it is now; no NAME: list them
   restore NAME   back to a checkpoint, your variables follow; old:NAME: of a crashed Blender

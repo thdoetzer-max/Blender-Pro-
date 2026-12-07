@@ -3,7 +3,8 @@
     python3 tests/run_all.py [BLENDER]      # BLENDER as for the single tests, or $AIF_BLENDER
 
 A test file is one line in the summary: its checks, how many failed, how long it took.
-The exit code is 1 when anything failed.
+The exit code is 1 when anything failed. In GitHub Actions a failed file is an annotation of the
+run too, with its failed checks or the end of its output: readable without the log.
 """
 import os
 import re
@@ -18,10 +19,19 @@ TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py
          "test_compositing.py", "test_critique.py", "test_doctor.py", "test_help.py",
          "test_helpers.py", "test_hints.py", "test_jobs.py", "test_kit.py",
          "test_kit_fixes.py", "test_light_camera.py", "test_modelling.py", "test_noui.py",
-         "test_output.py", "test_parallel.py", "test_physics.py", "test_qc.py",
-         "test_qc_fixes.py", "test_qc_more.py", "test_recipes.py", "test_rigging.py",
-         "test_roadmap.py", "test_shapes.py", "test_speed.py", "test_textures.py",
-         "test_tokens.py", "test_undo.py", "test_verify.py", "test_visual.py", "test_e2e.py"]
+         "test_output.py", "test_package.py", "test_parallel.py", "test_physics.py",
+         "test_qc.py", "test_qc_fixes.py", "test_qc_more.py", "test_recipes.py",
+         "test_rigging.py", "test_roadmap.py", "test_shapes.py", "test_speed.py",
+         "test_textures.py", "test_tokens.py", "test_undo.py", "test_verify.py",
+         "test_visual.py", "test_e2e.py"]
+
+
+def annotate(name, lines):
+    """A GitHub Actions error annotation: one per file, its lines as the message."""
+    text = "\n".join(line[:300] for line in lines[:15])[:3000]
+    for plain, escaped in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A")):
+        text = text.replace(plain, escaped)
+    print("::error title={:s}::{:s}".format(name, text), flush=True)
 
 
 def main():
@@ -33,7 +43,10 @@ def main():
         if not os.path.exists(path):
             continue
         start = time.monotonic()
-        process = subprocess.run([sys.executable, path, *args], capture_output=True, text=True)
+        # UTF-8 both ways, also where the locale is another (Windows: cp1252).
+        process = subprocess.run([sys.executable, path, *args], capture_output=True,
+                                 encoding="utf-8", errors="replace",
+                                 env=dict(os.environ, PYTHONIOENCODING="utf-8"))
         seconds = time.monotonic() - start
         out = process.stdout + process.stderr
         passed = len(re.findall(r"^ok    ", out, re.M))
@@ -47,6 +60,8 @@ def main():
             failed = True
             status = "FAILED, exit {:d}".format(process.returncode)
             print(out[-3000:])
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                annotate(name, fails or out.strip().splitlines()[-12:])
         rows.append((name, passed, len(fails), seconds, status))
         print("{:<18s} {:3d} ok {:2d} failed {:6.1f} s  {:s}".format(
             name, passed, len(fails), seconds, status), flush=True)

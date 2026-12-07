@@ -3,3 +3,5 @@ __pycache__/
 out/
 .claude/worktrees/
 tests/refs/failed/
+build/
+*.egg-info/

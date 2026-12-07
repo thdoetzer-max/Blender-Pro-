@@ -6,13 +6,17 @@ at once, each on files no other agent of the wave touches. Each improvement has 
 `tests/` that fails without it; the lead merges, reviews and pushes. Nothing for people at a screen: only what
 an agent needs to do Blender work alone, with few tokens.
 
-Done: all waves, 1 to 20. 1 AI only (patch, window, overlay, labels, demo gone) · 2 headless
+Done: all waves, 1 to 22. 1 AI only (patch, window, overlay, labels, demo gone) · 2 headless
 server, start/stop, sessions, checkpoints, timeout, frame, inspect, look --fast,
 server/client/kit/qc rounds · 4 Blender's own GUI layer stripped at startup · 3 and 5 to 20 as
 in the table. Tested with the bpy module of Blender 5.3 and 5.2: `tests/run_all.py` green on
 both. Not tested: Blender 4.x (`doctor` warns for a version the tests did not run on), Windows
 and macOS (their paths are, by tests that make them up on Linux). Wave 20 measured: five scene
 briefs (`tests/test_bench.py`) done by a scripted agent at 500 to 1100 tokens and 1 to 20 s each.
+Wave 22 measured with real agents (`tests/agent_bench.py`, Claude Code `claude -p`, proofs on
+what they delivered): Haiku 10 of 10 runs of five briefs (median 19k fresh tokens, 0.09 USD
+all), Sonnet 8 of 8 briefs, three of them without a recipe (median 15k fresh, 1.00 USD all).
+Still open: Windows and macOS CI with a real Blender, Blender 4.2 to 4.5, items 11 to 200.
 
 | Wave | Area | Items (each with a failing-without check) | Files |
 |---|---|---|---|
@@ -33,3 +37,5 @@ briefs (`tests/test_bench.py`) done by a scripted agent at 500 to 1100 tokens an
 | 18 | Parallel | frames split across several headless Blenders, merged in order | client |
 | 19 | Compatibility | missing GPU context reported, Blender 5.2 and 5.3 (undo history mirrored, compositor node group, Glare bloom), Windows/macOS install paths, `doctor`, crash hint on GPU errors | all |
 | 20 | Evaluation | scene briefs as benchmark, scripted agent runs (success, tokens, time), a call to a helper taken by a variable gets a hint, independent final verification | tests, server, kit |
+| 21 | Roadmap gaps | `pick X Y`, `look --views`, `look --shading`, qc `z-fight`, `intersect` (moving only), `mesh-health`, `tiny-subject`, `engine='auto'`, `append()`, `progress()` of long steps | kit, qc, client, server |
+| 22 | First ten of the 200 | real-agent benchmark `tests/agent_bench.py` (`claude -p`); `recipe NAME`; `critique`; `build scene.yaml`; visual regression `tests/test_visual.py` with `tests/refs`; client start halved (`clientlib.py`); pip package and Dockerfile, `init`; found by them: `mat` as a name or color, ink outlines in Cycles, `engine="AUTO"` as the default, qc `toon-cycles` | all |

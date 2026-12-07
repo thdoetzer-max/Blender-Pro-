@@ -12,7 +12,8 @@ is denied, --permission-mode dontAsk), no MCP servers and no user settings. When
 benchmark proves the result itself: `check` of the delivered frames and video finds no E, and the
 numbers the brief asks for hold. Tokens are what the API counted: input, cache writes, cache
 reads and output; fresh are those without the cache reads (each turn reads the conversation so
-far again, from the cache, at a tenth of the price); cost is what claude reports. Each folder keeps agent.jsonl, the transcript.
+far again, from the cache, at a tenth of the price); cost is what claude reports. Each folder
+keeps agent.jsonl, the transcript.
 """
 import argparse
 import json
@@ -160,8 +161,8 @@ def chair(prove):
     if code != 0 or not match:
         return False, text.strip()[-200:]
     bottom, height = float(match.group(1)), float(match.group(2))
-    return abs(bottom) < 0.02 and abs(height - 1.0) < 0.05, "bottom z {:.3f}, height {:.3f}".format(
-        bottom, height)
+    return (abs(bottom) < 0.02 and abs(height - 1.0) < 0.05,
+            "bottom z {:.3f}, height {:.3f}".format(bottom, height))
 
 
 chair.what = "out/chair.blend: the chair stands on z 0 and is 1 m high"

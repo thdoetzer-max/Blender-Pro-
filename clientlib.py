@@ -691,6 +691,47 @@ def _yaml_mapping(lines, at, indent, source):
     return result, at
 
 
+INIT_LAUNCHER = '''"""The tool of the agent: python3 client.py COMMAND (written by init; the code is {where})."""
+import sys
+{importing}
+if __name__ == "__main__":
+    sys.exit(clientlib.main())
+sys.modules[__name__] = clientlib
+'''
+
+
+def init_folder(directory, force, out):
+    """`init`: a folder an agent works in, with client.py, CLAUDE.md and .claude/settings.json,
+    whether this is the folder of the code or an installed package. Returns the exit code."""
+    if __package__:
+        importing = "from {:s} import clientlib".format(__package__)
+        where = "the package " + __package__
+    else:
+        importing = "sys.path.insert(0, {!r})\nimport clientlib".format(HERE)
+        where = "in " + HERE
+    files = {"client.py": INIT_LAUNCHER.format(where=where, importing=importing)}
+    for name in ("CLAUDE.md", os.path.join(".claude", "settings.json")):
+        with open(os.path.join(HERE, name), encoding="utf-8") as fh:
+            files[name] = fh.read()
+    directory = os.path.abspath(directory)
+    if os.path.samefile(directory, HERE) if os.path.isdir(directory) else False:
+        out("{:s} is the folder of the code: it has them already".format(directory), sys.stderr)
+        return 1
+    there = [name for name in files if os.path.exists(os.path.join(directory, name))]
+    if there and not force:
+        out("There already: {:s}; init --force replaces them".format(" ".join(there)),
+            sys.stderr)
+        return 1
+    for name, text in files.items():
+        path = os.path.join(directory, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    out("{:s}: {:s}. Then, in it: python3 client.py start".format(
+        directory, ", ".join(files)))
+    return 0
+
+
 def show_help(names, out):
     """`help`: the core, or each topic or entry named. Returns the exit code, 1 when a name
     is unknown: it gets one line on stderr with what comes close."""
@@ -1062,6 +1103,11 @@ def find_blender(given=None):
         # Not on the PATH: where its installer puts it.
         for path in installed_blenders(install_patterns()):
             return os.path.abspath(path), None
+        # The bpy module in this Python (pip install blender-ai-first[bpy]).
+        import importlib.util
+        if importlib.util.find_spec("bpy") is not None and \
+                os.path.basename(sys.executable).lower().startswith("python"):
+            return sys.executable, None
     return None, "No Blender {:s}. Give its path: python3 client.py start --blender PATH".format(
         "at " + given if given else "on the PATH")
 
@@ -1475,6 +1521,10 @@ def build_parser():
                                "takes")
     commands.add_parser("help", help="the core reference; or topics, helpers and commands "
                         "named").add_argument("names", nargs="*", metavar="TOPIC|NAME")
+    init = commands.add_parser("init", help="a folder for an agent: client.py, CLAUDE.md, "
+                               "settings")
+    init.add_argument("directory", nargs="?", default=".")
+    init.add_argument("--force", action="store_true", help="replace those files if there")
     build = commands.add_parser("build", help="a scene from a YAML or JSON file")
     build.add_argument("file")
     build.add_argument("--add", action="store_true", help="into the scene, not a new one")
@@ -2421,6 +2471,8 @@ def main(argv=None, stdin=None):
     if args.command == "doctor":
         # Without a Blender too: it is for when none starts or one crashes.
         return doctor(args, out)
+    if args.command == "init":
+        return init_folder(args.directory, args.force, out)
     if args.command == "help":
         # From kit.py, so it works without a Blender. One that runs counts it in `stats`.
         args.help_exit = show_help(args.names, out)

@@ -16,6 +16,26 @@ python3 client.py stop
 Mit Claude Code: in diesem Ordner `claude` starten. `CLAUDE.md` sagt der KI, wie sie arbeitet,
 `.claude/settings.json` erlaubt ihr `python3 client.py` ohne Rückfrage.
 
+Als Paket, Blender als bpy-Modul samt FFmpeg dabei, und ein Arbeitsordner für die KI:
+
+```sh
+pip install "blender-ai-first[bpy] @ git+https://github.com/TheNickCoolst/blender-ai-first"
+blender-ai-first init arbeit          # client.py, CLAUDE.md, .claude/settings.json
+cd arbeit && python3 client.py start
+```
+
+Oder als Container (Python 3.13, bpy, die Bibliotheken, die Blender ohne Bildschirm braucht):
+
+```sh
+docker build -t blender-ai-first .
+docker run --rm blender-ai-first                         # doctor
+docker run --rm -it -v "$PWD/arbeit:/work" blender-ai-first bash
+```
+
+Im Container rendert Cycles auf der CPU, Bilder, Video und `.blend` landen im eingehängten
+Ordner (dem Benutzer root gehörend). `--build-arg BASE=...` baut auf einem anderen Debian- oder
+Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
+
 ## Dateien
 
 | Datei | Wofür |
@@ -27,6 +47,7 @@ Mit Claude Code: in diesem Ordner `claude` starten. `CLAUDE.md` sagt der KI, wie
 | `qc.py` | Qualitätsprüfung für Szene, Bilder und Video |
 | `noui.py` | entfernt beim Start Blenders Oberfläche, die headless niemand sieht |
 | `ROADMAP.md` | was in welcher Welle dazukam |
+| `pyproject.toml`, `Dockerfile` | Paket und Container |
 | `CLAUDE.md`, `.claude/settings.json` | Anweisungen und Rechte für Claude Code |
 | `tests/` | alle Tests, headless |
 | `source-build/` | wahlweise: Patch, Build-Einstellung und Skripte für ein eigens gebautes Blender 5.2.5 |
@@ -37,8 +58,23 @@ Mit Claude Code: in diesem Ordner `claude` starten. `CLAUDE.md` sagt der KI, wie
 python3 tests/run_all.py /pfad/zu/blender     # oder ein Python mit dem bpy-Modul
 ```
 
-Getestet mit dem bpy-Modul von Blender 5.3 und 5.2. `tests/test_bench.py` lässt einen
-geskripteten Agenten fünf Szenen-Aufträge erledigen und misst Erfolg, Tokens und Zeit.
+Getestet mit dem bpy-Modul von Blender 5.3 und 5.2. `tests/test_visual.py` vergleicht
+gerenderte Szenen mit den Bildern in `tests/refs` (`--update` nach einer gewollten Änderung).
+`tests/test_bench.py` lässt einen geskripteten Agenten fünf Szenen-Aufträge erledigen und misst
+Erfolg, Tokens und Zeit.
+
+`tests/agent_bench.py` gibt dieselben Aufträge echten Agenten (Claude Code, `claude -p`) in einem
+leeren Ordner mit nur den ausgelieferten Dateien und prüft danach selbst, was sie abgeliefert
+haben (Film da, Ball fällt, Arm bewegt sich, ...). Gemessen:
+
+| Modell | Aufträge | geschafft | Tokens je Auftrag (Median) | davon neu | Kosten gesamt |
+|---|---|---|---|---|---|
+| Haiku | 5 × 2 | 10 von 10 | 423 000 | 19 000 | 0,09 USD |
+| Sonnet | 8 × 1 | 8 von 8 | 264 000 | 15 000 | 1,00 USD |
+
+```sh
+python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
+```
 
 ## Grenzen
 
@@ -48,5 +84,7 @@ geskripteten Agenten fünf Szenen-Aufträge erledigen und misst Erfolg, Tokens u
 - Lange C-Aufrufe (Rendern, Backen) lassen sich vom Timeout nicht unterbrechen.
 - Die Qualitätsprüfung findet kaputte Bilder, keine hässlichen.
 - Nicht getestet: Blender 4.x, Windows, macOS. `doctor` warnt bei einer ungetesteten Version.
+- Ohne GPU rendert `engine="AUTO"` (Standard) mit Cycles; EEVEE braucht auf der CPU (llvmpipe)
+  rund 24 s je Bild.
 
 GPL-2.0-or-later.
