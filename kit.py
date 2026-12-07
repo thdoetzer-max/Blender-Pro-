@@ -77,6 +77,27 @@ Helpers that make something return it. scatter and ring run again replace their 
   modifier(ob, kind, name=None, **settings)   add a modifier, or set the one of that name:
       modifier(ob, "BEVEL", width=0.1); kind as in bpy or as Blender shows it ("Array");
       returns it
+## shapes: solids from a few numbers, Blender's node groups, array, mirror
+  lathe(name, profile, mat=None, segments=32, loc=(0,0,0), angle=360, rot=(0,0,0))
+      profile [(r, z), ...] turned around Z: vase, glass, column; closed where r is 0; a
+      profile that ends where it starts: a ring; normals out, smooth, UVs
+  extrude(name, outline, depth, mat=None, loc=(0,0,0), bevel=0, rot=(0,0,0))   closed prism:
+      outline [(x, y), ...] filled, z 0 to depth; [outer, hole, ...] for holes; bevel:
+      rounded edges (a Bevel modifier)
+  tube(name, points, radius, mat=None, closed=False, segments=12, smooth=True)   closed
+      mesh along [(x, y, z), ...] or a curve object: cable, pipe, handle; smooth: round
+      bends through the points, False: straight, mitered corners
+  curve(name, points, mat=None, closed=False, smooth=True)   curve through the points, a
+      path; smooth: Bezier, False: straight lines
+  essentials(name=None, target=None, **inputs)   node group Blender ships (Curve to Tube,
+      Scatter on Surface, Bloom ...), appended once; on an object a modifier, on a node
+      tree, material or scene a node; inputs by socket name (profile_resolution=12);
+      essentials(): the names
+  array(ob, count, offset=(1,0,0), relative=True, merge=False)   Array modifier: offset in
+      sizes of ob or (relative=False) meters; merge: weld copies that touch
+  mirror(ob, axis="X", bisect=False)   Mirror modifier at the origin, axis "X", "XY" ...;
+      bisect: cut at the plane first
+Run again, each changes what has its name: no copies.
 ## materials: colors and materials
   col(color)   linear (r, g, b) for bpy, from "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1
   flat(name, color, strength=1)   material with one unlit color
@@ -886,6 +907,563 @@ def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="EE
         scene.view_settings.view_transform = 'Standard'
         scene.view_settings.look = 'None'
     return scene.render.engine
+
+
+# -----------------------------------------------------------------------------
+# Wave 6b, shapes: bodies of revolution, prisms, tubes and curves from a few numbers, the node
+# groups Blender ships, Array and Mirror in one call. Each saves the agent a page of bmesh or
+# modifier code that it would otherwise get wrong first (normals inside, open caps, 5.x names).
+
+def _shape_object(name, data, mat, loc=(0, 0, 0), rot=(0, 0, 0)):
+    """A new object of the data in the active collection, with the material. An object of that
+    name is replaced, so a step that runs again makes no Name.001."""
+    _object_mode()
+    if mat is not None:
+        data.materials.append(mat)
+    ob = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(ob)
+    _replace(name, ob)
+    ob.location = loc
+    ob.rotation_euler = _radians(rot)
+    return ob
+
+
+def _shape_mesh(name, rings, along, cyclic=False, caps=False, sharp=(), seam=True):
+    """A mesh of rings of points, each ring joined to the next by a band of faces.
+
+    rings: lists of points, of one length, or of one point (a pole, where a profile touches
+    the axis). The faces turn from point k to k + 1 of a ring and from ring i to i + 1 so that
+    their normals point out when k runs counterclockwise around the direction of i. along: v of
+    the UVs per ring, one more when `cyclic` (the last ring joins the first). caps: n-gons on the
+    first and the last ring. sharp: rings whose edges stay sharp. seam: each ring is a full turn
+    (its last point joins its first)."""
+    import bmesh
+    around = max(len(ring) for ring in rings)
+    steps = around if seam else around - 1
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new("UVMap")
+    verts = [[bm.verts.new(point) for point in ring] for ring in rings]
+    pairs = [(i, i + 1) for i in range(len(rings) - 1)] + ([(len(rings) - 1, 0)] if cyclic else [])
+
+    def face(corners, smooth=True):
+        """corners: (vert, u, v). Two faces on the same points are one: a profile that runs
+        along the axis has nothing to show there."""
+        try:
+            made = bm.faces.new([vert for vert, _u, _v in corners])
+        except ValueError:
+            return
+        made.smooth = smooth
+        for loop, (_vert, u, v) in zip(made.loops, corners):
+            loop[uv].uv = (u, v)
+
+    for i, j in pairs:
+        low, high = verts[i], verts[j]
+        if len(low) == 1 and len(high) == 1:
+            continue
+        for k in range(steps):
+            k2 = (k + 1) % around
+            u, u2 = k / steps, (k + 1) / steps
+            if len(low) == 1:
+                corners = [(low[0], (k + 0.5) / steps, along[i]), (high[k2], u2, along[i + 1]),
+                           (high[k], u, along[i + 1])]
+            elif len(high) == 1:
+                corners = [(low[k], u, along[i]), (low[k2], u2, along[i]),
+                           (high[0], (k + 0.5) / steps, along[i + 1])]
+            else:
+                corners = [(low[k], u, along[i]), (low[k2], u2, along[i]),
+                           (high[k2], u2, along[i + 1]), (high[k], u, along[i + 1])]
+            face(corners)
+    if caps:
+        for ring, start in ((verts[0], True), (verts[-1], False)):
+            disc = [(vert, 0.5 + 0.5 * math.cos(2 * math.pi * k / around),
+                     0.5 + 0.5 * math.sin(2 * math.pi * k / around)) for k, vert in enumerate(ring)]
+            # The start cap looks back along the tube, the end cap forward.
+            face(disc[::-1] if start else disc, smooth=False)
+    for i in set(sharp) | ({0, len(rings) - 1} if caps else set()):
+        ring = verts[i]
+        for k in range(steps if len(ring) > 1 else 0):
+            edge = bm.edges.get((ring[k], ring[(k + 1) % around]))
+            if edge is not None:
+                edge.smooth = False
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def _shape_turn(a, b, c):
+    """The angle in degrees by which a path through a, b, c turns at b, 0 when straight."""
+    first, second = Vector(b) - Vector(a), Vector(c) - Vector(b)
+    if first.length < 1e-9 or second.length < 1e-9:
+        return 0.0
+    return math.degrees(first.angle(second))
+
+
+def lathe(name, profile, mat=None, segments=32, loc=(0, 0, 0), angle=360, rot=(0, 0, 0)):
+    """A body of revolution: the profile [(r, z), ...] turned around the Z axis of the object.
+
+    Where the profile touches the axis (r 0) the body is closed by a pole; a profile that ends
+    where it starts is a ring (a tire, a washer). The normals point out whichever way the
+    profile runs. Smooth, but the edges where the profile turns by more than 30 degrees stay
+    sharp, like the rim of a glass."""
+    points = [(float(r), float(z)) for r, z in profile]
+    ring = len(points) > 2 and math.dist(points[0], points[-1]) < 1e-9
+    if ring:
+        points.pop()
+    if len(points) < 2:
+        raise ValueError("a profile needs 2 points or more: [(r, z), ...]")
+    if any(r < 0 for r, _z in points):
+        raise ValueError("r is the distance from the axis, 0 or more")
+    if not 0 < angle <= 360 or segments < 3:
+        raise ValueError("angle is more than 0 and at most 360 degrees, segments 3 or more")
+    # Outward normals need the profile counterclockwise in the (r, z) plane, closed along the
+    # axis when it is open: its signed area (shoelace) says which way it runs.
+    loop = points if ring else points + [(0.0, points[-1][1]), (0.0, points[0][1])]
+    area = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(loop, loop[1:] + loop[:1]))
+    if area < 0:
+        points.reverse()
+    seam = angle >= 360
+    count = segments if seam else segments + 1
+    turns = [math.radians(angle) * k / segments for k in range(count)]
+    rings = [[(0.0, 0.0, z)] if r < 1e-9 else [(r * math.cos(a), r * math.sin(a), z)
+                                               for a in turns] for r, z in points]
+    path = points + points[:1] if ring else points
+    lengths = [0.0]
+    for p, q in zip(path, path[1:]):
+        lengths.append(lengths[-1] + math.dist(p, q))
+    along = [length / max(lengths[-1], 1e-9) for length in lengths]
+    count = len(points)
+    sharp = [i for i in range(count) if (ring or 0 < i < count - 1) and _shape_turn(
+        points[i - 1], points[i], points[(i + 1) % count]) > 30]
+    mesh = _shape_mesh(name, rings, along, cyclic=ring, sharp=sharp, seam=seam)
+    return _shape_object(name, mesh, mat, loc, rot)
+
+
+def _shape_loops(outline):
+    """The loops of an outline: [(x, y), ...] or [[(x, y), ...], ...], without a last point
+    that repeats the first, nor a point that repeats the one before."""
+    first = outline[0] if len(outline) else ()
+    loops = [outline] if len(first) and isinstance(first[0], (int, float)) else outline
+    found = []
+    for loop in loops:
+        points = []
+        for x, y in loop:
+            if not points or math.dist(points[-1], (x, y)) > 1e-9:
+                points.append((float(x), float(y)))
+        if len(points) > 1 and math.dist(points[0], points[-1]) < 1e-9:
+            points.pop()
+        if len(points) < 3:
+            raise ValueError("an outline needs 3 points or more: [(x, y), ...]")
+        found.append(points)
+    if not found:
+        raise ValueError("no outline: [(x, y), ...], or [outer, hole, ...]")
+    return found
+
+
+def extrude(name, outline, depth, mat=None, loc=(0, 0, 0), bevel=0, rot=(0, 0, 0)):
+    """A closed prism: the outline [(x, y), ...] filled and pushed up from z 0 to depth. Several
+    loops [outer, hole, ...]: a loop inside another is a hole. bevel: rounded edges of that width
+    (a Bevel modifier, to change later)."""
+    import bmesh
+    loops = _shape_loops(outline)
+    if not depth:
+        raise ValueError("depth 0 makes no prism")
+    bm = bmesh.new()
+    for points in loops:
+        verts = [bm.verts.new((x, y, 0.0)) for x, y in points]
+        for a, b in zip(verts, verts[1:] + verts[:1]):
+            bm.edges.new((a, b))
+    # Concave outlines and holes as Blender fills a 2D curve, as few faces as it can.
+    bmesh.ops.triangle_fill(bm, use_beauty=True, use_dissolve=True, edges=bm.edges[:],
+                            normal=(0.0, 0.0, 1.0))
+    if not bm.faces:
+        bm.free()
+        raise ValueError("the outline encloses nothing")
+    for edge in [edge for edge in bm.edges if not edge.link_faces]:
+        bm.edges.remove(edge)
+    top = bmesh.ops.extrude_face_region(bm, geom=bm.faces[:])["geom"]
+    bmesh.ops.translate(bm, vec=(0.0, 0.0, depth),
+                        verts=[item for item in top if isinstance(item, bmesh.types.BMVert)])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    ob = _shape_object(name, mesh, mat, loc, rot)
+    if bevel:
+        # Smooth with hardened normals: the bevels look round and the flat sides stay flat.
+        mesh.shade_smooth()
+        modifier(ob, "BEVEL", width=bevel, segments=3, limit_method='ANGLE', harden_normals=True)
+    else:
+        _smooth(mesh, 30)
+    return ob
+
+
+def _shape_spline(data, points, closed, smooth):
+    """A spline through the points (x, y) or (x, y, z) in the curve data: Bezier with handles
+    that Blender places itself, or straight lines."""
+    points = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in points]
+    if len(points) < 2:
+        raise ValueError("a path needs 2 points or more: [(x, y, z), ...]")
+    spline = data.splines.new('BEZIER' if smooth else 'POLY')
+    # Before the points: the handles of the ends depend on it.
+    spline.use_cyclic_u = closed
+    if smooth:
+        spline.bezier_points.add(len(points) - 1)
+        for point, co in zip(spline.bezier_points, points):
+            point.handle_left_type = point.handle_right_type = 'AUTO'
+            point.co = co
+    else:
+        spline.points.add(len(points) - 1)
+        for point, co in zip(spline.points, points):
+            point.co = (*co, 1.0)
+    return spline
+
+
+def curve(name, points, mat=None, closed=False, smooth=True):
+    """A curve object through the points: a path that follow-path constraints can use, or the
+    middle line of a tube. smooth: a Bezier curve with automatic handles, else straight lines."""
+    data = bpy.data.curves.new(name, 'CURVE')
+    # New curve data is flat (2D) and no path.
+    data.dimensions = '3D'
+    data.use_path = True
+    _shape_spline(data, points, closed, smooth)
+    return _shape_object(name, data, mat)
+
+
+def _shape_samples(spline):
+    """(points, cyclic) along a spline as it renders: Bezier segments in steps of 8 degrees of
+    turn at most, a straight one in one step."""
+    from mathutils.geometry import interpolate_bezier
+    cyclic = spline.use_cyclic_u
+    if spline.type != 'BEZIER':
+        return [point.co.xyz for point in spline.points], cyclic
+    knots = list(spline.bezier_points)
+    pairs = list(zip(knots, knots[1:] + (knots[:1] if cyclic else [])))
+    samples = []
+    for a, b in pairs:
+        # How far the segment turns: from its start to the straight line and from there to its
+        # end, so that an S with the same direction at both ends counts too.
+        chord = b.co - a.co
+        turn = sum(direction.angle(chord, 0.0) for direction in (
+            a.handle_right - a.co, b.co - b.handle_left) if direction.length > 1e-9)
+        steps = max(1, min(32, math.ceil(math.degrees(turn) / 8)))
+        samples += interpolate_bezier(a.co, a.handle_right, b.handle_left, b.co, steps + 1)[:-1]
+    if not cyclic:
+        samples.append(knots[-1].co.copy())
+    return samples, cyclic
+
+
+def tube(name, points, radius, mat=None, closed=False, segments=12, smooth=True):
+    """A closed mesh tube of the radius along the points [(x, y, z), ...] or along a curve object
+    (its first spline, the tube where the curve is). smooth: round bends through the points (the
+    path of curve() with them), else straight pieces with mitered corners.
+
+    A mesh, not a curve with a bevel: its ends are closed n-gons, so the tube is one closed
+    surface with outward normals that booleans, outlines (ink), solidify and the checks of
+    qc take like any other mesh."""
+    place = None
+    if isinstance(points, bpy.types.Object):
+        if points.type != 'CURVE' or not points.data.splines:
+            raise ValueError("{:s} is no curve with a spline".format(points.name))
+        # Where the curve is now, also when the step just moved it.
+        bpy.context.view_layer.update()
+        place = points.matrix_world.copy()
+        samples, cyclic = _shape_samples(points.data.splines[0])
+    else:
+        data = bpy.data.curves.new(".aif-path", 'CURVE')
+        try:
+            samples, cyclic = _shape_samples(_shape_spline(data, points, closed, smooth))
+        finally:
+            bpy.data.curves.remove(data)
+    if segments < 3 or radius <= 0:
+        raise ValueError("segments 3 or more, radius more than 0")
+    path = []
+    for point in samples:
+        if not path or (point - path[-1]).length > 1e-9:
+            path.append(Vector(point))
+    if cyclic and len(path) > 2 and (path[0] - path[-1]).length < 1e-9:
+        path.pop()
+    count = len(path)
+    if count < 2:
+        raise ValueError("the path has no length")
+    ahead = [(path[(i + 1) % count] - path[i]).normalized() for i in range(count)]
+    # The directions of the pieces before and after each point; the ends have one piece.
+    pieces = [(ahead[i - 1], ahead[i]) if cyclic else
+              (ahead[max(0, i - 1)], ahead[min(i, count - 2)]) for i in range(count)]
+    tangents, normals, sharp, lengths = [], [], [], [0.0]
+    normal = None
+    for i, (before, after) in enumerate(pieces):
+        tangent = before + after
+        tangent = (after if tangent.length < 1e-6 else tangent).normalized()
+        if normal is None:
+            up = Vector((0, 0, 1)) if abs(tangent.z) < 0.9 else Vector((1, 0, 0))
+            normal = tangent.cross(up).normalized()
+        else:
+            # Turned as little as the path turns (parallel transport), so the tube does not
+            # twist along the way.
+            normal = tangents[-1].rotation_difference(tangent) @ normal
+            normal = (normal - normal.dot(tangent) * tangent).normalized()
+        tangents.append(tangent)
+        normals.append(normal)
+        if i:
+            lengths.append(lengths[-1] + (path[i] - path[i - 1]).length)
+        if before.angle(after, 0.0) > math.radians(30):
+            sharp.append(i)
+    twist = 0.0
+    if cyclic:
+        lengths.append(lengths[-1] + (path[0] - path[-1]).length)
+        # Around a loop the turned frame need not come back as it started: the difference goes
+        # out evenly along the loop instead of into one twisted band at the start.
+        back = tangents[-1].rotation_difference(tangents[0]) @ normals[-1]
+        twist = math.atan2(tangents[0].dot(back.cross(normals[0])), back.dot(normals[0]))
+    total = lengths[-1]
+    circle = [(math.cos(2 * math.pi * k / segments), math.sin(2 * math.pi * k / segments))
+              for k in range(segments)]
+    rings = []
+    for i, (before, after) in enumerate(pieces):
+        tangent = tangents[i]
+        normal = Matrix.Rotation(twist * lengths[i] / total, 3, tangent) @ normals[i]
+        side = tangent.cross(normal)
+        # A corner: the ring lies in the plane between both pieces, stretched across the bend
+        # so that the tube keeps its width (a miter).
+        bend = after - before
+        bend -= bend.dot(tangent) * tangent
+        axis = bend.normalized() if bend.length > 1e-9 else None
+        stretch = 1.0 / max(tangent.dot(after), 0.25) - 1.0
+        ring = []
+        for c, s in circle:
+            offset = c * normal + s * side
+            if axis is not None:
+                offset += stretch * offset.dot(axis) * axis
+            ring.append(path[i] + radius * offset)
+        rings.append(ring)
+    along = [length / (2 * math.pi * radius) for length in lengths]
+    mesh = _shape_mesh(name, rings, along, cyclic=cyclic, caps=not cyclic, sharp=sharp)
+    ob = _shape_object(name, mesh, mat)
+    if place is not None:
+        ob.matrix_world = place
+    return ob
+
+
+def array(ob, count, offset=(1, 0, 0), relative=True, merge=False):
+    """The Array modifier: count copies in a row, each `offset` further, in sizes of the object
+    (relative) or in meters. merge: copies that touch are welded into one mesh."""
+    if isinstance(offset, (int, float)):
+        offset = (offset, 0, 0)
+    mod = modifier(ob, "ARRAY", count=count, use_relative_offset=relative,
+                   use_constant_offset=not relative, use_merge_vertices=merge)
+    if relative:
+        mod.relative_offset_displace = offset
+    else:
+        mod.constant_offset_displace = offset
+    return mod
+
+
+def mirror(ob, axis="X", bisect=False):
+    """The Mirror modifier across the planes of the object's origin on the axes ("X", "XY",
+    "XYZ"). bisect: the mesh is cut at the plane first, so a half that reaches across does not
+    show twice."""
+    axes = axis.upper()
+    if not axes or any(letter not in "XYZ" for letter in axes):
+        raise ValueError("axis is one or more of X Y Z, as 'X' or 'XY'")
+    flags = tuple(letter in axes for letter in "XYZ")
+    return modifier(ob, "MIRROR", use_axis=flags,
+                    use_bisect_axis=flags if bisect else (False, False, False))
+
+
+# The node groups Blender ships with its data files (datafiles/assets), by file: {path: names}.
+# Read once, when they are asked for.
+_SHAPE_ASSETS = {}
+# By the type of a group: the node that holds it in a tree, and the targets it goes on.
+_SHAPE_GROUP_NODES = {
+    "GeometryNodeTree": ("GeometryNodeGroup", "an object or a geometry node tree"),
+    "ShaderNodeTree": ("ShaderNodeGroup", "a material, world or shader node tree"),
+    "CompositorNodeTree": ("CompositorNodeGroup", "a scene or a compositor node tree")}
+
+
+def _shape_assets():
+    """{path: names of the node groups marked as assets} of the .blend files Blender ships."""
+    if not _SHAPE_ASSETS:
+        import glob
+        root = bpy.utils.system_resource('DATAFILES', path="assets")
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.blend"), recursive=True)):
+            with bpy.data.libraries.load(path, assets_only=True) as (source, _target):
+                names = list(source.node_groups)
+            if names:
+                _SHAPE_ASSETS[path] = sorted(names)
+    return _SHAPE_ASSETS
+
+
+def _shape_kind(path):
+    """The tree type of the groups of an asset file, by its name: geometry_nodes_essentials ...
+    The groups say it themselves once loaded; this picks the file before."""
+    stem = os.path.basename(path).lower()
+    if "composit" in stem:
+        return 'CompositorNodeTree'
+    return 'ShaderNodeTree' if "shad" in stem else 'GeometryNodeTree'
+
+
+def _shape_label(path):
+    """The name of an asset file in the list: geometry_nodes_essentials.blend -> geometry."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return re.sub(r"_(nodes?|node_assets|assets|essentials)(?=_|$)", "", stem) or stem
+
+
+def _shape_load(path, name):
+    """Append the node group from the file. What comes with it (its inner groups) loses the
+    asset mark and the fake user, so that it goes with the objects that use it (clear())."""
+    before, libraries = set(bpy.data.node_groups), set(bpy.data.libraries)
+    # recursive: an asset file can link groups of another one (the dynamics use Edge Length of
+    # the essentials), those are appended too instead of staying linked to Blender's install.
+    # reuse_local_id: the inner groups that two assets share are appended once.
+    with bpy.data.libraries.load(path, assets_only=True, recursive=True,
+                                 reuse_local_id=True) as (_source, target):
+        target.node_groups = [name]
+    group = target.node_groups[0]
+    for new in set(bpy.data.node_groups) - before:
+        if new.asset_data is not None:
+            new.asset_clear()
+        new.use_fake_user = False
+    group["aif_essential"] = name
+    # Appending leaves the files it read as libraries that nothing is linked from: entries in
+    # the file that point into Blender's install.
+    linked = {block.library for prop in bpy.data.bl_rna.properties if prop.type == 'COLLECTION'
+              for block in getattr(bpy.data, prop.identifier) if getattr(block, "library", None)}
+    for library in set(bpy.data.libraries) - libraries - linked:
+        bpy.data.libraries.remove(library)
+    return group
+
+
+def _shape_inputs(group):
+    """[(key, socket)] of the inputs of a group that take a value: key is its name in lower case
+    with _ for spaces, as a keyword argument writes it. The geometry is what the group works on."""
+    return [(item.name.lower().replace(" ", "_"), item) for item in group.interface.items_tree
+            if item.item_type == 'SOCKET' and item.in_out == 'INPUT' and
+            item.socket_type != 'NodeSocketGeometry']
+
+
+def _shape_fits(socket, value):
+    """Whether the value is of the kind of the socket: two inputs of a group can have one name
+    (Scale as a number and as a vector)."""
+    kind = socket.socket_type.replace("NodeSocket", "")
+    if isinstance(value, bpy.types.ID):
+        # Object, Collection, Material, Image: the socket has the name of the type.
+        return isinstance(value, getattr(bpy.types, kind, ()))
+    if isinstance(value, str):
+        return kind in ("String", "Menu", "Color")
+    if isinstance(value, (int, float)):
+        return kind in ("Float", "Int", "Bool")
+    return kind in ("Vector", "Color", "Rotation")
+
+
+def _shape_set(holder, group, inputs):
+    """Set the inputs of a group by socket name on its modifier or group node."""
+    import difflib
+    sockets = _shape_inputs(group)
+    for key, value in inputs.items():
+        wanted = key.lower().replace(" ", "_")
+        found = [socket for name, socket in sockets if name == wanted]
+        if not found:
+            close = difflib.get_close_matches(wanted, [name for name, _socket in sockets], 3)
+            raise ValueError("{:s} has no input {:s}{:s}; inputs: {:s}".format(
+                group.name, key, ", close: " + " ".join(close) if close else "",
+                " ".join(dict.fromkeys(name for name, _socket in sockets))))
+        socket = next((s for s in found if _shape_fits(s, value)), found[0])
+        if socket.socket_type == 'NodeSocketColor' and (
+                isinstance(value, str) or isinstance(value, (tuple, list)) and len(value) == 3):
+            # Colors as everywhere in the kit: "#rrggbb" or sRGB (r, g, b).
+            value = (*col(value), 1.0)
+        if isinstance(holder, bpy.types.Node):
+            found = next(s for s in holder.inputs if s.identifier == socket.identifier)
+            found.default_value = value
+        elif hasattr(holder, "properties"):
+            # Blender 5.x: an input of a modifier is a property of its own.
+            getattr(holder.properties.inputs, socket.identifier).value = value
+        else:
+            holder[socket.identifier] = value
+            holder.id_data.update_tag()
+
+
+def _shape_tree(target):
+    """The node tree of a target that takes a group node: a node tree, material, world, or the
+    compositor of a scene."""
+    if isinstance(target, bpy.types.NodeTree):
+        return target
+    if isinstance(target, (bpy.types.Material, bpy.types.World)):
+        return _nodes(target)
+    if isinstance(target, bpy.types.Scene):
+        tree = getattr(target, "compositing_node_group", None) or getattr(target, "node_tree", None)
+        if tree is None:
+            raise ValueError("the scene has no compositor nodes yet")
+        return tree
+    raise TypeError("target is an object (a modifier) or a node tree, material, world or scene "
+                    "(a node), not {:s}".format(type(target).__name__))
+
+
+def essentials(name=None, target=None, **inputs):
+    """A node group of the ones Blender ships (Curve to Tube, Scatter on Surface, Bloom ...),
+    appended once and then reused. On an object (or its name) a geometry nodes group is a
+    modifier of that name; on a node tree, material, world or scene it is a group node there.
+    inputs are set by socket name, as keywords: profile_resolution=12. Returns the modifier, the
+    node, or without a target the group. No name: prints the groups there are."""
+    import difflib
+    files = _shape_assets()
+    if not files:
+        raise RuntimeError("this Blender ships no node groups (datafiles/assets)")
+    if name is None:
+        for path, names in files.items():
+            line = _shape_label(path) + ":"
+            for item in names:
+                if len(line) + len(item) + 2 > 96:
+                    print(line.rstrip(","))
+                    line = " "
+                line += " " + item + ","
+            print(line.rstrip(","))
+        return None
+    if isinstance(target, str):
+        target = bpy.data.objects[target]
+    known = {item.lower(): item for names in files.values() for item in names}
+    if name.lower() not in known:
+        close = difflib.get_close_matches(name, list(dict.fromkeys(known.values())), 3)
+        raise ValueError("no node group {:s} in Blender's essentials{:s}; essentials() lists "
+                         "them".format(name, ", close: " + ", ".join(close) if close else ""))
+    name = known[name.lower()]
+    if isinstance(target, bpy.types.Object):
+        wanted = 'GeometryNodeTree'
+    elif target is not None:
+        wanted = _shape_tree(target).bl_idname
+    else:
+        wanted = None
+    paths = sorted((path for path, names in files.items() if name in names),
+                   key=lambda path: _shape_kind(path) != (wanted or 'GeometryNodeTree'))
+    if wanted is not None and _shape_kind(paths[0]) != wanted:
+        raise ValueError("{:s} goes on {:s}".format(
+            name, _SHAPE_GROUP_NODES[_shape_kind(paths[0])][1]))
+    group = next((g for g in bpy.data.node_groups if g.get("aif_essential") == name and
+                  g.bl_idname == _shape_kind(paths[0])), None) or _shape_load(paths[0], name)
+    if target is None:
+        if inputs:
+            raise ValueError("inputs need a target: an object or a node tree")
+        return group
+    if isinstance(target, bpy.types.Object):
+        if not getattr(group, "is_modifier", True):
+            raise ValueError("{:s} is a node for node trees, no modifier: essentials({!r}) "
+                             "gives the group".format(name, name))
+        holder = target.modifiers.get(name)
+        if holder is not None and holder.type != 'NODES':
+            target.modifiers.remove(holder)
+            holder = None
+        holder = holder or target.modifiers.new(name, 'NODES')
+        holder.node_group = group
+    else:
+        tree = _shape_tree(target)
+        holder = next((node for node in tree.nodes if getattr(node, "node_tree", None) == group),
+                      None)
+        if holder is None:
+            holder = tree.nodes.new(_SHAPE_GROUP_NODES[tree.bl_idname][0])
+            holder.node_tree = group
+    _shape_set(holder, group, inputs)
+    return holder
 
 
 # -----------------------------------------------------------------------------
