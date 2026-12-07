@@ -54,9 +54,12 @@ jobs:
           gh release download 26.0.3 -R pal1000/mesa-dist-win -p "mesa3d-*-release-msvc.7z" -O mesa.7z
           7z x mesa.7z -omesa -y | Out-Null
           $python = Split-Path "${{ steps.python.outputs.python-path }}"
-          Get-ChildItem mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll, mesa\x64\libglapi.dll -ErrorAction SilentlyContinue | Copy-Item -Destination $python
+          Get-ChildItem mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll, mesa\x64\libglapi.dll, mesa\x64\dxil.dll -ErrorAction SilentlyContinue | Copy-Item -Destination $python
           Get-ChildItem $python\*.dll | Select-Object Name
           "GALLIUM_DRIVER=llvmpipe" >> $env:GITHUB_ENV
+          # LLVM 22 of Mesa 26.0 fails on the 256-bit compute shaders of EEVEE and Workbench
+          # ("Cannot select ... cs_variant"); 128-bit vectors avoid that code.
+          "LP_NATIVE_VECTOR_WIDTH=128" >> $env:GITHUB_ENV
       - name: bpy ${{ matrix.bpy }}
         run: python -m pip install -q "bpy==${{ matrix.bpy }}"
       - name: doctor
@@ -79,8 +82,16 @@ jobs:
           print(sys.argv[1], "renders", flush=True)
           '@ | Set-Content $env:RUNNER_TEMP\engine.py
           foreach ($engine in "BLENDER_WORKBENCH", "BLENDER_EEVEE", "CYCLES") {
-            python -X faulthandler $env:RUNNER_TEMP\engine.py $engine 2>&1 | Select-Object -Last 15
-            "$engine exit $LASTEXITCODE"
+            python -X faulthandler $env:RUNNER_TEMP\engine.py $engine 2>&1 | Select-Object -Last 3
+            "$engine exit $LASTEXITCODE (LP_NATIVE_VECTOR_WIDTH $env:LP_NATIVE_VECTOR_WIDTH)"
+          }
+          # The others: 256-bit vectors, and Direct3D 12 (WARP) instead of llvmpipe.
+          foreach ($try in @(@{LP_NATIVE_VECTOR_WIDTH = "256"}, @{GALLIUM_DRIVER = "d3d12"})) {
+            $saved = @{}
+            foreach ($key in $try.Keys) { $saved[$key] = [Environment]::GetEnvironmentVariable($key); [Environment]::SetEnvironmentVariable($key, $try[$key]) }
+            python -X faulthandler $env:RUNNER_TEMP\engine.py BLENDER_WORKBENCH 2>&1 | Select-Object -Last 3
+            "BLENDER_WORKBENCH exit $LASTEXITCODE with $($try.Keys) $($try.Values)"
+            foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
           }
           python client.py start
           python client.py look $env:RUNNER_TEMP\probe.jpg --fast

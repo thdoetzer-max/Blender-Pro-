@@ -2305,6 +2305,18 @@ try:
                         seconds=round(time.time() - began, 2)))
 except Exception as ex:
     say("AIF-GPU", dict(error="{}: {}".format(type(ex).__name__, ex)))
+    raise SystemExit(0)
+
+# Drawing too: a GPU context can open and its shaders still end Blender (Mesa 26 on Windows).
+began = time.time()
+try:
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_WORKBENCH"
+    scene.render.resolution_x = scene.render.resolution_y = 8
+    bpy.ops.render.render()
+    say("AIF-DRAW", dict(seconds=round(time.time() - began, 2)))
+except Exception as ex:
+    say("AIF-DRAW", dict(error="{}: {}".format(type(ex).__name__, ex)))
 '''
 
 
@@ -2329,7 +2341,7 @@ def probe_blender(executable, module):
             return dict(error=ex.strerror or str(ex))
     facts, rest = dict(code=code), []
     for line in text.decode("utf-8", "replace").splitlines():
-        for tag, key in (("AIF-DOCTOR ", "blender"), ("AIF-GPU ", "gpu")):
+        for tag, key in (("AIF-DOCTOR ", "blender"), ("AIF-GPU ", "gpu"), ("AIF-DRAW ", "draw")):
             if line.startswith(tag):
                 with contextlib.suppress(ValueError):
                     facts[key] = json.loads(line[len(tag):])
@@ -2536,6 +2548,16 @@ def probe_lines(executable, probe, cores):
         lines.append(("E", "gpu", "no GPU context ({:s}); EEVEE, Workbench, look and sheet "
                       "need one: render_setup(..., engine=\"CYCLES\"), look --fast fails"
                       .format(why)))
+    elif (probe.get("draw") or {}).get("error") or ("draw" not in probe and
+                                                   probe.get("code") != 0):
+        # The context opened, drawing a picture ended Blender (or failed).
+        draw = probe.get("draw") or {}
+        why = draw.get("error") or ("Blender ended with code {}: {:s}".format(
+            probe.get("code"), tail) if probe.get("code") is not None else
+            "no answer within {:.0f} s".format(DOCTOR_TIMEOUT))
+        lines.append(("E", "gpu", "{:s}, {:s} opens, but drawing fails ({:s}); EEVEE, Workbench, "
+                      "look and sheet fail here: render_setup(..., engine=\"CYCLES\")".format(
+                          gpu.get("renderer", "?"), gpu.get("backend", "?"), why)))
     elif gpu.get("device") == "SOFTWARE":
         lines.append(("W", "gpu", "software only ({:s}, {:s}): EEVEE is slow here, its first "
                       "frame can take 30 s; Workbench, or Cycles at low samples, renders "

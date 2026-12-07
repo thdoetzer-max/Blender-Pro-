@@ -88,6 +88,12 @@ def test_lines():
           "code -11" in crashed["gpu"][1] and "EGL_NOT_INITIALIZED" in crashed["gpu"][1] and
           'engine="CYCLES"' in crashed["gpu"][1] and crashed["blender"][0] == "ok",
           str(crashed["gpu"]))
+    drawn = levels(facts(probe=dict(gpu=dict(backend="OPENGL", renderer="llvmpipe (LLVM 22)",
+                                             device="SOFTWARE"), code=3221226505,
+                                    tail=["In function: cs_variant"])))["gpu"]
+    check("a GPU context that opens, but Blender ends when it draws (Mesa 26 on Windows): E gpu",
+          drawn[0] == "E" and "drawing fails" in drawn[1] and "cs_variant" in drawn[1] and
+          'engine="CYCLES"' in drawn[1], str(drawn))
     failed = levels(facts(probe=dict(gpu=dict(error="SystemError: GPU context failed"))))["gpu"]
     check("a GPU context that fails: E gpu with the error",
           failed[0] == "E" and "SystemError: GPU context failed" in failed[1], str(failed))
