@@ -5569,7 +5569,9 @@ def _rna_values(struct, depth=1):
     values = []
     for prop in struct.bl_rna.properties:
         name = prop.identifier
-        if name == "rna_type" or prop.type == 'COLLECTION':
+        # Not what Blender is removing: it warns, and a later version has it no more.
+        if name == "rna_type" or prop.type == 'COLLECTION' or \
+                getattr(prop, "is_deprecated", False):
             continue
         try:
             value = getattr(struct, name)
@@ -5585,6 +5587,14 @@ def _rna_values(struct, depth=1):
             value = tuple(tuple(item) if hasattr(item, "__len__") else item for item in value)
         values.append((name, value))
     return values
+
+
+def _used_tree(owner):
+    """The node tree a material or world renders with, None if it has none in use. Not
+    use_nodes in Blender 5: it warns there, the tree is always used."""
+    if bpy.app.version < (5, 0, 0) and not owner.use_nodes:
+        return None
+    return owner.node_tree
 
 
 def _tree_print(tree, seen):
@@ -5614,6 +5624,16 @@ def _tree_print(tree, seen):
     return (nodes, links)
 
 
+def _compositor_print(scene, seen):
+    """The compositor: since Blender 5.3 effects with a node group each, before one tree."""
+    effects = getattr(scene, "compositor_effects", None)
+    if effects is not None:
+        return [(effect.name, effect.enable_for_render, _tree_print(effect.node_group, seen))
+                for effect in effects]
+    return _tree_print(getattr(scene, "compositing_node_group", None) or
+                       getattr(scene, "node_tree", None), seen)
+
+
 def _frame_print(scene, frame):
     """A fingerprint of what the scene shows in the frame: the render settings, the world and
     the compositor, and of each object that renders: its place, its evaluated geometry (points,
@@ -5629,8 +5649,7 @@ def _frame_print(scene, frame):
              scene.camera.name_full if scene.camera else None,
              _tree_print(scene.world.node_tree if scene.world else None, seen),
              _rna_values(scene.world, 0) if scene.world else None,
-             _tree_print(getattr(scene, "compositing_node_group", None) or
-                         getattr(scene, "node_tree", None), seen)]
+             _compositor_print(scene, seen)]
     digest = hashlib.sha1(repr(parts).encode("utf-8"))
     materials = {}
     for instance in depsgraph.object_instances:
@@ -5662,7 +5681,7 @@ def _frame_print(scene, frame):
             if material.name_full not in materials:
                 materials[material.name_full] = repr((
                     _rna_values(material, 0),
-                    _tree_print(material.node_tree if material.use_nodes else None, seen)))
+                    _tree_print(_used_tree(material), seen)))
             digest.update(materials[material.name_full].encode("utf-8"))
     return digest.hexdigest()[:16]
 

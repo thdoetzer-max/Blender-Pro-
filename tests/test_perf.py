@@ -182,6 +182,12 @@ def test_changed(agent):
     agent("run", "-c", "bpy.context.scene.render.resolution_x = 80")
     found = rendered(agent)
     check("a setting of the render changed: all", found == (4, 0), str(found))
+    agent("run", "-c", "post(vignette=0.5)")
+    found = rendered(agent)
+    check("an effect of the compositor: all", found == (4, 0), str(found))
+    agent("run", "-c", "post(vignette=0.8)")
+    found = rendered(agent)
+    check("its strength: all again", found == (4, 0), str(found))
     found = rendered(agent, "--draft")
     check("as drafts: all, they differ from the full ones", found == (4, 0), str(found))
     agent("render", "out/c")
@@ -196,6 +202,15 @@ def test_changed(agent):
     check("and none when nothing changed", code == 0 and
           out.strip() == "nothing to render: the frames in out/c are there, unchanged",
           out + err)
+    # Blender warns once in a process about what it is removing: a fresh one, the file opened.
+    agent("save", "out/c.blend")
+    agent("restart")
+    code, out, err = agent("run", "-c", "bpy.ops.wm.open_mainfile(filepath='out/c.blend')\n"
+                           "import warnings\nwith warnings.catch_warnings():\n"
+                           "    warnings.simplefilter('error')\n"
+                           "    result = len(_aif['_frame_print'](bpy.context.scene, 1))")
+    check("the fingerprint uses no API that Blender is removing (Material.use_nodes in 5.x)",
+          code == 0 and out.strip() == "16", out + err)
 
 
 def estimate(agent, folder="out/e", *argv):
