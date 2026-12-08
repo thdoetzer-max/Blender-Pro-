@@ -446,10 +446,13 @@ def test_hosts(agent, base, blender):
     check("and its folder there is removed", remote_left(remote) == [], str(os.listdir(remote)))
     if os.path.isdir("/proc"):
         left = []
+        here = os.path.realpath(remote) + os.sep
         for pid in os.listdir("/proc"):
             with contextlib.suppress(OSError):
                 with open("/proc/{:s}/cmdline".format(pid), "rb") as fh:
-                    if b"job.py" in fh.read():
+                    # The job of this test: it runs in a folder of REMOTE (suites run side by side).
+                    if b"job.py" in fh.read() and os.path.realpath(
+                            "/proc/{:s}/cwd".format(pid)).startswith(here):
                         left.append(pid)
         check("and no Blender renders on there", left == [], str(left))
     for name in ("BLENDER_AI_FIRST_SSH", "BLENDER_AI_FIRST_SCP",

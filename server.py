@@ -561,45 +561,72 @@ def _quiet_install():
 def _asleep_on(lock):
     """
     Where the connection thread of a job sleeps while its step runs, before Blender 5: in the C
-    call of `acquire`, until `_job_finish` lets go of the lock. `_until_asleep` looks for it here.
+    call of `acquire`, until `_job_finish` lets go of the lock. `_until_parked` looks for it here.
     """
     lock.acquire()
 
 
-def _asleep_call():
-    """The offset of the call in `_asleep_on`: a thread whose frame is there is in that C call."""
+def _parked_points():
+    """
+    {code: offsets} of the calls in C where a thread of the channel sleeps, before Blender 5: in
+    `_asleep_on` (a job's connection thread), in a blocking acquire of Condition.wait (an idle
+    worker, queue.get), in accept (the server thread), in recv_into (a connection thread that
+    waits for the next request). A frame at one of them runs no Python until woken.
+    """
     import dis
+    import socket
+    import threading
 
-    calls = [instruction.offset for instruction in dis.get_instructions(_asleep_on)
-             if instruction.opname in ("CALL", "CALL_METHOD", "CALL_FUNCTION")]
-    return calls[-1] if calls else None
+    def calls(code, names):
+        found, wanted = [], False
+        for instruction in dis.get_instructions(code):
+            if instruction.opname in ("LOAD_METHOD", "LOAD_ATTR") and \
+                    instruction.argval in names:
+                wanted = True
+            elif wanted and instruction.opname in ("CALL", "CALL_METHOD", "CALL_FUNCTION"):
+                found.append(instruction.offset)
+                wanted = False
+        return found
+
+    waits = calls(threading.Condition.wait.__code__, ("acquire",))
+    points = {
+        _asleep_on.__code__: set(calls(_asleep_on.__code__, ("acquire",))),
+        # The first acquire is of a new lock, it returns at once; the last does not block.
+        threading.Condition.wait.__code__: set(waits[1:3] if len(waits) == 4 else waits[1:-1]),
+        socket.socket.accept.__code__: set(calls(socket.socket.accept.__code__, ("_accept",))),
+        socket.SocketIO.readinto.__code__: set(calls(socket.SocketIO.readinto.__code__,
+                                                     ("recv_into",))),
+    }
+    return points
 
 
-_ASLEEP_CALL = _asleep_call()
-# How long the main thread waits for a connection thread to sleep, at most (`_until_asleep`).
+_PARKED = _parked_points()
+# How long the main thread waits for the channel's threads to sleep, at most (`_until_parked`).
 ASLEEP_WAIT = 2.0
 
 
-def _until_asleep(job):
+def _until_parked():
     """
-    Before Blender 5: wait until the connection thread of ``job`` sleeps in `_asleep_on`. Up to
-    there it runs Python after it queued the job; preempted half way (a busy machine), it went on
-    while the step's first operator (the undo push) had let go of Python's lock, and Blender 4.x
-    crashed. A frame in that call stays there until the job is done: it runs no Python before.
+    Before Blender 5: wait until every thread of the channel ("ai_first_...") sleeps in one of
+    `_PARKED`. Until then one runs Python: the connection thread of the job on its way from
+    queueing it to `_asleep_on`, the one of the job before on its way back from its answer.
+    Preempted half way (a busy machine), it went on while the step's first operator (the undo
+    push) had let go of Python's lock, and Blender 4.x crashed.
     """
     import sys
+    import threading
     import time
 
-    ident = job.get("thread")
-    if ident is None or _ASLEEP_CALL is None:
-        return
+    ours = {thread.ident for thread in threading.enumerate()
+            if thread.name.startswith("ai_first_") and thread is not threading.current_thread()}
     end = time.monotonic() + ASLEEP_WAIT
     while time.monotonic() < end:
-        frame = sys._current_frames().get(ident)
-        if frame is None or (frame.f_code is _asleep_on.__code__ and
-                             frame.f_lasti == _ASLEEP_CALL):
+        frames = sys._current_frames()
+        if all(ident not in frames or
+               frames[ident].f_lasti in _PARKED.get(frames[ident].f_code, ())
+               for ident in ours):
             return
-        # Lets go of Python's lock: the connection thread gets there.
+        # Lets go of Python's lock: those threads get there.
         time.sleep(0.0005)
 
 
@@ -2419,8 +2446,7 @@ def _connection_handle(state, connection):
                     "progress_sent": [None, None],
                 }
                 if _quiet:
-                    # This thread sleeps in `_asleep_on` before the step runs (`_until_asleep`).
-                    job["thread"] = threading.get_ident()
+                    # This thread sleeps in `_asleep_on` before the step runs (`_until_parked`).
                     job["asleep"] = threading.Lock()
                     job["asleep"].acquire()
                 asleep = job.get("asleep")
@@ -2863,7 +2889,7 @@ def serve():
                 # The agent works already (start's ping is no work): no picture of its own now.
                 warm = False
             if _quiet:
-                _until_asleep(job)
+                _until_parked()
             response = _job_run(state, job)
             _job_finish(job, response or {"ok": False, "error": "Not run, its client left"})
             if _quiet:

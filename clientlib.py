@@ -2822,8 +2822,15 @@ class Cancelled(Exception):
     pass
 
 
+cancelling = []
+
+
 def cancelled(*_):
-    raise Cancelled()
+    # Once: jobs --cancel writes the cancel file and sends SIGTERM; the second of them, while the
+    # job there is being stopped, would cut that short (frames not fetched, its folder left).
+    if not cancelling:
+        cancelling.append(True)
+        raise Cancelled()
 
 
 # jobs --cancel ends this process with SIGTERM: the job there is stopped first.
@@ -2874,7 +2881,7 @@ try:
     threading.Thread(target=read, daemon=True).start()
     while True:
         if os.path.exists(JOB["state"] + ".cancel"):
-            raise Cancelled()
+            cancelled()
         try:
             line = lines.get(timeout=0.5)
         except queue.Empty:
@@ -2894,8 +2901,10 @@ try:
     write(state="done", done=done, seconds=time.time() - began)
 except Cancelled:
     if there.get("pid"):
-        subprocess.run(SSH + ["kill %d" % there["pid"]], capture_output=True,
-                       stdin=subprocess.DEVNULL)
+        # Until it has ended (5 s at most): a frame it writes later would make its folder again.
+        subprocess.run(SSH + ["kill {{0}}; i=0; while kill -0 {{0}} 2>/dev/null && [ $i -lt 50 ]; "
+                              "do sleep 0.1; i=$((i+1)); done".format(there["pid"])],
+                       capture_output=True, stdin=subprocess.DEVNULL)
     if process:
         process.kill()
     # The frames done there, as render --detach keeps them.
@@ -3098,7 +3107,8 @@ def show_jobs(blender, out, cancel=None):
             if state.get("pid") and pid_alive(state["pid"]):
                 with contextlib.suppress(OSError):
                     os.kill(state["pid"], signal.SIGTERM)
-            for _ in range(50):
+            # A job on another machine stops the Blender there and fetches its frames first.
+            for _ in range(300 if state.get("host", "here") != "here" else 50):
                 if not state.get("pid") or not pid_alive(state["pid"]):
                     break
                 time.sleep(0.1)

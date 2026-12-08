@@ -172,6 +172,41 @@ def test_asleep():
             result and "_asleep_on" not in result[1] for result in results), results[:1])
 
 
+# A thread of the channel's name that sleeps 0.3 s, then waits on an event: _until_parked of the
+# server must wait for it to get there; one that waits already does not hold it up.
+PROBE = """import sys, threading, time
+frame = sys._getframe()
+while frame is not None and "_until_parked" not in frame.f_globals:
+    frame = frame.f_back
+until_parked = frame.f_globals["_until_parked"]
+woken = threading.Event()
+def probe(pause):
+    time.sleep(pause)
+    woken.wait()
+took = []
+for pause in (0.3, 0.0):
+    thread = threading.Thread(target=probe, args=(pause,), name="ai_first_probe")
+    thread.start()
+    time.sleep(0.05)
+    began = time.monotonic()
+    until_parked()
+    took.append(round(time.monotonic() - began, 2))
+    woken.set()
+    thread.join()
+    woken.clear()
+result = took
+"""
+
+
+def test_parked():
+    blender = client.Blender()
+    took = blender.run(PROBE)
+    blender.close()
+    check("before a step the channel waits for each of its threads to sleep where it runs no "
+          "Python (one 0.25 s away from it: about that long; one there: at once)",
+          isinstance(took, list) and 0.15 <= took[0] <= 1.0 and took[1] < 0.1, str(took))
+
+
 def test_quit(process, directory):
     path = os.path.join(directory, "session-{:d}.json".format(process.pid))
     existed = os.path.exists(path)
@@ -196,7 +231,7 @@ def main():
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
         process, session = start(blender, directory)
         tests = ((test_timeout, session), (test_client, session), (test_race,), (test_asleep,),
-                 (test_quit, process, directory))
+                 (test_parked,), (test_quit, process, directory))
         try:
             for test, *args in tests:
                 try:
