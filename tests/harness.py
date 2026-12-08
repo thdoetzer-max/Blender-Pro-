@@ -31,6 +31,10 @@ failures = []
 # must hold only what Blender and client.py put there.
 _outputs = []
 
+# A render takes as long as it takes in a test: no agent's tool gives up after 120 s here, the
+# frames past about 80 s would go on in the background (render, wave 25). test_jobs sets it.
+os.environ.setdefault("BLENDER_AI_FIRST_RENDER_BUDGET", "0")
+
 
 def check(name, condition, detail=""):
     print(("ok    " if condition else "FAIL  ") + name + (("  [%s]" % (detail,)) if detail else ""),

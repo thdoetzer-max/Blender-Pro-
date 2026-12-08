@@ -120,7 +120,7 @@ def test_budget():
               text.startswith("12 frames in out/whole, ") and
               len(os.listdir("out/whole")) == 12, text)
     finally:
-        del os.environ["BLENDER_AI_FIRST_RENDER_BUDGET"]
+        os.environ["BLENDER_AI_FIRST_RENDER_BUDGET"] = "0"
 
 
 def test_help():

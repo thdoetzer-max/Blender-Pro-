@@ -417,6 +417,9 @@ def main(argv=None):
     args = parse(sys.argv[1:] if argv is None else argv)
     base = tempfile.mkdtemp(prefix="aif-agent-bench-")
     environ = dict(os.environ, BLENDER_AI_FIRST_PORT="0", BLENDER_AI_FIRST_BLENDER=args.blender)
+    # An agent's tool gives up after 120 s: the agents render with the budget an agent has, not
+    # with none as the tests (harness).
+    environ.pop("BLENDER_AI_FIRST_RENDER_BUDGET", None)
     rows = []
     try:
         for name, brief, setup, proofs in BRIEFS:
