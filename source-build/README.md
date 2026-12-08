@@ -72,7 +72,10 @@ auf Metal), `check`, `imgstats`, `stop`. `tests/run_all.py` lief damit nicht.
 - Gebaut und benutzt nur auf macOS mit Apple Silicon. Linux und Windows: nicht versucht.
 - Der Bauweg oben ist so aufgeschrieben, wie der Build entstand. Als Ganzes von null lief er
   kein zweites Mal durch. Geprüft ist, dass der Patch zu `5f2fd03c` passt.
-- Für dieses Blender gibt es hier keine Tests in `tests/`.
+- Für dieses Blender gibt es hier keine Tests in `tests/`, die es starten.
+  `tests/test_source_build_parity.py` liest `bl_ai/` und `server.py` ohne Blender und prüft,
+  dass beide Kanäle gleich bleiben, wo sie dasselbe meinen; gewollte Unterschiede stehen dort
+  mit Begründung.
 - `doctor` meldet auf dem Mac `no GPU device` für Cycles, obwohl `use_gpu()` danach `METAL`
   einstellt und Cycles auf der Grafikkarte rendert.
 

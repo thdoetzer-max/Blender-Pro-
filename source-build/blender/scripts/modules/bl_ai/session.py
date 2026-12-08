@@ -577,6 +577,8 @@ class Session:
         :rtype: tuple[str, list[str], bool]
         """
         started = time.perf_counter()
+        # A byte order mark that an editor or Windows wrote before the code: no SyntaxError for it.
+        code = code.removeprefix("\ufeff")
         # Written before running: the calls most worth reading are those that never return.
         self._log(n=self._count + 1, code=code)
         text, images, failed = self._run(code)
@@ -591,7 +593,9 @@ class Session:
     def _log(self, **record):
         if not self.log:
             return
-        with contextlib.suppress(OSError), open(self.log, "a", encoding="utf-8") as fh:
+        # A lone surrogate in the code or the reply would raise here and fail the call.
+        with contextlib.suppress(OSError), open(self.log, "a", encoding="utf-8",
+                                               errors="backslashreplace") as fh:
             fh.write(json.dumps({"pid": os.getpid(), **record}, ensure_ascii=False) + "\n")
 
     def _run(self, code):
@@ -613,7 +617,9 @@ class Session:
             if tree.body and isinstance(tree.body[-1], ast.Expr):
                 last = tree.body.pop().value
             tree = ast.fix_missing_locations(_Watch(code, filename).visit(tree))
-            with contextlib.redirect_stdout(printed):
+            # What the code writes to stderr, its warnings included, is part of the reply too:
+            # under `serve` nobody else reads Blender's stderr.
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
                 exec(compile(tree, filename, "exec"), self.ns)
                 if last is not None:
                     value = eval(compile(ast.Expression(last), filename, "eval"), self.ns)
