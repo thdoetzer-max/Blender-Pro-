@@ -19,6 +19,12 @@ import bpy
 
 from .session import Session
 
+# Bytes of code in one call on the socket, as REQUEST_SIZE_MAX of the repo's server.py. A byte
+# count beyond it is refused before anything is read: it would make Blender allocate it.
+REQUEST_SIZE_MAX = 16 * 1024 * 1024
+# Characters of the byte count line, newline included.
+COUNT_SIZE_MAX = 16
+
 USAGE = """\
 usage: blender --factory-startup --command ai <mode>
 
@@ -171,7 +177,9 @@ def _mcp():
     # The protocol owns stdout. Blender and add-ons also print there, so move the real
     # stream to a private descriptor and point descriptor 1 at stderr before anything runs.
     sys.stdout.flush()
-    out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    # A lone surrogate the code printed (`print("\\ud800")`) can not be written as UTF-8; as
+    # `\\ud800` it stays valid JSON, and the server does not end on it.
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="backslashreplace", newline="\n")
     os.dup2(2, 1)
 
     session = Session()
@@ -232,7 +240,7 @@ def _serve(args):
     finally:
         os.umask(umask)
     # Calls that arrive during a long one wait in this queue.
-    server.listen(128)
+    server.listen(socket.SOMAXCONN)
     server.settimeout(idle)
     # Lets the launcher tell a busy session from a dead one.
     pid_path = path + ".pid"
@@ -249,15 +257,22 @@ def _serve(args):
                 connection.settimeout(None)
                 try:
                     # Framed as: byte count, newline, that many bytes of code.
-                    code = reader.read(int(reader.readline())).decode("utf-8")
-                    text, images, is_error = session.run(code)
-                    reply = "%d\n%s\n" % (is_error, _reply_text(text, images))
+                    size = int(reader.readline(COUNT_SIZE_MAX))
+                    if not 0 <= size <= REQUEST_SIZE_MAX:
+                        reply = "1\nThe request is too large\n"
+                    else:
+                        data = reader.read(size)
+                        if len(data) < size:
+                            # The caller went away half way: run nothing of it.
+                            continue
+                        text, images, is_error = session.run(data.decode("utf-8"))
+                        reply = "%d\n%s\n" % (is_error, _reply_text(text, images))
                 except SystemExit:
                     reply, stop = "0\nsession ended\n", True
                 except Exception as ex:
                     reply = "1\nai serve: bad request (%s)\n" % ex
                 try:
-                    connection.sendall(reply.encode("utf-8"))
+                    connection.sendall(reply.encode("utf-8", "backslashreplace"))
                 except OSError:
                     # The caller gave up waiting.
                     pass
