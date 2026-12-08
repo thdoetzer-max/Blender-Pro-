@@ -1580,6 +1580,22 @@ def start_blender(args, out):
     return 0
 
 
+def egl_missing():
+    """Linux without a loadable libEGL, through which Blender draws: its first picture ends it
+    (gpu.init aborts). The server skips its warm-up there (`_egl_loadable`)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+
+    for name in ("libEGL.so.1", "libEGL.so"):
+        try:
+            ctypes.CDLL(name)
+            return False
+        except OSError:
+            pass
+    return True
+
+
 def bring_up(path, no_gpu, out, sandbox=False):
     """Start the Blender at `path` and wait until it answers. Returns its state; None when it
     did not come up, said in lines on stderr."""
@@ -1593,6 +1609,9 @@ def bring_up(path, no_gpu, out, sandbox=False):
         if not no_gpu:
             out("no GPU drawing ({:s}, doctor --fix found it): Cycles on the CPU renders in place "
                 "of EEVEE and Workbench".format(why), sys.stderr)
+    elif egl_missing():
+        out("no libEGL here: look, visible and renders of EEVEE and Workbench may end Blender; "
+            "install libegl1 or start --no-gpu", sys.stderr)
     for attempt in range(2):
         try:
             process, output = launch(headless_command(path), session_dir(), environ)
@@ -3026,7 +3045,16 @@ def write(**state):
                  directory=JOB["shown"], started=JOB["started"])
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(JOB["state"] + ".tmp", JOB["state"])
+    for attempt in range(50):
+        try:
+            os.replace(JOB["state"] + ".tmp", JOB["state"])
+            break
+        except PermissionError:
+            # Windows: while the client reads the state file, it cannot be replaced (WinError
+            # 5). The client reads it in a moment: try again, for a second at most.
+            if attempt == 49:
+                raise
+            time.sleep(0.02)
     # For the job on this side of ssh (render --detach A,B), which reads what this one prints.
     print("AIF-JOB " + json.dumps(state), flush=True)
 
@@ -3101,7 +3129,16 @@ def write(**state):
                  directory=JOB["shown"], started=JOB["started"])
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(JOB["state"] + ".tmp", JOB["state"])
+    for attempt in range(50):
+        try:
+            os.replace(JOB["state"] + ".tmp", JOB["state"])
+            break
+        except PermissionError:
+            # Windows: while the client reads the state file, it cannot be replaced (WinError
+            # 5). The client reads it in a moment: try again, for a second at most.
+            if attempt == 49:
+                raise
+            time.sleep(0.02)
 
 
 def run(argv, what):
@@ -3323,7 +3360,16 @@ def write(**state):
                  sims=JOB["sims"], directory="")
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(JOB["state"] + ".tmp", JOB["state"])
+    for attempt in range(50):
+        try:
+            os.replace(JOB["state"] + ".tmp", JOB["state"])
+            break
+        except PermissionError:
+            # Windows: while the client reads the state file, it cannot be replaced (WinError
+            # 5). The client reads it in a moment: try again, for a second at most.
+            if attempt == 49:
+                raise
+            time.sleep(0.02)
 
 began = time.time()
 shown = [0.0]

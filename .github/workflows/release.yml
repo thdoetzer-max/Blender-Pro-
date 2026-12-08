@@ -1,0 +1,97 @@
+# A release from a tag v0.WAVE.N (the version of pyproject.toml): wheel and sdist, installed and
+# tried the way an agent starts (init, help, recipe), then a GitHub release with the notes of that
+# wave's row in ROADMAP.md (.github/release_notes.py; a tag that is not the version fails here).
+# On a pull request or by hand (workflow_dispatch) only the build and the smoke test run.
+# PyPI: prepared for Trusted Publishing (environment pypi, no token), switched off by `if: false`
+# until the project on PyPI trusts this workflow.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/release_notes.py"
+      - "pyproject.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      # The tag, or on a pull request and by hand the tag the version would get.
+      - name: Release notes from ROADMAP.md
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then tag="${GITHUB_REF_NAME}"; else
+            tag="v$(python3 -c "import sys; sys.path.insert(0, '.github'); import release_notes; print(release_notes.version())")"
+          fi
+          python3 .github/release_notes.py "$tag" > notes.md
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          head -c 600 notes.md
+      - name: Wheel and sdist
+        run: |
+          python3 -m pip install -q build
+          python3 -m build
+          ls -l dist
+      - name: Installed, as an agent starts (without Blender)
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q --no-deps dist/*.whl
+          /tmp/venv/bin/blender-ai-first init /tmp/agent
+          cd /tmp/agent
+          test -f CLAUDE.md && test -f .claude/settings.json
+          /tmp/venv/bin/python client.py help > help.txt && head -3 help.txt
+          /tmp/venv/bin/python client.py recipe | head -3
+          # The sdist builds a wheel of its own too.
+          /tmp/venv/bin/pip install -q --no-deps --force-reinstall "$GITHUB_WORKSPACE"/dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            dist/
+            notes.md
+
+  github-release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+      - name: GitHub release with the wheel and the sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* -R "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" --notes-file notes.md
+
+  pypi:
+    needs: build
+    # Off until a Trusted Publisher for this repository, this file and environment pypi is set up
+    # on pypi.org; then: if: github.ref_type == 'tag'
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: pypi
+      url: https://pypi.org/p/blender-ai-first
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

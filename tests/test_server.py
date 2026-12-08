@@ -95,6 +95,11 @@ def test_limits(session, process):
           answer == {"ok": False, "error": "Invalid token"} and took >= 0.2, "%.2f s" % took)
     for _ in range(9):
         raw(session, token="wrong", type="ping")
+    # Its output comes through a pipe and a reader thread: on a busy runner later than 0.2 s.
+    waited = time.monotonic() + 10.0
+    while "requests with a wrong token in a minute" not in harness.output(process) and \
+            time.monotonic() < waited:
+        time.sleep(0.05)
     time.sleep(0.2)
     told = harness.output(process).count("requests with a wrong token in a minute")
     check("10 in a minute: Blender's output tells of them, once", told == 1, str(told))
@@ -130,10 +135,11 @@ def hang_up(session, code, read=0):
             sock.recv(read)
 
 
-def launch(command, directory, cwd=None, session_dir=None, timeout=120.0):
+def launch(command, directory, cwd=None, session_dir=None, timeout=120.0, **extra):
     """Like harness.start, with a command and a working directory of its own.
-    The session file is looked for in `directory`, Blender is told `session_dir`."""
-    process = spawn(command, cwd=cwd, env=environment(session_dir or directory))
+    The session file is looked for in `directory`, Blender is told `session_dir`; `extra`
+    are more environment variables."""
+    process = spawn(command, cwd=cwd, env=environment(session_dir or directory, **extra))
     path = os.path.join(directory, "session-%d.json" % process.pid)
     end = time.monotonic() + timeout
     while time.monotonic() < end and process.poll() is None:
@@ -436,10 +442,16 @@ def test_terminate(blender, base, started):
     process, session = start(blender, directory)
     started.append(process)
     answers = []
-    asking = threading.Thread(target=lambda: answers.append(
-        raw(session, code="while True:\n    pass")[0]))
+    # The code marks that it runs: SIGTERM before that (Blender still busy with its warm-up
+    # picture, slow on the macOS runner) would test something else.
+    marker = os.path.join(base, "terminate-running")
+    asking = threading.Thread(target=lambda: answers.append(raw(
+        session, code="open({!r}, 'w').close()\nwhile True:\n    pass".format(marker))[0]))
     asking.start()
-    time.sleep(0.5)
+    waited = time.monotonic() + 30.0
+    while not os.path.exists(marker) and time.monotonic() < waited:
+        time.sleep(0.05)
+    time.sleep(0.1)
     os.kill(process.pid, signal.SIGTERM)
     code = ended(process, 5.0)
     asking.join(10)
@@ -523,6 +535,36 @@ def test_relative_directory(blender, base, started):
               code, os.listdir(sessions)))
 
 
+def test_timer_thread(blender, base, started):
+    """Blender 4.x on Windows has no SIGALRM: a thread keeps the time limit of a step there
+    (server.py, `_Timer`). BLENDER_AI_FIRST_TIMER=thread makes any Blender work like that."""
+    directory = os.path.join(base, "timer")
+    os.makedirs(directory, mode=0o700)
+    process, session = launch(headless_command(blender), directory,
+                              BLENDER_AI_FIRST_TIMER="thread")
+    started.append(process)
+    began = time.monotonic()
+    answer = raw(session, code="while True:\n    pass", timeout=3)[0]
+    took = time.monotonic() - began
+    check("without SIGALRM, an endless loop is stopped after its 3 s",
+          answer.get("ok") is False and 2.9 <= took < 6.0 and
+          answer.get("error", "").endswith(STOPPED.format("3")),
+          "%.2f s, %s" % (took, str(answer)[-200:]))
+    answer = raw(session, code="result = 7")[0]
+    check("and Blender works on after it", answer.get("result") == 7, str(answer)[:200])
+    answer = raw(session, code="while True:\n    try:\n        x = 1\n"
+                 "    except Exception:\n        pass", timeout=0.5)[0]
+    check("except Exception in the code does not catch that stop either",
+          answer.get("error", "").endswith(STOPPED.format("0.5")), str(answer)[-200:])
+    answer = raw(session, code="import time\ntime.sleep(0.6)\nresult = 8", timeout=5)[0]
+    time.sleep(0.5)
+    later = raw(session, code="import time\ntime.sleep(5.2)\nresult = 9", timeout=0)[0]
+    check("a step that ends in its time is not stopped, nor is the next one later",
+          answer.get("result") == 8 and later.get("result") == 9,
+          "{!s} | {!s}".format(str(answer)[:200], str(later)[:200]))
+    quit_blender(process, session)
+
+
 def main():
     blender = blender_path()
     started = []
@@ -546,7 +588,8 @@ def main():
                  (test_latency, session), (test_quit, process, directory),
                  (test_terminate, blender, base, started), (test_sigpipe, blender, base, started),
                  (test_private_directory, blender, base, started),
-                 (test_relative_directory, blender, base, started))
+                 (test_relative_directory, blender, base, started),
+                 (test_timer_thread, blender, base, started))
         try:
             for test, *args in tests:
                 try:

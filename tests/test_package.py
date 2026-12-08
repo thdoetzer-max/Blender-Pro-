@@ -5,7 +5,8 @@ init from this folder works too, and start finds a bpy in its own Python.
 
     python3 tests/test_package.py /path/to/blender       # or a Python with the bpy module
 
-The Docker image (Dockerfile) is built and tried by hand: docker build -t blender-ai-first .
+The version is 0.WAVE.N of the highest wave in ROADMAP.md (.github/release_notes.py gives a tag its
+notes). The Docker image is built and tried by .github/workflows/docker.yml, the release by release.yml.
 """
 import ast
 import os
@@ -122,8 +123,30 @@ def test_find(blender):
               and os.path.samefile(found, blender), text)
 
 
+def test_version():
+    # The version is 0.WAVE.0: the release of a tag takes its notes from that wave's row.
+    sys.path.insert(0, os.path.join(ROOT, ".github"))
+    import release_notes
+    highest = max(release_notes.waves())
+    have = release_notes.version()
+    check("the version of pyproject.toml is 0.<highest wave of ROADMAP.md>.N",
+          have is not None and have.startswith("0.%d." % highest), "%s, wave %d" % (have, highest))
+    text = release_notes.notes("v" + have) if have else ""
+    check("the release notes of its tag are the row of that wave",
+          text.startswith("Wave %d: " % highest) and release_notes.waves()[highest][1] in text,
+          text[:200])
+    for tag in ("v0.1.0", "v%s.1" % have, "v0.999.0"):
+        try:
+            release_notes.notes(tag)
+            refused = False
+        except ValueError:
+            refused = True
+        check("a tag that is not the version is refused: " + tag, refused)
+
+
 def main():
     blender = os.path.abspath(blender_path())
+    test_version()
     with tempfile.TemporaryDirectory() as base:
         test_here(base)
         test_find(blender)

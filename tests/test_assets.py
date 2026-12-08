@@ -13,7 +13,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from harness import blender_path, check, finish, start, stop  # noqa: E402
-from test_helpers import close, get, new_scene  # noqa: E402
+from test_helpers import get, new_scene  # noqa: E402
 from test_qc import cli  # noqa: E402
 
 # A model at a silly scale, as files from elsewhere come: a table 100 times too big, 50 m up.

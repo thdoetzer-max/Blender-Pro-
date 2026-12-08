@@ -244,14 +244,6 @@ def red_center(path):
     return (sum(xs) / len(xs) if xs else None), len(xs)
 
 
-    # An ended process whose parent has not waited for it yet is gone as well.
-    try:
-        with open("/proc/{:d}/stat".format(pid), encoding="utf-8") as fh:
-            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return True
-
-
 def processes_of(session):
     """Processes that run with this session directory in their environment, None without
     /proc. Each process the test brings up, Blender included, has it from the client."""
