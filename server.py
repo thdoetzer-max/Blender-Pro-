@@ -184,8 +184,9 @@ class _State:
         self.started = time.monotonic()
         self.token = ""
         # When requests with a wrong token came, by time.monotonic(), of the last minute; and
-        # when Blender's output last told of them.
-        self.wrong = [[], 0.0]
+        # when Blender's output last told of them. Never yet: not 0.0, time.monotonic() counts
+        # from the start of the machine, less than a minute on a fresh CI runner.
+        self.wrong = [[], float("-inf")]
 
 
 _state = None
