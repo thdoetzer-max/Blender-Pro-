@@ -115,7 +115,9 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
 - Blender 4.2 bis 4.5 stürzen ab, wenn ein zweiter Python-Thread läuft, während Operatoren
   arbeiten (Datei laden, Undo). Dort schlafen die Threads des Kanals deshalb, solange ein
   Schritt läuft, und ein SIGALRM alle 0,25 s übernimmt Zeitlimit, Abbruch und Fortschritt.
-  Unter Windows gibt es kein SIGALRM: Dort hat ein Schritt mit 4.x kein Zeitlimit. Das
+  Unter Windows gibt es kein SIGALRM: Dort hält ein eigener Thread das Zeitlimit (er wacht nur
+  auf, wenn die Zeit um ist); einen Aufruf in C (`time.sleep`, Rendern) beendet er erst, wenn
+  der zurückkehrt, und einen Client, der aufgelegt hat, bemerkt er nicht. Das
   bpy-Modul 4.4 braucht `numpy<2`, das von 4.2 hat keinen Ton (`video --audio` sagt es). Einmal
   in vielen Läufen stürzte 4.5 beim Rendern ab (Segfault in Python 3.11), nicht reproduzierbar.
 - Ohne GPU rendert `engine="AUTO"` (Standard) mit Cycles; EEVEE braucht auf der CPU (llvmpipe)
