@@ -315,11 +315,15 @@ def _memory_note():
 
 
 # What start --sandbox stops in the agent's code (audit events, PEP 578): other programs, the
-# network, signals to other processes; and every event of ctypes, which could undo all of it.
+# network (names too), signals; and every event of ctypes, which could undo all of it. The
+# names of _posixsubprocess and _signal have no event of their own: _sandbox gives them one.
 SANDBOX_EVENTS = frozenset((
     "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
     "os.forkpty", "os.startfile", "os.kill", "os.killpg", "socket.connect", "socket.bind",
-    "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "urllib.Request",
+    "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
+    "socket.gethostbyaddr", "socket.getnameinfo", "urllib.Request", "_winapi.CreateProcess",
+    "_posixsubprocess.fork_exec", "signal.pthread_kill", "signal.signal", "signal.alarm",
+    "signal.setitimer", "signal.siginterrupt", "signal.raise_signal",
 ))
 
 
@@ -332,31 +336,117 @@ def _sandbox_on():
 def _sandbox():
     """
     start --sandbox: an audit hook that refuses SANDBOX_EVENTS to the agent's code. Code is the
-    agent's when a frame of CODE_NAME (or a function it defined, called later by a timer or a
-    handler) is on the stack below the event, with no frame of this file in between: so the
-    channel itself, its time limit (ctypes) and its memory reading stay as they are. A hook
+    agent's when a frame of CODE_NAME, or of code the agent's code compiled (exec, compile,
+    bpy.utils.execfile, an import of its own file; not a file of Python or Blender), is on the
+    stack below the event with no frame of this file in between, or when it runs in a thread
+    the agent started: so a handler or thread of the agent is refused later too, the channel
+    itself, its time limit (ctypes, signals) and its memory reading stay as they are. A hook
     cannot be removed again. A guard against code that should not do so, no security boundary:
-    the channel runs any code of whoever has the token.
+    the channel runs any code of whoever has the token, and ctypes objects loaded before (no
+    event) can still write any memory.
     """
+    import os
     import sys
+    import threading
+    import weakref
+
+    import bpy
 
     own = _sandbox.__code__.co_filename
+    agent_files = {CODE_NAME}
+    agent_threads = weakref.WeakSet()
+    wrappers = set()
+    roots = [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix]
+    for kind in ("LOCAL", "SYSTEM"):
+        try:
+            roots.append(bpy.utils.resource_path(kind))
+        except Exception:
+            pass
+    roots = tuple(os.path.join(os.path.normcase(os.path.abspath(root)), "")
+                  for root in roots if root)
 
-    def hook(event, _args):
-        if event not in SANDBOX_EVENTS and not event.startswith("ctypes."):
-            return
-        frame = sys._getframe(1)
+    def python_or_blender(name):
+        return os.path.isabs(name) and os.path.normcase(os.path.abspath(name)).startswith(roots)
+
+    def agents(frame):
+        """True: the agent's code is below, False: this file is first, None: neither."""
         while frame is not None:
             name = frame.f_code.co_filename
-            if name == own:
-                return
-            if name == CODE_NAME:
-                raise PermissionError(
-                    "{:s}: not in this Blender, it runs in a sandbox (start --sandbox): no "
-                    "other programs, network or ctypes".format(event))
+            if name == own and frame.f_code not in wrappers:
+                return False
+            if name in agent_files:
+                return True
             frame = frame.f_back
+        return None
+
+    def refuse(event):
+        raise PermissionError(
+            "{:s}: not in this Blender, it runs in a sandbox (start --sandbox): no other "
+            "programs, network, signals or ctypes".format(event))
+
+    def hook(event, args):
+        if event in ("compile", "exec", "code.__new__", "_thread.start_new_thread",
+                     "_thread.start_joinable_thread"):
+            if not agents(sys._getframe(1)):
+                return
+            if event.startswith("_thread."):
+                thread = getattr(args[0], "__self__", None)
+                if not isinstance(thread, threading.Thread):
+                    refuse(event)
+                agent_threads.add(thread)
+                return
+            name = getattr(args[0], "co_filename", None) if event == "exec" else args[1]
+            if name == own:
+                refuse(event + " under the name of the channel")
+            if isinstance(name, str) and not python_or_blender(name):
+                agent_files.add(name)
+            return
+        if event not in SANDBOX_EVENTS and not event.startswith("ctypes."):
+            return
+        try:
+            frame = sys._getframe(1)
+        except ValueError:
+            # Called from C with no Python below: a builtin the agent handed to a callback.
+            refuse(event)
+        found = agents(frame)
+        if found or (found is None and threading.current_thread() in agent_threads):
+            refuse(event)
+
+    def audited(module, name, event):
+        original = getattr(module, name, None)
+        if original is None:
+            return
+
+        def wrapper(*args, **kwargs):
+            sys.audit(event, *args)
+            return original(*args, **kwargs)
+
+        wrapper.__name__ = wrapper.__qualname__ = name
+        wrapper.__doc__ = original.__doc__
+        wrappers.add(wrapper.__code__)
+        setattr(module, name, wrapper)
+        return original, wrapper
 
     sys.addaudithook(hook)
+    import signal
+    import _signal
+    for name in ("signal", "alarm", "setitimer", "siginterrupt", "raise_signal"):
+        done = audited(_signal, name, "signal." + name)
+        if done and getattr(signal, name, None) is done[0]:
+            setattr(signal, name, done[1])
+    if os.name != "nt":
+        import subprocess
+        import _posixsubprocess
+        done = audited(_posixsubprocess, "fork_exec", "_posixsubprocess.fork_exec")
+        if done and getattr(subprocess, "_fork_exec", None) is done[0]:
+            subprocess._fork_exec = done[1]
+    if sys.version_info < (3, 12):
+        # Python 3.11 (Blender 4.x) has no event for a new thread.
+        import _thread
+        for name in ("start_new_thread", "start_new"):
+            done = audited(_thread, name, "_thread.start_new_thread")
+            if done and getattr(threading, "_start_new_thread", None) is done[0]:
+                threading._start_new_thread = done[1]
 
 
 def _status():
