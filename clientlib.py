@@ -415,8 +415,11 @@ collider(ground)
 for i in range(3):
     box = add("cube", pbr("Crate", "#b5562f"), "Box%d" % i, loc=(0, 0, 0.5 + i * 1.02), size=1)
     rigid(box, shape="BOX")
-ball = add("sphere", pbr("Ball", "#2f63b5"), "Ball", loc=(0.35, 0, 6), radius=0.45)
+ball = add("sphere", pbr("Ball", "#2f63b5"), "Ball", loc=(0.6, 0, 6), radius=0.45)
 rigid(ball, shape="SPHERE", mass=8)
+# A heavy ball: finer steps, else it sinks into the box where it hits.
+bpy.context.scene.rigidbody_world.substeps_per_frame = 20
+bpy.context.scene.rigidbody_world.solver_iterations = 20
 camera((0, -14, 4), (0, 0, 2.8))
 bake()
 ''', 'track Ball --step 12; ' + RECIPE_FILM),
@@ -2277,6 +2280,8 @@ def build_parser():
     track.add_argument("--start", type=int)
     track.add_argument("--end", type=int)
     track.add_argument("--step", type=positive)
+    track.add_argument("--csv", metavar="FILE", help="every frame of every object, comma "
+                       "separated, into FILE")
 
     importer = commands.add_parser("import", help="a model file in, scaled and on the ground")
     importer.add_argument("file")
@@ -2606,8 +2611,14 @@ def command(args, blender, out, stdin):
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
     elif name == "track":
-        found, text = blender.run("result = _aif['aif_track']({!r}, {!r}, {!r}, {!r})".format(
-            args.name, args.start, args.end, args.step), kit=True)
+        found, text = blender.run(
+            "result = _aif['aif_track']({!r}, {!r}, {!r}, {!r}, csv={!r})".format(
+                args.name, args.start, args.end, args.step, bool(args.csv)), kit=True)
+        if found and args.csv:
+            with open(target(args.csv), "w") as f:
+                f.write(text)
+            out("{:d} rows to {:s}".format(text.count("\n") - 1, args.csv))
+            return 0, 0
         out(text, None if found else sys.stderr)
         return (0 if found else 1), 0
     elif name == "import":

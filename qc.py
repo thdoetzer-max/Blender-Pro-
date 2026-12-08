@@ -753,20 +753,42 @@ def _qc21_intersect(evaluated, names):
     return found
 
 
+# Frames that intersections of moving objects are checked at, at most.
+_MEET_FRAMES = 60
+
+
+def _qc33_near_moving(evaluated, moving):
+    """The names of the moving objects and of those whose boxes overlap one of them now."""
+    from mathutils import Vector
+    boxes = {}
+    for name, ob in evaluated.items():
+        corners = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
+        boxes[name] = ([min(c[i] for c in corners) for i in range(3)],
+                       [max(c[i] for c in corners) for i in range(3)])
+    near = {name for name in moving if name in boxes}
+    for name, (low, high) in boxes.items():
+        if name not in near and any(all(low[i] <= boxes[m][1][i] and boxes[m][0][i] <= high[i]
+                                        for i in range(3)) for m in moving if m in boxes):
+            near.add(name)
+    return near
+
+
 def _qc21_moving_meets(scene, objects, moving, meets):
     """{(name, name): first frame} of the pairs, one of them moving, that pass through each
     other in some of up to 12 frames and not in all: a ball through a wall, not a tree of
     overlapping parts. `meets`: {frame: pairs} of the frames qc_scene checked, filled up here."""
     span = scene.frame_end - scene.frame_start
+    count = min(span + 1, _MEET_FRAMES)
     before = scene.frame_current
     try:
-        for frame in sorted({scene.frame_start + round(i * span / 11) for i in range(12)} -
-                            set(meets)):
+        for frame in sorted({scene.frame_start + round(i * span / max(1, count - 1))
+                             for i in range(count)} - set(meets)):
             scene.frame_set(frame)
             depsgraph = bpy.context.evaluated_depsgraph_get()
             evaluated = {ob.name: ob.evaluated_get(depsgraph) for ob in objects}
+            names = _qc33_near_moving(evaluated, moving)
             meets[frame] = set(_qc21_intersect(evaluated, sorted(
-                set(evaluated) - _scenery(evaluated))))
+                names - _scenery(evaluated))))
     finally:
         scene.frame_set(before)
     every = set.intersection(*meets.values())
@@ -1312,6 +1334,94 @@ def _qc32_camera(scene, objects, inside, checked):
     return found
 
 
+
+# Motion: over 8 % of the picture's width a frame (across it in half a second), two frames
+# running, strobes without motion blur (one frame is a jump: a loop starting again, motion blur
+# would smear it). A camera whose
+# velocity changes by over half its top speed from one frame to the next, and three times as
+# much as it usually does a frame, jerks: a start or a stop at once changes it by all of it, a
+# corner of 90 degrees by 1.4 times; a steady circle or a fast pan turns it a little every
+# frame and is smooth.
+_FAST = 0.08
+_JERK = 0.5
+# Frames checked for motion: every frame, at most this many.
+_MOTION_FRAMES = 240
+
+
+def _qc33_motion(scene, objects, shots):
+    """W fast-motion and camera-jerk: the subjects' places on the picture and the camera's place
+    and view, frame by frame (at most _MOTION_FRAMES), within each shot."""
+    import numpy as np
+    from mathutils import Vector
+    found = []
+    total = sum(last - first + 1 for _cam, first, last in shots)
+    step = max(1, math.ceil(total / _MOTION_FRAMES))
+    now = scene.frame_current
+    fast, jerks = {}, {}
+    try:
+        for cam, first, last in shots:
+            frames = list(range(first, last + 1, step))
+            if len(frames) < 3:
+                continue
+            places, eyes, views = [], [], []
+            for frame in frames:
+                scene.frame_set(frame)
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                camera = cam.evaluated_get(depsgraph)
+                eyes.append(np.array(camera.matrix_world.translation))
+                views.append(np.array(camera.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))))
+                row = {}
+                for ob in objects:
+                    evaluated = ob.evaluated_get(depsgraph)
+                    corners = [evaluated.matrix_world @ Vector(c) for c in evaluated.bound_box]
+                    middle = sum(corners, Vector()) / 8.0
+                    box = _qc32_span(scene, camera, np.array([tuple(middle)]))
+                    if box is not None and 0 <= box[0] <= 1 and 0 <= box[2] <= 1:
+                        row[ob.name] = (box[0], box[2])
+                places.append(row)
+            quick = {}
+            for i in range(1, len(frames)):
+                for name, (x, y) in places[i].items():
+                    if name in places[i - 1]:
+                        x0, y0 = places[i - 1][name]
+                        move = math.hypot(x - x0, (y - y0) * scene.render.resolution_y /
+                                          max(1, scene.render.resolution_x)) / step
+                        if move > _FAST:
+                            quick.setdefault(name, {})[i] = move
+            for name, steps in quick.items():
+                rows = [(frames[i], move) for i, move in steps.items()
+                        if i - 1 in steps or i + 1 in steps]
+                if rows:
+                    fast.setdefault(name, []).extend(rows)
+            if _qc32_noisy(cam):
+                continue
+            # How the place and the view change a frame, and how that changes: a corner or a
+            # stop without easing changes it at once.
+            for kind, values in (("moves", np.array(eyes)), ("turns", np.array(views))):
+                velocity = np.diff(values, axis=0)
+                top = float(np.linalg.norm(velocity, axis=1).max())
+                if top <= 1e-4:
+                    continue
+                change = np.linalg.norm(np.diff(velocity, axis=0), axis=1)
+                usual = float(np.median(change)) if len(change) >= 3 else 0.0
+                for i in np.nonzero((change > _JERK * top) & (change > 3.0 * usual))[0]:
+                    jerks.setdefault(cam.name, []).append((frames[i + 1], kind))
+    finally:
+        scene.frame_set(now)
+    if fast and not scene.render.use_motion_blur:
+        found.append(["W", "fast-motion", "moves over {:.0f} % of the picture a frame, it "
+                      "strobes without motion blur: ".format(100 * _FAST) + _names(
+                          "{:s} ({:.0f} % at {:d})".format(name, 100 * max(r[1] for r in rows),
+                                                          max(rows, key=lambda r: r[1])[0])
+                          for name, rows in fast.items()) + "; film(motion_blur=True)"])
+    if jerks:
+        found.append(["W", "camera-jerk", "the camera starts or stops at once, it jerks: " +
+                      _names("{:s} {:s} ({:s})".format(name, rows[0][1], _qc32_spans(
+                          [frame for frame, _kind in rows], step)) for name, rows in
+                          jerks.items()) + "; ease(cam, \"smooth\") or ease=True"])
+    return found
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -1407,6 +1517,9 @@ def qc_scene():
     if scene.camera is not None:
         found += _qc32_camera(scene, objects, inside, sorted({
             scene.frame_start, (scene.frame_start + scene.frame_end) // 2, scene.frame_end}))
+        if scene.frame_end > scene.frame_start:
+            found += _qc33_motion(scene, [ob for ob in objects if ob.name in seen][:60],
+                                  _qc32_shots(scene))
     tiny = seen - sized
     if tiny:
         found.append(["W", "zero-size", "zero size in every checked frame, invisible: " +
@@ -1605,9 +1718,14 @@ def qc_scene():
     moving = {name for name, where in places.items() if len(where) > 1}
     moved = _qc21_moving_meets(scene, objects, moving, meets) if moving and meets else {}
     if moved:
+        # Rigid bodies that sink into each other at an impact: the simulation steps too coarse.
+        solid = any(getattr(bpy.data.objects.get(name), "rigid_body", None) is not None
+                    for pair in moved for name in pair)
         found.append(["W", "intersect", "pass through each other as they move: " + _names(
             "{:s} and {:s} (frame {:d})".format(*pair, frame) for pair, frame in
-            sorted(moved.items())) + "; track NAME shows where"])
+            sorted(moved.items())) + "; track NAME shows where" + (
+                "; rigid bodies: finer steps, bpy.context.scene.rigidbody_world."
+                "substeps_per_frame = 20, then bake()" if solid else "")])
     broken = [(name, problems) for name in shown if evaluated[name].type == 'MESH'
               for problems in [_qc21_mesh_health(evaluated[name])] if problems]
     if broken:
