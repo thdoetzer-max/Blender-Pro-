@@ -188,7 +188,7 @@ class _State:
         self.token = ""
         # When requests with a wrong token came, by time.monotonic(), of the last minute; and
         # when Blender's output last told of them.
-        self.wrong = [[], 0.0]
+        self.wrong = [[], None]
 
 
 _state = None
@@ -2391,7 +2391,10 @@ def _wrong_token(state):
     now = time.monotonic()
     with state.lock:
         times = state.wrong[0] = [t for t in state.wrong[0] if now - t < 60.0] + [now]
-        tell = len(times) >= WRONG_TOKEN_TOLD and now - state.wrong[1] >= 60.0
+        # None: never told. Not 0.0: time.monotonic() counts from the boot of the machine, a
+        # CI runner may be younger than a minute.
+        tell = len(times) >= WRONG_TOKEN_TOLD and (
+            state.wrong[1] is None or now - state.wrong[1] >= 60.0)
         if tell:
             state.wrong[1] = now
     if tell:
