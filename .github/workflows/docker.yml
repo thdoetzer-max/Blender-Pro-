@@ -33,7 +33,7 @@ jobs:
         run: |
           docker run --rm blender-ai-first sh -ec '
             python3 client.py start
-            python3 client.py run -c "add(\"cube\")"
+            python3 client.py run -c "add(\"cube\", \"#c0392b\", \"Box\")"
             python3 client.py look out/a.jpg --fast | tee look.txt
             grep -q "^out/a.jpg " look.txt
             test -s out/a.jpg
