@@ -47,6 +47,10 @@ def cli(*argv):
     return code, out.getvalue() + err.getvalue()
 
 
+# Blender 5 or newer: what the API tests expect of it (main sets it).
+FIVE = True
+
+
 def api(*argv):
     """`api ...`: (exit code, its lines), its size noted."""
     code, text = cli("api", *argv)
@@ -73,6 +77,21 @@ def starting(lines, prefix):
 def after(lines, head, count):
     """The `count` lines after the line `head`, [] when there is none."""
     return lines[lines.index(head) + 1:lines.index(head) + 1 + count] if head in lines else []
+
+
+def test_before_5():
+    """Blender 4.2 to 4.5: what api finds there, without what test_node, test_find and
+    test_types expect of the API of 5.x (Menu inputs, channelbags, deprecations)."""
+    code, lines = api("ShaderNodeBsdfPrincipled")
+    check("before Blender 5: api NODE_TYPE lists the inputs of a new node",
+          code == 0 and any(line.startswith("  Base Color") or "Base Color" in line
+                            for line in lines), short(lines))
+    code, lines = api("find", "fcurves")
+    check("api find fcurves finds Action.fcurves, where the F-curves of 4.x are",
+          code == 0 and "Action.fcurves: FCurve[]" in lines, short(lines))
+    code, lines = api("Scene", "--grep", "frame_end")
+    check("api TYPE --grep: the properties of a type", code == 0 and
+          any("frame_end" in line for line in lines), short(lines))
 
 
 def test_node():
@@ -116,8 +135,9 @@ def test_find():
           code == 0 and starting(lines, "type FCurveSample") and
           not starting(lines, "FCurveSample.co"), short(lines))
     code, lines = api("find", "emission", "color")
+    # Blender 5.4 adds ShaderNodeBsdfOpenPBR, with an input of that name too.
     check("api find searches the inputs of nodes too",
-          code == 0 and lines[:1] == ["ShaderNodeBsdfPrincipled input Emission Color: Color"],
+          code == 0 and "ShaderNodeBsdfPrincipled input Emission Color: Color" in lines[:2],
           short(lines))
     code, lines = api("find", "from_pydata")
     check("and what Blender's own Python adds to a type",
@@ -135,16 +155,19 @@ def test_enums():
     static = value("result = [i.identifier for i in "
                    "bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items]")
     code, lines = api("RenderSettings.engine")
-    # bl_rna asks the list without a context: Blender 5 names EEVEE alone there.
+    # bl_rna asks the list without a context: Blender 5 names EEVEE alone there. EEVEE is
+    # BLENDER_EEVEE_NEXT in Blender 4.2 to 4.5.
+    eevee = value("result = 'BLENDER_EEVEE' if bpy.app.version >= (5, 0, 0) else "
+                  "'BLENDER_EEVEE_NEXT'")
     check("api RenderSettings.engine lists CYCLES and WORKBENCH, which bl_rna leaves out",
           code == 0 and "CYCLES" not in static and lines[:1] == [
-              "RenderSettings.engine: enum {BLENDER_EEVEE BLENDER_WORKBENCH CYCLES} "
-              "=BLENDER_EEVEE"] and lines[1:2] == ["  Engine to use for rendering"],
+              "RenderSettings.engine: enum {{{0:s} BLENDER_WORKBENCH CYCLES}} "
+              "={0:s}".format(eevee)] and lines[1:2] == ["  Engine to use for rendering"],
           "bl_rna: %s; %s" % (static, short(lines)))
     code, lines = api("Scene.render", "--grep", "engine")
     check("a path follows pointers: Scene.render is RenderSettings",
           code == 0 and lines[0].startswith("Scene.render -> RenderSettings") and any(
-              line.startswith("engine: enum {BLENDER_EEVEE BLENDER_WORKBENCH CYCLES}")
+              line.startswith("engine: enum {{{:s} BLENDER_WORKBENCH CYCLES}}".format(eevee))
               for line in lines), short(lines))
     code, lines = api("UnitSettings.length_unit")
     check("a stand-in item (DEFAULT) is replaced by the ones that work, no default that fails",
@@ -158,8 +181,8 @@ def test_enums():
     check("a function: its call, and the items of an enum parameter that Blender fills in",
           code == 0 and lines[0].startswith("NodeTreeInterface.new_socket(name, description='', "
                                             "in_out=INPUT, socket_type, parent=None) -> ") and
-          any(line.startswith("  socket_type: {NodeSocketFloat ") and "NodeSocketGeometry" in line
-              for line in lines), short(lines))
+          any(line.startswith("  socket_type: {") and "NodeSocketFloat " in line and
+              "NodeSocketGeometry" in line for line in lines), short(lines))
 
 
 def test_types():
@@ -267,7 +290,9 @@ def test_reload():
     alive = cli("ping")[0] == 0
     check("api after a file was read: find and a type with pointers of add-ons, Blender lives",
           alive and code == 0 and code_wm == 0 and "AssetMetaData.tags: AssetTag[]" in lines and
-          not starting(lines_wm, "addon_tags"), "alive %s; %s" % (alive, short(lines)))
+          # The extensions add-on defines it; its type is named, not read from the freed one.
+          all(": " in line for line in lines_wm if line.startswith("addon_tags")),
+          "alive %s; %s" % (alive, short(lines)))
     code, lines = api("Scene.cycles", "--grep", "samples")
     check("a pointer an add-on defined leads to its type: Scene.cycles",
           code == 0 and lines[0].startswith("Scene.cycles -> CyclesRenderSettings") and
@@ -308,7 +333,7 @@ def test_cost():
     answers = [(argv, size) for argv, size, code in sizes if "--full" not in argv]
     largest = max(answers, key=lambda item: item[1])
     check("every answer stays under %d characters, the long ones are cut" % ANSWER_LIMIT,
-          len([code for _argv, _size, code in sizes if code == 0]) >= 30 and
+          len([code for _argv, _size, code in sizes if code == 0]) >= (30 if FIVE else 15) and
           all(size <= ANSWER_LIMIT for _argv, size in answers), "largest: api %s, %d" % largest)
 
 
@@ -323,8 +348,14 @@ def main():
         os.chdir(work)
         try:
             cli("run", "-c", NEW_FILE)
-            for test in (test_node, test_find, test_enums, test_types, test_operators,
-                         test_unknown, test_reload, test_leftovers, test_cost):
+            global FIVE
+            FIVE = value("result = bpy.app.version >= (5, 0, 0)")
+            if FIVE:
+                tests = (test_node, test_find, test_enums, test_types)
+            else:
+                tests = (test_before_5, test_enums)
+            for test in tests + (test_operators, test_unknown, test_reload, test_leftovers,
+                                 test_cost):
                 test()
         finally:
             os.chdir(HERE)

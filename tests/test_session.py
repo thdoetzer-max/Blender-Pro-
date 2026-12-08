@@ -93,10 +93,14 @@ def test_no_blender(directory):
           code == 1 and one_line(text) and missing in text, text.strip())
     saved = {name: os.environ.pop(name, None) for name in ("PATH", "BLENDER_AI_FIRST_BLENDER")}
     os.environ["PATH"] = os.path.join(directory, "empty")
+    # Nor where an installer puts Blender, nor this Python if it has bpy (CI).
+    found = client.install_patterns, client.module_python
+    client.install_patterns, client.module_python = (lambda: []), (lambda: None)
     try:
         code, text = cli("start")
     finally:
         os.environ.update((name, value) for name, value in saved.items() if value is not None)
+        client.install_patterns, client.module_python = found
     check("start without a Blender on the PATH: one line that says to give its path, exit 1",
           code == 1 and one_line(text) and "--blender" in text, text.strip())
     check("and nothing was started", not files(directory, "session-") and
@@ -194,8 +198,10 @@ def test_stop(directory, pid):
     blender = client.Blender(pid=pid)
     key = blender.key()
     blender.close()
+    # Next to each: how far the history was then (NAME.steps), for restore.
     check("the checkpoints are kept next to the session",
-          files(os.path.join(directory, "checkpoints-" + key), "") == ["base.blend", "empty.blend"])
+          sorted(name for name in os.listdir(os.path.join(directory, "checkpoints-" + key))
+                 if name.endswith(".blend")) == ["base.blend", "empty.blend"])
     code, text = cli("stop")
     check("stop ends Blender and prints nothing", code == 0 and text == "", text.strip())
     check("its process is gone", not client.pid_alive(pid))
@@ -227,6 +233,40 @@ def test_not_blender(directory):
         other.wait()
         listener.close()
         os.remove(planted)
+
+
+def test_names(directory, blender):
+    """Two Blenders at once, each by its name: --name NAME before the command."""
+    started = []
+    for name in ("a", "b"):
+        code, text = cli_process("--name", name, "start", "--blender", blender)
+        state = json.loads(text) if code == 0 else {}
+        started.append(state.get("pid", 0))
+        check("--name {:s} start: a Blender of that name, its state says it".format(name),
+              code == 0 and state.get("name") == name, text.strip())
+    check("two Blenders, two processes", len(set(started)) == 2 and all(
+        client.pid_alive(pid) for pid in started), str(started))
+    cli_process("--name", "a", "run", "-c", "bpy.context.scene.name = 'SceneA'")
+    code_a, text_a = cli_process("--name", "a", "run", "-c", "bpy.context.scene.name")
+    code_b, text_b = cli_process("--name", "b", "run", "-c", "bpy.context.scene.name")
+    check("each command goes to the Blender of its name",
+          (text_a.strip(), text_b.strip()) == ('"SceneA"', '"Scene"'), text_a + text_b)
+    code, text = cli_process("--name", "a", "start", "--blender", blender)
+    check("start of a name that runs: that one, no third Blender",
+          code == 0 and json.loads(text).get("pid") == started[0], text.strip())
+    code, text = cli_process("--name", "c", "ping")
+    check("a name no Blender has: no Blender, exit 2", code == 2 and
+          text.strip() == client.NO_BLENDER, text.strip())
+    code, text = cli_process("--name", "a b", "ping")
+    check("a name with other characters: refused in one line", code == 2 and
+          text.strip() == "A name of a Blender has only A-Z a-z 0-9 _ -", text.strip())
+    cli_process("--name", "a", "stop")
+    check("--name a stop ends a, b runs on", not client.pid_alive(started[0]) and
+          client.pid_alive(started[1]) and cli_process("--name", "b", "ping")[0] == 0,
+          str(started))
+    cli_process("--name", "b", "stop")
+    check("and --name b stop ends b", not client.pid_alive(started[1]), str(started))
+    return started
 
 
 def test_stuck(blender):
@@ -268,6 +308,7 @@ def main():
             test_checkpoints(directory)
             test_stop(directory, started[-1])
             test_not_blender(directory)
+            started += test_names(directory, blender)
             started.append(test_stuck(blender))
         finally:
             # Never leave a Blender of the tests behind, whatever failed.

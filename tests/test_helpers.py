@@ -63,7 +63,8 @@ def test_colors():
           close(colors[3], colors[4], 0.01), str(colors))
     code, text = error('flat("Bad", "nope")')
     check("a bad color is one short error line that names the value",
-          code == 1 and text.splitlines()[-1] == "ValueError: bad color 'nope', use '#rrggbb'",
+          code == 1 and text.splitlines()[-1] ==
+          "ValueError: bad color 'nope', use '#rrggbb' or '3200K'",
           text.strip().replace("\n", " | "))
     code, text = error('col((255, 128, 0))')
     check("so is a color from 0 to 255", code == 1 and
@@ -353,12 +354,17 @@ def test_render_setup():
         os.path.abspath("cycles.jpg")))
     check("and look renders with it", code == 0 and text == "cycles.jpg 160x90\n" and
           isinstance(lit, float) and lit > 0.1, "%s, mean %s" % (text.strip(), lit))
-    engines = get('result = [render_setup(320, 180, engine="workbench"), render_setup(320, 180)]')
-    check("WORKBENCH works too, EEVEE stays the default",
-          engines == ["BLENDER_WORKBENCH", "BLENDER_EEVEE"], str(engines))
+    engines = get('result = [render_setup(320, 180, engine="workbench"), render_setup(320, 180, '
+                  'engine="EEVEE"), render_setup(320, 180), render_setup(320, 180, engine="AUTO")]')
+    # EEVEE is BLENDER_EEVEE_NEXT in Blender 4.2 to 4.5.
+    eevee = ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
+    check("WORKBENCH and EEVEE work too; the default is AUTO (Cycles without a real GPU)",
+          engines[0] == "BLENDER_WORKBENCH" and engines[1] in eevee and
+          engines[2] == engines[3] and (engines[2] == "CYCLES" or engines[2] in eevee),
+          str(engines))
     code, text = error('render_setup(320, 180, engine="luxcore")')
     check("an unknown engine is one short line", code == 1 and text.splitlines()[-1] ==
-          "ValueError: no engine 'luxcore', use EEVEE, CYCLES or WORKBENCH",
+          "ValueError: no engine 'luxcore', use EEVEE, CYCLES, WORKBENCH or AUTO",
           text.strip().replace("\n", " | "))
 
 

@@ -70,10 +70,13 @@ def test_timeout(session):
     check("except Exception in the code does not catch the stop",
           result[0] == 1 and result[2].endswith(STOPPED.format("0.5")), show(*result))
 
-    # A call into C is not interrupted, the stop comes when it returns.
+    # A call into C is not interrupted, the stop comes when it returns. Before Blender 5 the
+    # stop is a SIGALRM (server.py, `_quiet_install`): it ends a sleep at once.
+    new = cli("run", "-c", "result = bpy.app.version >= (5, 0, 0)")[1] == "true\n"
     result = cli("run", "--timeout", "0.5", "-c", "import time\ntime.sleep(1.5)\nafter = 1")
-    check("a long call into C is stopped when it returns",
-          result[0] == 1 and result[3] >= 1.5 and
+    check("a long call into C is stopped when it returns" if new else
+          "before Blender 5, a sleep is stopped at the limit",
+          result[0] == 1 and (result[3] >= 1.5 if new else result[3] < 1.4) and
           result[2] == "line 2 of your code\n" + STOPPED.format("0.5"), show(*result))
 
     busy = "import time\nend = time.monotonic() + 0.8\nwhile time.monotonic() < end: pass"
@@ -95,6 +98,8 @@ def test_client(session):
         waits.append(blender.sock.gettimeout())
     check("the client waits at least as long as the code may run",
           waits[0] >= 5000 and waits[1] is None and waits[2] == waits[3] == 3600.0, waits)
+    check("a segfault would print where it happened: the faulthandler is on",
+          blender.run("import faulthandler\nresult = faulthandler.is_enabled()") is True)
     blender.close()
 
     # Past the client, which only sends numbers.
@@ -117,14 +122,16 @@ def test_race():
     # Work half as long as the timeout up to half as long again: the exception is sent while
     # the code runs, or when it just ended, or not at all. Each step is followed by one without
     # a timeout, which would get an exception that came too late.
+    # Windows wakes a waiting thread every 15.6 ms: there the times are five times as long.
+    unit = 0.1 if os.name == "nt" else 0.02
     stopped = other = late = 0
     for number in range(200):
-        seconds = 0.02 * (0.5 + 0.1 * (number % 11))
-        response = blender.request(type="exec", timeout=0.02, code=(
+        seconds = unit * (0.5 + 0.1 * (number % 11))
+        response = blender.request(type="exec", timeout=unit, code=(
             "import time\nend = time.perf_counter() + {:f}\n"
             "while time.perf_counter() < end: pass".format(seconds)))
         if not response["ok"]:
-            if response["error"].endswith(STOPPED.format("0.02")):
+            if response["error"].endswith(STOPPED.format("{:g}".format(unit))):
                 stopped += 1
             else:
                 other += 1
@@ -139,6 +146,65 @@ def test_race():
           response.get("ok") and response["stdout"] == "still here\n" and
           response["result"] == 1999000, response)
     blender.close()
+
+
+# What the other threads of Blender do while a step runs: the function each is in.
+THREADS = ("import sys, threading\n"
+           "main = threading.main_thread().ident\n"
+           "result = [bpy.app.version[0], sorted(frame.f_code.co_name for ident, frame in "
+           "sys._current_frames().items() if ident != main)]")
+
+
+def test_asleep():
+    """Blender 4.x crashes now and then when another Python thread runs while an operator runs:
+    the connection thread of a step must sleep before the step's first operator (its undo push)."""
+    blender = client.Blender()
+    answers = [blender.request(type="exec", code=THREADS) for _number in range(50)]
+    blender.close()
+    results = [answer.get("result") for answer in answers]
+    if all(result and result[0] < 5 for result in results):
+        asleep = [result[1].count("_asleep_on") for result in results]
+        check("Blender 4.x: in each of 50 steps the thread of the request already sleeps "
+              "(_asleep_on), no other runs Python", asleep == [1] * 50,
+              "{} {}".format(asleep[:5], results[:1]))
+    else:
+        check("Blender 5: its threads keep looking after the step", all(
+            result and "_asleep_on" not in result[1] for result in results), results[:1])
+
+
+# A thread of the channel's name that sleeps 0.3 s, then waits on an event: _until_parked of the
+# server must wait for it to get there; one that waits already does not hold it up.
+PROBE = """import sys, threading, time
+frame = sys._getframe()
+while frame is not None and "_until_parked" not in frame.f_globals:
+    frame = frame.f_back
+until_parked = frame.f_globals["_until_parked"]
+woken = threading.Event()
+def probe(pause):
+    time.sleep(pause)
+    woken.wait()
+took = []
+for pause in (0.3, 0.0):
+    thread = threading.Thread(target=probe, args=(pause,), name="ai_first_probe")
+    thread.start()
+    time.sleep(0.05)
+    began = time.monotonic()
+    until_parked()
+    took.append(round(time.monotonic() - began, 2))
+    woken.set()
+    thread.join()
+    woken.clear()
+result = took
+"""
+
+
+def test_parked():
+    blender = client.Blender()
+    took = blender.run(PROBE)
+    blender.close()
+    check("before a step the channel waits for each of its threads to sleep where it runs no "
+          "Python (one 0.25 s away from it: about that long; one there: at once)",
+          isinstance(took, list) and 0.15 <= took[0] <= 1.0 and took[1] < 0.1, str(took))
 
 
 def test_quit(process, directory):
@@ -164,8 +230,8 @@ def main():
         os.chmod(directory, 0o700)
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
         process, session = start(blender, directory)
-        tests = ((test_timeout, session), (test_client, session), (test_race,),
-                 (test_quit, process, directory))
+        tests = ((test_timeout, session), (test_client, session), (test_race,), (test_asleep,),
+                 (test_parked,), (test_quit, process, directory))
         try:
             for test, *args in tests:
                 try:

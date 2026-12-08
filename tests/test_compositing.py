@@ -117,6 +117,60 @@ def test_post():
         get('bpy.context.scene.compositing_node_group = None')
 
 
+# Before Blender 5: the nodes post() puts into the scene's own compositing tree, left to right.
+NODES = ('tree = bpy.context.scene.node_tree\n'
+         'result = [n.label for n in sorted(tree.nodes, key=lambda n: n.location.x) '
+         'if n.name.startswith("AI Post")]')
+
+
+def test_post_before_5():
+    """Blender 4.2 to 4.5 have no compositor effects and no node group of the scene: post()
+    puts its nodes into the scene's compositing tree there. Judged by the picture as in 5."""
+    new_scene()
+    get(SCENE)
+    plain = measure()
+    get('post(bloom=1.5)')
+    glow = measure()
+    check("before Blender 5, post(bloom=): the ball glows, the picture beside it is brighter",
+          isinstance(plain, list) and isinstance(glow, list) and glow[0] > plain[0] + 0.05,
+          "beside the ball {} -> {}".format(plain and plain[0], glow and glow[0]))
+    get('post(vignette=1)')
+    dark = measure()
+    check("post(vignette=1): the corners get darker, the middle stays",
+          isinstance(dark, list) and dark[1] < plain[1] * 0.8 and abs(dark[2] - plain[2]) < 0.1,
+          "corners {} -> {}, middle {} -> {}".format(plain[1], dark and dark[1], plain[2],
+                                                    dark and dark[2]))
+    get('post(contrast=1)')
+    strong = measure()
+    check("post(contrast=1): the gray around the ball moves away from the middle gray",
+          isinstance(strong, list) and abs(strong[0] - 0.5) > abs(plain[0] - 0.5) + 0.02,
+          "beside the ball {} -> {}".format(plain[0], strong and strong[0]))
+    code, text = cli("run", "-c", "post(bloom=1, contrast=0.3, vignette=0.5, grain=0.2, "
+                     "aberration=0.3)")
+    check("grain is the one effect it has not: one line says so, the rest is set",
+          code == 0 and "post(): no grain before Blender 5, the rest is set" in text, text)
+    nodes = get(NODES)
+    check("several effects in one chain, in the order they work",
+          nodes == ["Bloom", "Aberration", "Contrast", "Vignette Mask", "Vignette Blur",
+                    "Vignette"], str(nodes))
+    get('post(bloom=1)')
+    nodes = get(NODES)
+    check("post() again sets the effects anew", nodes == ["Bloom"], str(nodes))
+    get('post()')
+    back = measure()
+    nodes = get(NODES)
+    check("post() with nothing: no effect, the picture as it was",
+          nodes == [] and isinstance(back, list) and abs(back[0] - plain[0]) < 0.03 and
+          abs(back[1] - plain[1]) < 0.03, "{} vs {}".format(back, plain))
+    get('post(bloom=1.5)')
+    code, text = cli("still", "out/glow.png")
+    found = get('px = aif_pixels(os.path.abspath("out/glow.png"))[:, :, :3]\n'
+                'result = round(float(px[26:38, 14:22].mean()), 3)')
+    check("still renders with the effects too", code == 0 and isinstance(found, float) and
+          found > plain[0] + 0.05, "beside the ball {}".format(found))
+    get('post()')
+
+
 def test_help():
     code, text = cli("help", "compositing")
     check("help compositing: post()", code == 0 and "\n  post(" in text, text[:200])
@@ -132,7 +186,9 @@ def main():
         os.makedirs(work)
         os.chdir(work)
         try:
-            for test in (test_post, test_help):
+            post = test_post if get("result = bpy.app.version >= (5, 0, 0)") else \
+                test_post_before_5
+            for test in (post, test_help):
                 test()
         finally:
             os.chdir(HERE)

@@ -1,0 +1,111 @@
+# Every test, headless, with Blender as the bpy module from PyPI on Linux, Windows and macOS.
+# A failed test file becomes an annotation of the run with its failed checks (run_all.py writes
+# them), so the result can be read without the log.
+name: tests
+
+on:
+  push:
+    branches: [main, "ccr-*", "claude/**"]
+    paths-ignore: ["**.md", "source-build/**"]
+  pull_request:
+    paths-ignore: ["**.md", "source-build/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} bpy ${{ matrix.bpy }}
+    runs-on: ${{ matrix.os }}
+    # About twice what a run takes (Linux 15, Windows 25, macOS 6 minutes): a hang costs little.
+    # macOS minutes count ten times; a macOS job that hung to 90 minutes used up the account's.
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.13", bpy: "5.3.*", minutes: 35, test_seconds: 600}
+          - {os: windows-latest, python: "3.13", bpy: "5.3.*", minutes: 50, test_seconds: 600}
+          - {os: macos-latest, python: "3.13", bpy: "5.3.*", minutes: 15, test_seconds: 300}
+          # The LTS versions before 5: Python 3.11 (server.py, `_quiet_install`).
+          - {os: ubuntu-latest, python: "3.11", bpy: "4.5.*", minutes: 35, test_seconds: 600}
+          - {os: ubuntu-latest, python: "3.11", bpy: "4.2.*", minutes: 35, test_seconds: 600}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Libraries bpy loads (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libx11-6 libxrender1 libxxf86vm1 \
+            libxfixes3 libxi6 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libglx-mesa0 \
+            libgl1-mesa-dri libgomp1
+      # A Windows runner has no OpenGL 4.3 (no GPU, GDI only): Blender ends on EEVEE, Workbench
+      # and look. Mesa's OpenGL next to python.exe draws on the CPU: its Direct3D 12 driver on
+      # WARP, the software device of Windows. llvmpipe of Mesa 26 (LLVM 22) ends Blender on the
+      # compute shaders of EEVEE and Workbench, with 256- and with 128-bit vectors.
+      - name: OpenGL on the CPU, Mesa on Direct3D 12 WARP (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 26.0.3 -R pal1000/mesa-dist-win -p "mesa3d-*-release-msvc.7z" -O mesa.7z
+          7z x mesa.7z -omesa -y | Out-Null
+          $python = Split-Path "${{ steps.python.outputs.python-path }}"
+          Get-ChildItem mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll, mesa\x64\libglapi.dll, mesa\x64\dxil.dll -ErrorAction SilentlyContinue | Copy-Item -Destination $python
+          Get-ChildItem $python\*.dll | Select-Object Name
+          "GALLIUM_DRIVER=d3d12" >> $env:GITHUB_ENV
+      - name: bpy ${{ matrix.bpy }}
+        run: python -m pip install -q "bpy==${{ matrix.bpy }}"
+      - name: doctor
+        continue-on-error: true
+        run: python client.py doctor --blender "${{ steps.python.outputs.python-path }}"
+      # Each engine in a Python of its own and through the channel: where Blender ends, the
+      # log says which and how (the crash file of Blender is printed after the tests).
+      - name: engines (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          @'
+          import os, sys, bpy
+          scene = bpy.context.scene
+          scene.render.engine = sys.argv[1]
+          scene.render.resolution_x, scene.render.resolution_y = 64, 36
+          scene.render.filepath = os.path.join(os.environ["RUNNER_TEMP"], sys.argv[1] + ".png")
+          bpy.ops.render.render(write_still=True)
+          print(sys.argv[1], "renders", flush=True)
+          '@ | Set-Content $env:RUNNER_TEMP\engine.py
+          foreach ($engine in "BLENDER_WORKBENCH", "BLENDER_EEVEE", "CYCLES") {
+            python -X faulthandler $env:RUNNER_TEMP\engine.py $engine 2>&1 | Select-Object -Last 3
+            "$engine exit $LASTEXITCODE (GALLIUM_DRIVER $env:GALLIUM_DRIVER)"
+          }
+          python client.py start
+          python client.py look $env:RUNNER_TEMP\probe.jpg --fast
+          "look --fast exit $LASTEXITCODE"
+          python client.py stop
+          Get-ChildItem $HOME\.blender-ai-first -Filter *.out -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Get-Content $_.FullName -Tail 25 }
+      - name: tests
+        run: python -u tests/run_all.py "${{ steps.python.outputs.python-path }}"
+        env:
+          PYTHONIOENCODING: utf-8
+          # A test file that hangs is stopped and named well before the job's limit.
+          AIF_TEST_TIMEOUT: ${{ matrix.test_seconds }}
+      - name: Crash files of Blender
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem $env:TEMP -Recurse -Filter *.crash.txt -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object { $_.FullName; Get-Content $_.FullName -TotalCount 60 }
+      - name: Pictures of failed visual tests
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: failed-${{ matrix.os }}-${{ matrix.python }}
+          path: tests/refs/failed/
+          if-no-files-found: ignore

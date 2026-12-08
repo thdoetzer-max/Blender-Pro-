@@ -13,7 +13,6 @@ import io
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -29,7 +28,7 @@ import client  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 STOPPED = "TimeoutError: stopped after {:s} s; give it more with --timeout S\n"
-NOTE = re.compile(r"previous step stopped: its client left after \d+ s\n")
+NOTE = re.compile(r"previous step stopped: its client left after \d+ s( at [^\n]+)?\n")
 # A helper as kit.py has them: it runs in the namespace of the kit and asks _cancelled() between
 # its parts. It swallows the stop, as Blender does during a render, so only the question can end
 # it; then it raises, as the render of the kit does.
@@ -292,7 +291,7 @@ def test_crash(blender, directory, started):
     value("clear()\nadd('cube', flat('Red', '#e8463a'), 'Saved')")
     cli("checkpoint", "base")
     value("add('cube', flat('Red', '#e8463a'), 'Lost')")
-    os.kill(pid, signal.SIGKILL)
+    os.kill(pid, harness.KILL)
     client.wait_gone(pid, 30)
 
     pid_new, code, out, err = start_pid(blender, started)
@@ -360,7 +359,8 @@ def test_forced_stop(blender, directory, started):
     check("stop that has to end a stuck Blender keeps its checkpoints and says so",
           result == (0, "Blender %d did not quit within 2 s and was ended. Its checkpoints "
                         "stay: kept\n" % pid, "") and not client.pid_alive(pid) and len(key) == 1
-          and os.listdir(os.path.join(directory, key[0])) == ["kept.blend"],
+          and [name for name in os.listdir(os.path.join(directory, key[0]))
+               if name.endswith(".blend")] == ["kept.blend"],
           show(result) + " " + " ".join(os.listdir(directory)))
     _pid, code, out, err = start_pid(blender, started)
     result = cli("restore", "kept")
@@ -391,7 +391,7 @@ def main():
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as ex:
                     check(test.__name__ + " got its answers", False, repr(ex))
         finally:
-            if process.poll() is None and not harness.stop(process):
+            if not harness.stop(process):
                 check("Blender quits after the killed clients", False)
         test_chatty(blender, parts["chatty"])
         try:
@@ -401,12 +401,13 @@ def main():
                     test(blender, parts[name], started)
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as ex:
                     check(test.__name__ + " got its answers", False, repr(ex))
+                    print(harness.ended_outputs(parts[name]), flush=True)
         finally:
             os.chdir(here)
             # Never leave a Blender of the tests behind, whatever failed.
             for pid in started:
                 if pid and client.pid_alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+                    os.kill(pid, harness.KILL)
     check("no Blender of the tests is left running",
           not any(pid and client.pid_alive(pid) for pid in started), str(started))
     return finish()

@@ -331,9 +331,9 @@ def test_unknown():
     code, out, err = helped("ad")
     check("an unknown name: one line on stderr with the names that come close, exit 1",
           code == 1 and not out and err.count("\n") == 1 and " add" in err, err.strip())
-    code, out, err = helped("bevel")
-    check("a word that is no name: the entries that mention it (help bevel: modifier)",
-          code == 1 and err.count("\n") == 1 and "modifier" in err, err.strip())
+    code, out, err = helped("weld")
+    check("a word that is no name: the entries that mention it (help weld: array)",
+          code == 1 and err.count("\n") == 1 and "array" in err, err.strip())
     code, out, err = helped("zzzz")
     check("nothing close: the line lists the topics", code == 1 and
           err.count("\n") == 1 and "objects" in err and "materials" in err, err.strip())

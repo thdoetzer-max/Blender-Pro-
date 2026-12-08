@@ -467,7 +467,7 @@ def main():
             check("Blender still answers after all of it", cli("ping")[0] == 0)
         finally:
             os.chdir(here)
-            if process.poll() is None and not harness.stop(process):
+            if not harness.stop(process):
                 check("Blender quits", False)
     return finish()
 

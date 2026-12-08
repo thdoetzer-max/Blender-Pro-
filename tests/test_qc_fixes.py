@@ -284,10 +284,11 @@ def test_resting():
 def test_view():
     run("box = bpy.data.objects['Box']\nbox.location.x = -5")
     expect("the box half out of the picture", gate(), 0, ["W cut-off"], "Box")
+    # Motion blur: the ball is fast too (fast-motion), this is about where it goes.
     run("box.location.x = 0\nball = bpy.data.objects['Ball']\n"
-        "key(ball, 8, location=(2.5, 0, 9))")
+        "key(ball, 8, location=(2.5, 0, 9))\nfilm(motion_blur=True)")
     expect("the ball flies out of the picture", gate(), 0, ["W leaves-view"], "Ball (out at 8)")
-    run("ball.animation_data_clear()\nball.location = (2.5, 0, 1)\n"
+    run("film(motion_blur=False)\nball.animation_data_clear()\nball.location = (2.5, 0, 1)\n"
         "target = bpy.data.objects['Camera Target']\nkey(target, 1, 'location')\n"
         "key(target, 8, location=(30, 0, 1.2))")
     expect("a camera that turns away from what stands still is no finding", gate(), 0, [])
