@@ -61,11 +61,16 @@ def _ranges(numbers):
 # -----------------------------------------------------------------------------
 # The scene
 
+# Modifiers that make faces of a mesh that has none: a sea, nodes, a skin on edges, a lathe.
+_GENERATORS = {'OCEAN', 'NODES', 'SKIN', 'SCREW'}
+
+
 def _renders(ob):
     # A fog or smoke box is no object anybody sees.
     if ob.hide_render or ob.type not in _GEOMETRY or _volume_only(ob):  # noqa: F821, kit.py
         return False
-    return ob.type != 'MESH' or len(ob.data.polygons) > 0
+    return ob.type != 'MESH' or len(ob.data.polygons) > 0 or any(
+        m.type in _GENERATORS and m.show_render for m in ob.modifiers)
 
 
 def _in_view(scene, camera, ob):
@@ -1422,6 +1427,104 @@ def _qc33_motion(scene, objects, shots):
     return found
 
 
+# Volume loss: where two bones blend, linear skinning pulls the skin toward the bones as they
+# bend or twist (to cos(angle / 2) of its thickness half way); under this share it shows.
+_THIN = 0.7
+
+
+def _qc34_segment(points, head, tail):
+    """Distances of the points (n x 3) to the segment from head to tail."""
+    import numpy as np
+    axis = tail - head
+    length = float(axis @ axis) or 1e-12
+    t = np.clip((points - head) @ axis / length, 0.0, 1.0)
+    return np.linalg.norm(points - (head + t[:, None] * axis), axis=1)
+
+
+def _qc34_thinning(ob, depsgraph):
+    """(share, bone) where the skin of ob is thinnest against its rest pose, among the
+    vertices two bones share (the strongest under 0.9 of the weight): their distance to the
+    bone that moves them most, posed against at rest, the thinnest tenth by bone; None when ob is not
+    deformed by an armature alone or has nothing to measure."""
+    import numpy as np
+    mods = [m for m in ob.modifiers if m.show_render]
+    armature = next((m.object for m in mods if m.type == 'ARMATURE' and m.object), None)
+    if armature is None or _qc34_preserves(mods) or len(ob.data.vertices) > _FACES_MAX:
+        return None
+    evaluated = ob.evaluated_get(depsgraph)
+    mesh = evaluated.data
+    if len(mesh.vertices) != len(ob.data.vertices):
+        return None
+    names = {group.index: group.name for group in ob.vertex_groups}
+    bones = armature.data.bones
+    pose = armature.evaluated_get(depsgraph).pose
+    rows = {}
+    for vertex in ob.data.vertices:
+        weights = sorted(((g.weight, names.get(g.group)) for g in vertex.groups
+                          if names.get(g.group) in bones and g.weight > 0), reverse=True)
+        if len(weights) < 2 or weights[0][0] > 0.9 * sum(w for w, _n in weights):
+            continue
+        rows.setdefault(weights[0][1], []).append(vertex.index)
+    if not rows:
+        return None
+    rest_world = np.array(ob.matrix_world)
+    now_world = np.array(evaluated.matrix_world)
+    to_world = np.array(armature.matrix_world)
+    count = len(ob.data.vertices)
+    rest = np.empty(count * 3)
+    ob.data.vertices.foreach_get("co", rest)
+    rest = rest.reshape(-1, 3) @ rest_world[:3, :3].T + rest_world[:3, 3]
+    now = np.empty(count * 3)
+    mesh.vertices.foreach_get("co", now)
+    now = now.reshape(-1, 3) @ now_world[:3, :3].T + now_world[:3, 3]
+    worst = None
+    for bone, index in rows.items():
+        if len(index) < 4:
+            continue
+        data, posed = bones[bone], pose.bones[bone]
+        point = lambda v: to_world[:3, :3] @ np.array(v) + to_world[:3, 3]  # noqa: E731
+        before = _qc34_segment(rest[index], point(data.head_local), point(data.tail_local))
+        after = _qc34_segment(now[index], point(posed.head), point(posed.tail))
+        keep = before > 1e-6
+        if keep.sum() < 4:
+            continue
+        share = float((after[keep] / before[keep]).min())
+        if worst is None or share < worst[0]:
+            worst = (share, bone)
+    return worst
+
+
+def _qc34_preserves(mods):
+    """True when an Armature modifier keeps the volume (dual quaternions)."""
+    return any(m.type == 'ARMATURE' and m.use_deform_preserve_volume for m in mods)
+
+
+def _qc34_volume(scene, objects, frames):
+    """W volume-loss: skin that thins where bones bend or twist, in a checked frame."""
+    now = scene.frame_current
+    thin = {}
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            for ob in objects:
+                if ob.type != 'MESH':
+                    continue
+                found = _qc34_thinning(ob, depsgraph)
+                if found and found[0] < _THIN and (ob.name not in thin or
+                                                   found[0] < thin[ob.name][0]):
+                    thin[ob.name] = (found[0], found[1], frame)
+    finally:
+        scene.frame_set(now)
+    if not thin:
+        return []
+    return [["W", "volume-loss", "the skin thins where bones bend or twist (candy wrapper): " +
+             _names("{:s} at {:s} {:.0f} % thick (frame {:d})".format(name, bone, 100 * share,
+                                                                    frame)
+                    for name, (share, bone, frame) in thin.items()) +
+             "; ob.modifiers[\"Armature\"].use_deform_preserve_volume = True"]]
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -1520,6 +1623,9 @@ def qc_scene():
         if scene.frame_end > scene.frame_start:
             found += _qc33_motion(scene, [ob for ob in objects if ob.name in seen][:60],
                                   _qc32_shots(scene))
+    found += _qc34_volume(scene, [ob for ob in objects if ob.type == 'MESH' and any(
+        m.type == 'ARMATURE' for m in ob.modifiers)][:20], sorted({
+            scene.frame_start, (scene.frame_start + scene.frame_end) // 2, scene.frame_end}))
     tiny = seen - sized
     if tiny:
         found.append(["W", "zero-size", "zero size in every checked frame, invisible: " +
