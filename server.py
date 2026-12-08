@@ -121,6 +121,10 @@ CONNECTION_THREADS = 4
 # Connections open at once. One more is answered "Too many connections" and closed: a program
 # that opens them without end does not take Blender's memory and threads.
 CONNECTION_MAX = 32
+# Connections past CONNECTION_MAX that wait for their refusal (`_refuse`); more are closed at once.
+REFUSE_QUEUE = 64
+# Seconds a refused connection may take to send its request before it is closed.
+REFUSE_WAIT = 2.0
 # Seconds before the answer to a wrong token: guessing it costs time (a token has 256 bits).
 WRONG_TOKEN_DELAY = 0.25
 # Wrong tokens within a minute that Blender's output tells of, once a minute.
@@ -2562,6 +2566,9 @@ def _server_run(state, sock):
 
     for _ in range(CONNECTION_THREADS):
         worker()
+    refused = queue.Queue(REFUSE_QUEUE)
+    threading.Thread(target=_refuse, args=(refused,), name="ai_first_refuse",
+                     daemon=True).start()
     idle[0] = CONNECTION_THREADS
     threads = [CONNECTION_THREADS]
     while True:
@@ -2577,15 +2584,46 @@ def _server_run(state, sock):
                 idle[0] -= 1
         if busy >= CONNECTION_MAX:
             try:
-                connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
-            except OSError:
-                pass
-            connection.close()
+                refused.put_nowait(connection)
+            except queue.Full:
+                connection.close()
             continue
         if not spare:
             threads[0] += 1
             worker()
         waiting.put(connection)
+
+
+def _refuse(refused):
+    """
+    Answer connections past CONNECTION_MAX "Too many connections", one after the other. Their
+    request is read first: closed with it unread, Windows resets the connection, and the client
+    loses the answer it had not read yet.
+    """
+    import socket
+
+    while True:
+        connection = refused.get()
+        try:
+            connection.settimeout(REFUSE_WAIT)
+            data = b""
+            try:
+                while b"\n" not in data and len(data) < 65536:
+                    part = connection.recv(65536)
+                    if not part:
+                        break
+                    data += part
+            except OSError:
+                pass
+            connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
+            connection.shutdown(socket.SHUT_WR)
+            # Until the client closed its end, which it does once it read the answer; at most
+            # REFUSE_WAIT, a client that keeps sending does not hold the others back.
+            connection.recv(65536)
+        except OSError:
+            pass
+        finally:
+            connection.close()
 
 
 def _directory_private(directory):
