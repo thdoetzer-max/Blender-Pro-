@@ -173,7 +173,8 @@ def test_errors():
     code, text = cli("build", "typo.yaml")
     check("a part that does not exist: its name and the one meant",
           code == 1 and "ValueError: no part objekts in a scene (objects?); there are: frames "
-          "fps render world hdri sky materials objects camera steps frame post bake\n" in text,
+          "fps render world hdri sky materials objects camera steps shots frame post bake "
+          "accept\n" in text,
           text)
     write("maker.yaml", "objects:\n  - {name: Box, loc: [0, 0, 1]}\n")
     code, text = cli("build", "maker.yaml")

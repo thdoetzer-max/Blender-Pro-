@@ -22,6 +22,8 @@ from test_qc import cli  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 NAMES = ["turntable", "drop", "wave", "night", "product", "title", "cloth", "path"]
+# Listed after them: a scene file to fill in, not code (tests/test_script.py builds it).
+LISTED = NAMES + ["brief"]
 
 # What each recipe has to do, as code that sets `result` to (ok, what it found).
 CLAIMS = {
@@ -82,12 +84,12 @@ def test_without_blender(nowhere):
     code, text, error = local("recipe", environ=environ)
     listed = [line.split()[0] for line in text.splitlines()[1:]]
     check("recipe lists them, one line each, without a Blender",
-          code == 0 and listed == NAMES and text.startswith("Recipes, code to start from: "
+          code == 0 and listed == LISTED and text.startswith("Recipes, code to start from: "
                                                             "recipe NAME"), text + error)
     code, text, error = local("recipe", "dance", environ=environ)
     check("an unknown recipe: one line with the names there are, exit 1",
           code == 1 and text == "" and error == "No recipe dance, there are: " +
-          " ".join(NAMES) + "\n", error)
+          " ".join(LISTED) + "\n", error)
     widths = {}
     for name in NAMES:
         code, text, error = local("recipe", name, environ=environ)

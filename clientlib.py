@@ -506,9 +506,136 @@ frame(["Line", "Car"])
 }
 
 
+# recipe brief: not code but a scene file, as one hands a script over: the scene, a shot list
+# and the criteria it must meet (tests/test_script.py builds it and checks it).
+BRIEF = """\
+# brief: a scene as a shot list with criteria, for build. Write it to a file, change it:
+#   recipe brief --to brief.yaml; build brief.yaml --plan; build brief.yaml;
+#   storyboard out/board.jpg; check; render out/draft --draft;
+#   sheet out/draft out/sheet.jpg --shots; render out/frames; video out/frames out/film.mp4
+# objects and steps take any helper with its arguments (help NAME); shots set the range.
+fps: 24
+render: {width: 640, height: 360, samples: 16, engine: AUTO}
+sky: {elevation: 30}
+materials:
+  Floor: "#7a7a7a"
+  Red: {pbr: "#c0392b", roughness: 0.3}
+objects:
+  - add: plane
+    name: Ground
+    mat: Floor
+    size: 30
+  - add: sphere
+    name: Ball
+    mat: Red
+    loc: [-2, 0, 0.5]
+    key: [{frame: 1, location: [-2, 0, 0.5]}, {frame: 120, location: [2, 0, 0.5]}]
+shots:          # a camera each, one after the other; for: seconds (2 s) or frames (48)
+  - {name: Wide, for: 2 s, subject: Ball, framing: wide, from: front}
+  - {name: Close, for: 2 s, subject: Ball, framing: close, from: three-quarter, move: push}
+  - {name: Low, for: 1 s, subject: Ball, framing: full, from: low, focus: auto}
+accept:         # every check tests these; one not met is an E
+  - Ball visible
+  - Ball moves
+  - Ball fills 40%+ in shot 2
+  - length 5 s
+  - shots 3
+  - no E
+"""
+
+
+def _plan_frames(value, fps):
+    """Frames of a duration of a shot list, as shot_list() reads it; None when it is none."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return max(1, round(value * fps))
+    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(s|sec|seconds?|f|frames?)?\s*", str(value))
+    if not found:
+        return None
+    number, unit = float(found.group(1)), found.group(2) or "f"
+    return max(1, round(number * fps)) if unit.startswith("s") else max(1, round(number))
+
+
+# What build_scene() does, in its order (kit.py _BUILD_ORDER), and what makes an object.
+PLAN_ORDER = ("frames", "fps", "render", "world", "hdri", "sky", "materials", "objects",
+              "camera", "steps", "shots", "frame", "post", "bake", "accept")
+PLAN_MAKERS = ("add", "text", "lathe", "tube", "curve", "extrude", "mesh", "load", "light")
+
+
+def scene_plan(spec):
+    """(a problem or None, lines): what build would do with a scene file, nothing built: the
+    parts in build's order, the objects by name, the shots with their frames, the criteria."""
+    if not isinstance(spec, dict):
+        return "no mapping", ["a scene is a mapping of: " + " ".join(PLAN_ORDER)]
+    unknown = [k for k in spec if k not in PLAN_ORDER]
+    if unknown:
+        import difflib
+        close = difflib.get_close_matches(unknown[0], PLAN_ORDER, 1)
+        return "unknown", ["no part {:s} in a scene{:s}; there are: {:s}".format(
+            unknown[0], " (" + close[0] + "?)" if close else "", " ".join(PLAN_ORDER))]
+    fps = spec.get("fps", 24)
+    lines = []
+    for part in PLAN_ORDER:
+        if part not in spec:
+            continue
+        value = spec[part]
+        if part == "materials":
+            lines.append("materials: " + ", ".join(value))
+        elif part == "objects":
+            names = []
+            for entry in value or []:
+                maker = next((k for k in entry if k in PLAN_MAKERS), None) if isinstance(
+                    entry, dict) else None
+                if maker is None:
+                    return "objects", lines + ["objects: an entry names none of {:s}: {!r}".format(
+                        " ".join(PLAN_MAKERS), entry)]
+                names.append("{:s} ({:s} {:s})".format(str(entry.get("name", maker)), maker,
+                                                      json.dumps(entry[maker])[:30]))
+            lines.append("objects: {:d}: {:s}".format(len(names), ", ".join(names)))
+        elif part == "steps":
+            lines.append("steps: " + ", ".join(next(iter(e)) if isinstance(e, dict) and e else
+                                               "?" for e in value or []))
+        elif part == "shots":
+            start, rows = 1, []
+            for number, entry in enumerate(value or [], 1):
+                if not isinstance(entry, dict):
+                    return "shots", lines + ["shots[{:d}]: a shot is {{name:, for:, subject:, "
+                                             "...}}, not {!r}".format(number - 1, entry)]
+                length = _plan_frames(entry.get("for", "2 s"), fps)
+                if length is None:
+                    return "shots", lines + ["shots[{:d}]: a duration is like 48, \"48 "
+                                             "frames\" or \"2 s\", not {!r}".format(
+                                                 number - 1, entry.get("for"))]
+                subject = entry.get("subject", "the subjects")
+                rows.append("  {:d} {:s}  {:d}-{:d} ({:g} s)  {:s} from {:s}, {:s}: {:s}".format(
+                    number, str(entry.get("name", number)), start, start + length - 1,
+                    round(length / fps, 2), str(entry.get("framing", "medium")),
+                    str(entry.get("from", "front")), str(entry.get("move", "static")),
+                    " ".join(subject) if isinstance(subject, list) else str(subject)))
+                start += length
+            lines.append("shots: {:d}, {:d} frames ({:g} s), the range follows them".format(
+                len(rows), start - 1, round((start - 1) / fps, 2)))
+            lines += rows
+        elif part == "accept":
+            criteria = [value] if isinstance(value, str) else list(value or [])
+            lines.append("accept: {:d} criteria, check tests them".format(len(criteria)))
+            lines += ["  " + str(line) for line in criteria]
+        else:
+            text = json.dumps(value)
+            lines.append("{:s}: {:s}".format(part, text if len(text) <= 70 else
+                                             text[:67] + "..."))
+    lines.append("nothing built: build without --plan builds it")
+    return None, lines
+
+
 def recipe_text(name):
     """The code of a recipe with what it makes and the commands before and after it."""
     import textwrap
+    if name == "brief":
+        return BRIEF
     what, code, then = RECIPES[name]
     then = textwrap.fill(then, 92, initial_indent="#   ", subsequent_indent="#   ",
                          break_on_hyphens=False)
@@ -522,11 +649,13 @@ def show_recipe(name, to, out):
     if not name:
         width = max(len(n) for n in RECIPES)
         out("Recipes, code to start from: recipe NAME [--to out/step.py]\n" + "\n".join(
-            "  {:<{:d}s}  {:s}".format(n, width, RECIPES[n][0]) for n in RECIPES))
+            "  {:<{:d}s}  {:s}".format(n, width, RECIPES[n][0]) for n in RECIPES) +
+            "\n  {:<{:d}s}  {:s}".format("brief", width, "a scene file with a shot list and "
+                                         "criteria: recipe brief --to brief.yaml"))
         return 0
     key = name.strip().lower()
-    if key not in RECIPES:
-        out("No recipe {:s}, there are: {:s}".format(name, " ".join(RECIPES)), sys.stderr)
+    if key not in RECIPES and key != "brief":
+        out("No recipe {:s}, there are: {:s} brief".format(name, " ".join(RECIPES)), sys.stderr)
         return 1
     text = recipe_text(key)
     if to:
@@ -2211,6 +2340,8 @@ def build_parser():
     build.add_argument("--add", action="store_true", help="into the scene, not a new one")
     build.add_argument("--code", action="store_true", help="print the code it ran")
     build.add_argument("--to", metavar="FILE", help="write the code it ran to FILE")
+    build.add_argument("--plan", action="store_true", help="say what it would build, build "
+                       "nothing")
     build.add_argument("--timeout", type=float, default=RUN_TIMEOUT, metavar="S",
                        help="stop it after S seconds, 0 for no limit (%(default)g)")
     recipe = commands.add_parser("recipe", help="code to start a common scene from")
@@ -2370,6 +2501,18 @@ def build_parser():
     sheet.add_argument("--count", type=positive, default=8)
     sheet.add_argument("--columns", type=positive, default=4)
     sheet.add_argument("--width", type=positive, default=320, help="of one frame")
+    sheet.add_argument("--shots", action="store_true", help="the first, middle and last frame "
+                       "of each shot, a shot a row")
+    accept = commands.add_parser("criteria", help="criteria the scene must meet, tested by "
+                                 "check")
+    accept.add_argument("lines", nargs="*", metavar="LINE", help='e.g. "Ball visible in shot 2"')
+    accept.add_argument("--clear", action="store_true", help="drop the criteria first")
+    commands.add_parser("shotlist", help="the shot list of the scene: frames, camera, what it "
+                        "shows")
+    board = commands.add_parser("storyboard", help="the middle of each shot in one picture")
+    board.add_argument("file")
+    board.add_argument("--width", type=positive, default=240, help="of one shot")
+    board.add_argument("--columns", type=positive, default=4)
 
     commands.add_parser("save", help="save the .blend file").add_argument("file")
 
@@ -2489,6 +2632,10 @@ def command(args, blender, out, stdin):
         except SceneFileError as ex:
             out(str(ex), sys.stderr)
             return 1, len(text)
+        if args.plan:
+            problem, lines = scene_plan(spec)
+            out("\n".join(lines), sys.stderr if problem else None)
+            return (1 if problem else 0), len(text)
         printed, warned = [], []
         blender.output, blender.output_error = printed.append, warned.append
         try:
@@ -2739,6 +2886,17 @@ def command(args, blender, out, stdin):
     elif name == "sheet":
         if no_folder(args.directory, out):
             return 1, 0
+        if args.shots:
+            picks = blender.run("result = _aif['aif_shot_frames']({!r})".format(
+                os.path.abspath(args.directory)), kit=True)
+            if not picks:
+                out("no frames of the shots in {:s}".format(args.directory), sys.stderr)
+                return 1, 0
+            out.picture(args.file, blender.run(
+                "result = _aif['aif_sheet']({!r}, {!r}, {:d}, 3, {:d}, frames={!r})".format(
+                    os.path.abspath(args.directory), target(args.file), len(picks),
+                    args.width, picks), kit=True))
+            return 0, 0
         # No more columns than frames: empty cells would cost the agent pixels for nothing.
         columns = max(1, min(args.columns, args.count, frame_count(args.directory)))
         out.picture(args.file, blender.run(
@@ -2747,6 +2905,19 @@ def command(args, blender, out, stdin):
                 args.width), kit=True))
     elif name == "save":
         blender.run("bpy.ops.wm.save_as_mainfile(filepath={!r})".format(target(args.file)))
+    elif name == "criteria":
+        found = blender.run("result = accept(*{!r}, clear={!r})".format(
+            args.lines, args.clear), kit=True)
+        out("{:d} criteria{:s}".format(len(found), ":\n" + "\n".join(
+            "  " + line for line in found) if found else ": criteria \"Ball visible in shot 2\" "
+            "adds one"))
+    elif name == "shotlist":
+        out("\n".join(blender.run("result = _aif['aif_shots']()", kit=True)))
+    elif name == "storyboard":
+        size, lines = blender.run("result = _aif['aif_storyboard']({!r}, {:d}, {:d})".format(
+            target(args.file), args.width, args.columns), kit=True)
+        out.picture(args.file, size)
+        out("\n".join(lines))
     elif name == "check":
         if args.directory and no_folder(args.directory, out):
             return 1, 0

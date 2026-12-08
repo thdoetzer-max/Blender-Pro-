@@ -1525,6 +1525,148 @@ def _qc34_volume(scene, objects, frames):
              "; ob.modifiers[\"Armature\"].use_deform_preserve_volume = True"]]
 
 
+# Criteria of accept(): at most this many frames of a range are looked at.
+_ACCEPT_FRAMES = 24
+
+
+def _qc35_frames(scene, when):
+    """The frames a criterion is about: WHEN of accept() (in shot N, at N, N-M, start, end),
+    None: the whole range; at most _ACCEPT_FRAMES of a range, its ends among them."""
+    first, last = scene.frame_start, scene.frame_end
+    if when:
+        words = when.lower().split()
+        if words[0] == "in":
+            shots = _qc32_shots(scene)
+            number = int(words[-1])
+            if not 1 <= number <= len(shots):
+                raise ValueError("there is no shot {:d}, there are {:d}".format(
+                    number, len(shots)))
+            _cam, first, last = shots[number - 1]
+        elif words[0] == "start":
+            return [first]
+        elif words[0] == "end":
+            return [last]
+        else:
+            span = words[-1].split("-")
+            first, last = int(span[0]), int(span[-1])
+    count = min(last - first + 1, _ACCEPT_FRAMES)
+    return sorted({first + round(i * (last - first) / max(1, count - 1)) for i in range(count)})
+
+
+def _qc35_box(scene, ob, depsgraph):
+    """(left, right, bottom, top) of ob on the picture, cut to it, or None out of it: of its
+    vertices, as lens_for() frames it (the corners of its box stand out of a ball)."""
+    evaluated = ob.evaluated_get(depsgraph)
+    camera = scene.camera.evaluated_get(depsgraph)
+    return _qc21_picture_box(scene, camera, _lens_points(evaluated))  # noqa: F821, kit.py
+
+
+def _qc35_one(scene, form, parts, codes):
+    """(met, what it found) of one criterion."""
+    from mathutils import Vector
+    if form == "length":
+        fps = scene.render.fps / scene.render.fps_base
+        frames = scene.frame_end - scene.frame_start + 1
+        want = float(parts["value"])
+        if parts["unit"].startswith("s"):
+            return abs(frames / fps - want) <= 0.5 / fps, "{:g} s".format(round(frames / fps, 2))
+        return frames == round(want), "{:d} frames".format(frames)
+    if form == "shots":
+        count = len(_qc32_shots(scene))
+        return count == int(parts["value"]), "{:d} shots".format(count)
+    if form == "no":
+        code = parts["code"]
+        hits = [c for c in codes if c.split()[0] == code or c.split()[-1] == code]
+        return not hits, ", ".join(sorted(set(hits))) or "none"
+    ob = bpy.data.objects.get(parts["name"])
+    if ob is None:
+        import difflib
+        close = difflib.get_close_matches(parts["name"], bpy.data.objects.keys(), 2)
+        return False, "no object {:s}{:s}".format(parts["name"], (
+            ", close: " + ", ".join(close)) if close else "")
+    other = None
+    if form == "where":
+        other = bpy.data.objects.get(parts["other"])
+        if other is None:
+            return False, "no object {:s}".format(parts["other"])
+    frames = _qc35_frames(scene, parts.get("when"))
+    now = scene.frame_current
+    bad, values, places = [], [], []
+    try:
+        for frame in frames:
+            scene.frame_set(frame)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            if scene.camera is None:
+                return False, "no camera"
+            box = _qc35_box(scene, ob, depsgraph)
+            shown = box is not None and not ob.hide_render
+            if form == "state":
+                what = parts["what"].lower()
+                if what in ("visible", "hidden"):
+                    if shown != (what == "visible"):
+                        bad.append(frame)
+                else:
+                    places.append(ob.evaluated_get(depsgraph).matrix_world.translation.copy())
+            elif form == "fills":
+                share = max(box[1] - box[0], box[3] - box[2]) if shown else 0.0
+                values.append(share)
+                low = float(parts["low"]) / 100
+                high = float(parts["high"]) / 100 if "high" in parts else None
+                if share < low - 1e-6 or (high is not None and share > high + 1e-6):
+                    bad.append(frame)
+            else:
+                there = _qc35_box(scene, other, depsgraph)
+                if box is None or there is None:
+                    bad.append(frame)
+                    continue
+                a = ((box[0] + box[1]) / 2, (box[2] + box[3]) / 2)
+                b = ((there[0] + there[1]) / 2, (there[2] + there[3]) / 2)
+                rel = parts["rel"].lower()
+                ok = {"left of": a[0] < b[0], "right of": a[0] > b[0], "above": a[1] > b[1],
+                      "below": a[1] < b[1]}[rel]
+                if not ok:
+                    bad.append(frame)
+    finally:
+        scene.frame_set(now)
+    if form == "state" and parts["what"].lower() in ("moves", "still"):
+        far = max(((p - places[0]).length for p in places), default=0.0)
+        moved = far > 0.01
+        return moved == (parts["what"].lower() == "moves"), "moves {:.2f} m".format(far)
+    span = "frames {:d}-{:d}".format(frames[0], frames[-1]) if len(frames) > 1 else \
+        "frame {:d}".format(frames[0])
+    if form == "fills":
+        found = "{:.0f}-{:.0f} % in {:s}".format(100 * min(values), 100 * max(values), span)
+    else:
+        found = span
+    if bad:
+        found += ", not at " + _qc32_spans(bad, max(1, frames[1] - frames[0]) if len(
+            frames) > 1 else 1)
+    return not bad, found
+
+
+def _qc35_accept(scene, found):
+    """The criteria of accept(): E accept for each one not met, one line with those met."""
+    lines = list(scene.get("aif_accept", []))
+    if not lines:
+        return []
+    codes = ["{:s} {:s}".format(level, code) for level, code, _text in found]
+    out, met = [], []
+    for line in lines:
+        try:
+            form, parts = _accept_parse(line)
+            ok, what = _qc35_one(scene, form, parts, codes)
+        except ValueError as exc:
+            ok, what = False, str(exc)
+        if ok:
+            met.append(line)
+        else:
+            out.append(["E", "accept", "{:s}: {:s}".format(line, what)])
+    if met:
+        out.append(["ok", "accept", "{:d} of {:d} met: {:s}".format(
+            len(met), len(lines), "; ".join(met))])
+    return out
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -2136,4 +2278,5 @@ def qc_run(directory=None, video=None, expect=None):
         found += qc_frames(directory, expect)
         if video:
             found += qc_video(video, directory, expect)
-    return found
+    # The scene's criteria last: "no E" and "no W" go by what was found before them.
+    return found + _qc35_accept(bpy.context.scene, found)
