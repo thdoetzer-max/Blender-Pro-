@@ -1490,6 +1490,10 @@ WATCH_STUCK = 1800.0
 WATCH_NOTE = "watch-note.txt"
 # The process ID of the watchdog of a Blender, in the session directory.
 WATCHER = "watch-{:d}.pid"
+# The process ID of the watchdog while it restarts a Blender: commands wait meanwhile.
+RESTARTING = "restarting.pid"
+# Seconds a command waits for that at most: starting Blender and loading the checkpoint.
+RESTART_WAIT = 60.0
 
 
 def _setting(name, default):
@@ -1676,10 +1680,18 @@ def watch_loop(pid):
                     why = "no answer for {:.0f} s".format(time.monotonic() - silent)
             if why is None:
                 continue
-            line = restart(session, why, lambda text, stream=None: None)
-            with open(os.path.join(directory, WATCH_NOTE), "a", encoding="utf-8") as fh:
-                fh.write("the watchdog " + (line or "found Blender {:d} {:s} and could not "
-                                            "start another".format(pid, why)) + "\n")
+            # A command meanwhile would find the new Blender before its scene is back.
+            marker = os.path.join(directory, RESTARTING)
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            try:
+                line = restart(session, why, lambda text, stream=None: None)
+                with open(os.path.join(directory, WATCH_NOTE), "a", encoding="utf-8") as fh:
+                    fh.write("the watchdog " + (line or "found Blender {:d} {:s} and could not "
+                                                "start another".format(pid, why)) + "\n")
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(marker)
             if line is None:
                 return 1
             old, pid = pid, int(re.search(r"Blender (\d+) runs", line).group(1))
@@ -1698,6 +1710,24 @@ def watch_loop(pid):
         if ours:
             with contextlib.suppress(OSError):
                 os.remove(path)
+
+
+def restart_wait(seconds=RESTART_WAIT):
+    """While the watchdog restarts a Blender: wait until its scene is back and its note written,
+    `seconds` at most. A marker whose watchdog is gone is removed."""
+    path = os.path.join(session_dir(), RESTARTING)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+        except (OSError, ValueError):
+            return
+        if not pid_alive(pid):
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            return
+        time.sleep(0.1)
 
 
 def watch_note():
@@ -3374,6 +3404,8 @@ def main(argv=None, stdin=None):
         # Read by sessions(), and passed on to the Blender that start brings up.
         os.environ["BLENDER_AI_FIRST_NAME"] = args.blender_name
     out = Output(getattr(args, "full", None))
+    if args.command not in ("help", "recipe", "doctor", "init"):
+        restart_wait()
     note = watch_note()
     if note:
         out(note, sys.stderr)

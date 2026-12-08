@@ -919,6 +919,7 @@ def _namespace_reset(namespace):
     """
     kit = {name: namespace[name] for name in ("_aif", "_aif_kit") if name in namespace}
     namespace.clear()
+    _OWNERS.clear()
     _namespace_prepare(namespace)
     helpers = kit.get("_aif")
     if isinstance(helpers, dict):
@@ -1182,6 +1183,10 @@ def _step(code, namespace, timeout, request):
         # SIGTERM stopped it, Blender ends now.
         return response
     try:
+        _owners_remember(namespace)
+    except Exception as ex:
+        print("AI-first: variables not looked at:", repr(ex), file=sys.stderr, flush=True)
+    try:
         if atomic and not response["ok"]:
             response["rollback"] = _rollback(mark, namespace)
             job = _state.running
@@ -1436,9 +1441,10 @@ def _pointer_offsets(found=[]):
     return found[0]
 
 
-def _owner(value):
-    """The address of the ID that data of Blender belongs to, read from its Python object; None
-    when _pointer_offsets found none."""
+def _owner(value, data=False):
+    """The address of the ID that data of Blender belongs to, read from its Python object; with
+    `data` (that address, the address of the data itself). None when _pointer_offsets found
+    none."""
     offsets = _pointer_offsets()
     if offsets is None:
         return None
@@ -1446,8 +1452,65 @@ def _owner(value):
     import sys
 
     size = ctypes.sizeof(ctypes.c_void_p)
-    raw = ctypes.string_at(id(value), offsets[0] + size)
-    return int.from_bytes(raw[offsets[0]:offsets[0] + size], sys.byteorder)
+    raw = ctypes.string_at(id(value), max(offsets) + size)
+    owner, inside = (int.from_bytes(raw[at:at + size], sys.byteorder) for at in offsets)
+    return (owner, inside) if data else owner
+
+
+# {id(value): (value, session_uid of its ID)} of the agent's variables that are data inside an ID
+# (scene.render, bpy.context.view_layer): _owners_remember. Holds the values, so no id() of them
+# goes to another object meanwhile.
+_OWNERS = {}
+# Addresses of the bpy.data (Main) of files loaded before: what a loaded file freed.
+_MAINS = set()
+
+
+def _inner_values(namespace):
+    """The agent's variables that are data of Blender inside an ID, those in a list or tuple too."""
+    kinds = (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)
+    for value in list(namespace.values()):
+        for item in value if type(value) in (list, tuple) else (value,):
+            if isinstance(item, kinds) and not isinstance(item, bpy.types.ID):
+                yield item
+
+
+def _owners_remember(namespace):
+    """
+    Which ID, by its session_uid, the data of each variable belongs to: after each step of the
+    agent and before a file loads, while that ID is still there. Freed (a file loaded, clear()),
+    its address can go to a new ID; data inside the old one would pass for the new one's then,
+    and reading it would end Blender. _safe_texts takes no path where the ID differs.
+    """
+    if _state is None:
+        return
+    _MAINS.add(bpy.data.as_pointer())
+    kept, ids = {}, None
+    for value in _inner_values(namespace):
+        known = _OWNERS.get(id(value))
+        if known is not None and known[0] is value:
+            kept[id(value)] = known
+            continue
+        owner = _owner(value)
+        if not owner:
+            continue
+        if ids is None:
+            ids = {item.as_pointer(): item for item in _ids_all()}
+        found = ids.get(owner)
+        # Gone already: no ID that comes to that address is it.
+        kept[id(value)] = (value, found.session_uid if found is not None else None)
+    _OWNERS.clear()
+    _OWNERS.update(kept)
+
+
+def _data_path(value):
+    """"bpy.data.objects" of bpy.data.objects, "bpy.data" of bpy.data, None of other data of
+    it (their repr is no path)."""
+    if isinstance(value, bpy.types.BlendData):
+        return "bpy.data"
+    for prop in bpy.types.BlendData.bl_rna.properties:
+        if prop.type == 'COLLECTION' and getattr(bpy.data, prop.identifier, None) == value:
+            return "bpy.data." + prop.identifier
+    return None
 
 
 def _safe_texts(values):
@@ -1464,7 +1527,7 @@ def _safe_texts(values):
              bpy.types.bpy_prop_collection)) and not isinstance(value, bpy.types.ID)]
     kinds = tuple({type(value) for value in inner if isinstance(value, bpy.types.bpy_struct)})
     live, searched = _live(kinds) if kinds else ({}, ())
-    ids = {owner.as_pointer() for owner in _ids_all()} if inner else set()
+    ids = {owner.as_pointer(): owner for owner in _ids_all()} if inner else {}
     texts = []
     for value in values:
         text = None
@@ -1481,9 +1544,21 @@ def _safe_texts(values):
                 same = None
             text = repr(same) if same is not None and type(same) is type(value) else ""
         elif isinstance(value, (bpy.types.bpy_struct, bpy.types.bpy_prop_collection)):
-            owner = _owner(value)
-            if owner is not None:
-                if owner == 0 or owner in ids:
+            owner, inside = _owner(value, data=True) or (None, None)
+            known = _OWNERS.get(id(value))
+            if owner == 0:
+                # Of no ID: bpy.data and its collections, whose Main a loaded file frees; the
+                # context, the preferences, a depsgraph: no path of bpy.data, not read.
+                if inside == bpy.data.as_pointer():
+                    text = _data_path(value)
+                elif inside in _MAINS:
+                    text = ""
+            elif known is not None and known[0] is value and owner is not None and (
+                    owner not in ids or ids[owner].session_uid != known[1]):
+                # Its ID went, another may be at its address now.
+                text = ""
+            elif owner is not None:
+                if owner in ids:
                     try:
                         text = repr(value)
                     except ReferenceError:
@@ -2546,6 +2621,7 @@ def serve():
     if _sandbox_on():
         _sandbox()
     _undo_watch()
+    _owners_watch()
     _quiet_install()
     job = None
     try:
@@ -2585,6 +2661,18 @@ def _undo_watch():
 
     if "undo_stack" not in bpy.types.WindowManager.bl_rna.properties:
         bpy.app.handlers.load_post.append(undo_loaded)
+
+
+def _owners_watch():
+    """A file that loads frees every ID: _owners_remember before, also inside a step."""
+    @bpy.app.handlers.persistent
+    def owners_before_load(*_args):
+        try:
+            _owners_remember(_state.namespace)
+        except Exception:
+            pass
+
+    bpy.app.handlers.load_pre.append(owners_before_load)
 
 
 if __name__ == "__main__":

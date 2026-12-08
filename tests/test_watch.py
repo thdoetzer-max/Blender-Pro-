@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -98,6 +99,34 @@ def test_crash(agent):
     return new
 
 
+def test_restarting(agent):
+    """While the watchdog restarts a Blender, a command waits: before, it found the new Blender
+    with an empty scene and without the note (under load, on 4.5)."""
+    path = os.path.join(agent.env["BLENDER_AI_FIRST_DIR"], "restarting.pid")
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(str(sleeper.pid))
+        timer = threading.Timer(2.0, os.remove, [path])
+        timer.start()
+        began = time.monotonic()
+        code, out, err = agent("ping")
+        took = time.monotonic() - began
+        timer.join()
+        check("a command while the watchdog restarts Blender waits until it is done",
+              code == 0 and took > 1.9, "{:.1f} s {}".format(took, out + err))
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(str(sleeper.pid))
+    began = time.monotonic()
+    code, out, err = agent("ping")
+    check("not for a watchdog that is gone: the mark goes", code == 0 and
+          time.monotonic() - began < 1.5 and not os.path.exists(path),
+          "{:.1f} s {}".format(time.monotonic() - began, out + err))
+
+
 def test_stuck(agent, pid):
     stuck = subprocess.Popen([sys.executable, CLIENT, "run", "--timeout", "0", "-c",
                               "while True: pass"], cwd=agent.work, env=agent.env,
@@ -170,6 +199,7 @@ def main():
             pids.append(agent.pid())
             test_autosave(agent)
             pids.append(agent.pid())
+            test_restarting(agent)
             pids.append(test_crash(agent))
             pids.append(test_stuck(agent, pids[-1]))
             code, out, err = agent("stop")
