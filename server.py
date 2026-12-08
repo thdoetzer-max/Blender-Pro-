@@ -62,6 +62,8 @@ Environment variables:
 
 - ``BLENDER_AI_FIRST_DIR``: directory for the session files (``~/.blender-ai-first``).
 - ``BLENDER_AI_FIRST_PORT``: port of the channel (9977, any free port if it is in use).
+- ``BLENDER_AI_FIRST_TIMER=thread``: for tests, behave like Blender 4.x on Windows: the channel's
+  threads sleep while a step runs and the thread of `_Timer` stops it, not SIGALRM.
 """
 
 import atexit as _atexit
@@ -439,9 +441,11 @@ class _Watchdog:
         self.due = None
         if 0.0 < seconds < threading.TIMEOUT_MAX:
             self.due = time.monotonic() + seconds
-            if _quiet and hasattr(signal, "setitimer"):
+            if _alarm:
                 # The tick of `_tick` comes when the time is up, if that is before the next one.
                 signal.setitimer(signal.ITIMER_REAL, min(TICK, seconds), TICK)
+            elif _timer is not None:
+                _timer.arm(self)
 
     def fire(self, exception):
         """
@@ -464,6 +468,8 @@ class _Watchdog:
                 # Sent but maybe not raised yet, the code ended in between.
                 # Take it back, it must not hit Blender's own code later.
                 self.set_async_exc(self.ident, None)
+        if _timer is not None and self.due is not None:
+            _timer.disarm(self)
 
 
 class _Done:
@@ -533,6 +539,74 @@ def _due(job):
 # `_quiet_install`). Its connection threads sleep until the step is done, the time limit comes
 # by SIGALRM. False for Blender 5.
 _quiet = False
+# Before Blender 5 where SIGALRM is: `_tick` runs on it.
+_alarm = False
+# Before Blender 5 without SIGALRM (Windows), or with BLENDER_AI_FIRST_TIMER=thread: the `_Timer`
+# that stops a step at its time limit. None otherwise.
+_timer = None
+
+
+class _Timer:
+    """
+    The time limit of a step before Blender 5 where there is no SIGALRM (Windows): one thread,
+    started before any step, sleeps in ``Condition.wait`` (a point of `_PARKED`) until the time of
+    the step that runs is up, then fires `_Timeout` into it. It runs Python only then, and when
+    `arm` and `disarm` wake it, which wait until it sleeps again (`_until_parked`), before
+    the code of the step begins and after it ended. Unlike SIGALRM it can not end a call into C
+    (``time.sleep``, a render) early, and it does not notice a client that hung up.
+    """
+    __slots__ = (
+        "armed",
+        "condition",
+    )
+
+    def __init__(self):
+        import threading
+
+        self.condition = threading.Condition()
+        # The `_Watchdog` of the step that runs, while its time is not up.
+        self.armed = None
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), name="ai_first_timer",
+                         daemon=True).start()
+        ready.wait()
+        _until_parked()
+
+    def arm(self, watchdog):
+        """Stop the code of ``watchdog`` once its time is up (its thread, before the code)."""
+        with self.condition:
+            self.armed = watchdog
+            self.condition.notify_all()
+        _until_parked()
+
+    def disarm(self, watchdog):
+        """The code of ``watchdog`` ended."""
+        with self.condition:
+            if self.armed is not watchdog:
+                return
+            self.armed = None
+            self.condition.notify_all()
+        _until_parked()
+
+    def _run(self, ready):
+        import time
+
+        ready.set()
+        while True:
+            with self.condition:
+                watchdog = self.armed
+                if watchdog is None:
+                    self.condition.wait()
+                    continue
+                left = watchdog.due - time.monotonic()
+                if left > 0.0:
+                    self.condition.wait(left)
+                    continue
+                self.armed = None
+            try:
+                watchdog.fire(_Timeout)
+            except Exception as ex:
+                print("AI-first: the timer failed:", repr(ex), flush=True)
 
 
 def _quiet_install():
@@ -543,19 +617,24 @@ def _quiet_install():
     there: the connection threads are started before any step and sleep while one runs, and a
     SIGALRM looks after the job instead (time limit, client gone, progress), which Python
     handles on the main thread: `_tick` does there what the connection thread does in 5.x.
-    Where there is none (Windows), a step has no time limit and is not stopped when its client
-    left.
+    Where there is none (Windows), `_Timer` keeps the time limit; a step is not stopped there
+    when its client left. BLENDER_AI_FIRST_TIMER=thread does that also in 5.x and with SIGALRM.
     """
-    global _quiet
+    global _alarm, _quiet, _timer
+    import os
     import signal
 
-    if bpy.app.version >= (5, 0, 0):
+    forced = os.environ.get("BLENDER_AI_FIRST_TIMER", "").strip().lower() == "thread"
+    if bpy.app.version >= (5, 0, 0) and not forced:
         return
     _quiet = True
-    if hasattr(signal, "setitimer"):
-        signal.signal(signal.SIGALRM, _tick)
-        # System calls that the tick interrupts in Blender's code go on.
-        signal.siginterrupt(signal.SIGALRM, False)
+    if forced or not hasattr(signal, "setitimer"):
+        _timer = _Timer()
+        return
+    _alarm = True
+    signal.signal(signal.SIGALRM, _tick)
+    # System calls that the tick interrupts in Blender's code go on.
+    signal.siginterrupt(signal.SIGALRM, False)
 
 
 def _asleep_on(lock):
@@ -680,7 +759,7 @@ def _ticking(on):
     """Start `_tick` for the job that begins, or stop it after (Blender before 5.0)."""
     import signal
 
-    if _quiet and hasattr(signal, "setitimer"):
+    if _alarm:
         signal.setitimer(signal.ITIMER_REAL, TICK if on else 0.0, TICK if on else 0.0)
 
 
