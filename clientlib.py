@@ -2676,9 +2676,6 @@ try:
         with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
             exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
     scene = bpy.context.scene
-    if JOB.get("threads"):
-        scene.render.threads_mode = 'FIXED'
-        scene.render.threads = JOB["threads"]
     if scene.render.engine == 'CYCLES' and scene.cycles.device == 'GPU':
         # The GPU is a preference of Blender, not saved in the file: chosen again here.
         kit["use_gpu"]()
@@ -2738,8 +2735,8 @@ def detach_render(args, blender, out):
     frames = blender.run("result = _aif['aif_detach']({!r}, {!r}, {!r}, {!r}, {:d}, {!r})".format(
         directory, first, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
     parts = max(1, min(args.detach, len(frames)))
-    # Threads shared out: N Blenders that each take every core would only wait for each other.
-    threads = max(1, (os.cpu_count() or 1) // parts) if parts > 1 else 0
+    # Each part takes every core, the system shares them out. A fixed share (a quarter of the
+    # cores for each of 4) made Cycles of Blender 4.x twice as slow, 4 parts slower than one.
     names = []
     for part in range(parts):
         job_id = "render-{:d}".format(number + part)
@@ -2751,7 +2748,7 @@ def detach_render(args, blender, out):
         mine = frames[part::parts]
         job = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
                    blend=blend, state=os.path.join(folder, job_id + ".json"), here=HERE,
-                   started=time.time(), threads=threads)
+                   started=time.time())
         script = os.path.join(folder, job_id + ".py")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(JOB_SCRIPT.format(job=json.dumps(job)))

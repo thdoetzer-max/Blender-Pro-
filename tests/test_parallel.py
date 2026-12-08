@@ -88,7 +88,7 @@ def test_speed():
         if timings[4] < 1.25 * timings[1]:
             break
     print("cycles, 24 frames: 1 part {:.1f} s, 4 parts {:.1f} s".format(timings[1], timings[4]))
-    check("4 parts with a quarter of the cores each are no slower than one with all of them",
+    check("4 parts at once are no slower than one",
           timings[4] < 1.25 * timings[1] and
           len(os.listdir("out/speed4-0")) == 24, "1 part {:.1f} s, 4 parts {:.1f} s".format(
               timings[1], timings[4]))
