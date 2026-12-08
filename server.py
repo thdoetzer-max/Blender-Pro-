@@ -558,6 +558,51 @@ def _quiet_install():
         signal.siginterrupt(signal.SIGALRM, False)
 
 
+def _asleep_on(lock):
+    """
+    Where the connection thread of a job sleeps while its step runs, before Blender 5: in the C
+    call of `acquire`, until `_job_finish` lets go of the lock. `_until_asleep` looks for it here.
+    """
+    lock.acquire()
+
+
+def _asleep_call():
+    """The offset of the call in `_asleep_on`: a thread whose frame is there is in that C call."""
+    import dis
+
+    calls = [instruction.offset for instruction in dis.get_instructions(_asleep_on)
+             if instruction.opname in ("CALL", "CALL_METHOD", "CALL_FUNCTION")]
+    return calls[-1] if calls else None
+
+
+_ASLEEP_CALL = _asleep_call()
+# How long the main thread waits for a connection thread to sleep, at most (`_until_asleep`).
+ASLEEP_WAIT = 2.0
+
+
+def _until_asleep(job):
+    """
+    Before Blender 5: wait until the connection thread of ``job`` sleeps in `_asleep_on`. Up to
+    there it runs Python after it queued the job; preempted half way (a busy machine), it went on
+    while the step's first operator (the undo push) had let go of Python's lock, and Blender 4.x
+    crashed. A frame in that call stays there until the job is done: it runs no Python before.
+    """
+    import sys
+    import time
+
+    ident = job.get("thread")
+    if ident is None or _ASLEEP_CALL is None:
+        return
+    end = time.monotonic() + ASLEEP_WAIT
+    while time.monotonic() < end:
+        frame = sys._current_frames().get(ident)
+        if frame is None or (frame.f_code is _asleep_on.__code__ and
+                             frame.f_lasti == _ASLEEP_CALL):
+            return
+        # Lets go of Python's lock: the connection thread gets there.
+        time.sleep(0.0005)
+
+
 def _tick(_number, _frame):
     """
     SIGALRM every TICK seconds while a job runs, before Blender 5.0: what the connection thread
@@ -1772,6 +1817,10 @@ def _job_run(state, job):
 def _job_finish(job, response):
     job["response"] = response
     job["done"].set()
+    asleep = job.pop("asleep", None)
+    if asleep is not None:
+        # Wakes its connection thread (`_asleep_on`), once.
+        asleep.release()
 
 
 # -----------------------------------------------------------------------------
@@ -2298,7 +2347,15 @@ def _connection_handle(state, connection):
                     "stream": stream,
                     "progress_sent": [None, None],
                 }
+                if _quiet:
+                    # This thread sleeps in `_asleep_on` before the step runs (`_until_asleep`).
+                    job["thread"] = threading.get_ident()
+                    job["asleep"] = threading.Lock()
+                    job["asleep"].acquire()
+                asleep = job.get("asleep")
                 state.jobs.put(job)
+                if asleep is not None:
+                    _asleep_on(asleep)
                 # Done wakes this at once. In between, look every 0.1 s whether the client
                 # is still there: the agent's tool may have killed it after its time limit;
                 # and whether the time of the step is up, then at that time.
@@ -2717,6 +2774,8 @@ def serve():
             if job["request"].get("type", "exec") == "exec":
                 # The agent works already (start's ping is no work): no picture of its own now.
                 warm = False
+            if _quiet:
+                _until_asleep(job)
             response = _job_run(state, job)
             _job_finish(job, response or {"ok": False, "error": "Not run, its client left"})
             if _quiet:

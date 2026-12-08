@@ -146,6 +146,30 @@ def test_race():
     blender.close()
 
 
+# What the other threads of Blender do while a step runs: the function each is in.
+THREADS = ("import sys, threading\n"
+           "main = threading.main_thread().ident\n"
+           "result = [bpy.app.version[0], sorted(frame.f_code.co_name for ident, frame in "
+           "sys._current_frames().items() if ident != main)]")
+
+
+def test_asleep():
+    """Blender 4.x crashes now and then when another Python thread runs while an operator runs:
+    the connection thread of a step must sleep before the step's first operator (its undo push)."""
+    blender = client.Blender()
+    answers = [blender.request(type="exec", code=THREADS) for _number in range(50)]
+    blender.close()
+    results = [answer.get("result") for answer in answers]
+    if all(result and result[0] < 5 for result in results):
+        asleep = [result[1].count("_asleep_on") for result in results]
+        check("Blender 4.x: in each of 50 steps the thread of the request already sleeps "
+              "(_asleep_on), no other runs Python", asleep == [1] * 50,
+              "{} {}".format(asleep[:5], results[:1]))
+    else:
+        check("Blender 5: its threads keep looking after the step", all(
+            result and "_asleep_on" not in result[1] for result in results), results[:1])
+
+
 def test_quit(process, directory):
     path = os.path.join(directory, "session-{:d}.json".format(process.pid))
     existed = os.path.exists(path)
@@ -169,7 +193,7 @@ def main():
         os.chmod(directory, 0o700)
         os.environ.update(BLENDER_AI_FIRST_DIR=directory, BLENDER_AI_FIRST_PORT="0")
         process, session = start(blender, directory)
-        tests = ((test_timeout, session), (test_client, session), (test_race,),
+        tests = ((test_timeout, session), (test_client, session), (test_race,), (test_asleep,),
                  (test_quit, process, directory))
         try:
             for test, *args in tests:
