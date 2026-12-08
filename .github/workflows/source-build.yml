@@ -1,0 +1,97 @@
+# The own Blender in source-build/: does the patch still apply to Blender v5.2.5, do the copied
+# files fit into the source tree, does CMake configure with blender_ai.cmake, and do the bl_ai
+# modules compile. No full build (that takes hours). Runs when source-build/ changes and once a
+# week, so a patch that no longer fits shows up here instead of on the next build by hand.
+name: source-build
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main, "ccr-*", "claude/**"]
+    paths: ["source-build/**", ".github/workflows/source-build.yml"]
+  pull_request:
+    paths: ["source-build/**", ".github/workflows/source-build.yml"]
+
+concurrency:
+  group: source-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLENDER_TAG: v5.2.5
+  BLENDER_COMMIT: 5f2fd03c   # the base named in source-build/README.md
+
+jobs:
+  configure:
+    name: patch, configure, compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: aif
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"   # the Python of Blender 5.2
+      - name: Build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build git-lfs \
+            libx11-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libegl-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev linux-libc-dev
+          git lfs install --skip-repo
+      - name: Make room for the libraries
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h .
+      - name: Blender sources (${{ env.BLENDER_TAG }}, shallow)
+        run: |
+          git clone --depth 1 --branch "$BLENDER_TAG" https://projects.blender.org/blender/blender.git blender
+          head=$(git -C blender rev-parse HEAD)
+          echo "HEAD $head"
+          case "$head" in "$BLENDER_COMMIT"*) ;; *)
+            echo "::error::tag $BLENDER_TAG is $head, the patch was made for $BLENDER_COMMIT"; exit 1;; esac
+      - name: Precompiled libraries (make update)
+        working-directory: blender
+        run: |
+          python3 build_files/utils/make_update.py --no-blender
+          du -sh lib/linux_x64
+          df -h .
+      - name: Patch applies (git apply --check)
+        working-directory: blender
+        run: git apply --check --verbose ../aif/source-build/blender-5.2.5.patch
+      - name: Apply patch, copy files over
+        working-directory: blender
+        run: |
+          git apply ../aif/source-build/blender-5.2.5.patch
+          # The files under source-build/blender/ must be new in Blender's tree: copying over a
+          # file Blender has would hide a change there (the patch is for changes).
+          clash=0
+          while IFS= read -r f; do
+            rel=${f#../aif/source-build/blender/}
+            if git ls-files --error-unmatch "$rel" >/dev/null 2>&1; then
+              echo "::error file=source-build/blender/$rel::Blender already has $rel; put the change in the patch"
+              clash=1
+            fi
+          done < <(find ../aif/source-build/blender -type f)
+          [ "$clash" = 0 ]
+          cp -R ../aif/source-build/blender/. .
+          git status --short
+      - name: CMake configure (blender_ai.cmake)
+        run: |
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -C blender/build_files/cmake/config/blender_ai.cmake -S blender -B build_ai
+      - name: Settings took effect
+        run: |
+          set -e
+          for want in WITH_HEADLESS:BOOL=ON WITH_CODEC_FFMPEG:BOOL=ON WITH_AUDASPACE:BOOL=ON \
+                      WITH_INTERNATIONAL:BOOL=OFF WITH_XR_OPENXR:BOOL=OFF WITH_PULSEAUDIO:BOOL=OFF; do
+            grep -qx "$want" build_ai/CMakeCache.txt || { echo "::error::CMakeCache.txt lacks $want"; exit 1; }
+            echo "ok $want"
+          done
+      - name: Compile the bl_ai modules
+        working-directory: blender
+        run: |
+          python -m py_compile scripts/startup/bl_ai_command.py scripts/modules/bl_ai/*.py
+          ls scripts/modules/bl_ai/__pycache__
