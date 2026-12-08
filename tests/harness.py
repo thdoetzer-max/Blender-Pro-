@@ -137,19 +137,25 @@ def output(process):
 
 
 def start(blender, directory, timeout=120.0):
-    """Start a headless Blender with its session in `directory`. Returns (process, session)."""
-    process = spawn(headless_command(blender), env=environment(directory))
-    path = os.path.join(directory, "session-%d.json" % process.pid)
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                return process, json.load(fh)
-        if process.poll() is not None:
+    """Start a headless Blender with its session in `directory`. Returns (process, session).
+    Once more when the bpy module did not load (Windows on ARM, now and then), as start does."""
+    for attempt in range(2):
+        process = spawn(headless_command(blender), env=environment(directory))
+        path = os.path.join(directory, "session-%d.json" % process.pid)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    return process, json.load(fh)
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+        process.kill()
+        text = process.stdout.read()
+        if attempt or "DLL load failed" not in text:
             break
-        time.sleep(0.1)
-    process.kill()
-    raise RuntimeError("Blender did not open the channel:\n" + process.stdout.read())
+        print("Blender did not load bpy, once more: " + text.strip().splitlines()[-1], flush=True)
+    raise RuntimeError("Blender did not open the channel:\n" + text)
 
 
 def stop(process, timeout=30.0):

@@ -1331,14 +1331,19 @@ def bring_up(path, no_gpu, out, sandbox=False):
         if not no_gpu:
             out("no GPU drawing ({:s}, doctor --fix found it): Cycles on the CPU renders in place "
                 "of EEVEE and Workbench".format(why), sys.stderr)
-    try:
-        process, output = launch(headless_command(path), session_dir(), environ)
-    except OSError as ex:
-        out("{:s} could not be started: {:s}".format(path, ex.strerror or str(ex)), sys.stderr)
-        return None
-    state = wait_answer(process)
-    if state is not None:
-        return state
+    for attempt in range(2):
+        try:
+            process, output = launch(headless_command(path), session_dir(), environ)
+        except OSError as ex:
+            out("{:s} could not be started: {:s}".format(path, ex.strerror or str(ex)),
+                sys.stderr)
+            return None
+        state = wait_answer(process)
+        if state is not None:
+            return state
+        # Windows on ARM, now and then: the bpy module does not load, the next time it does.
+        if attempt or process.poll() is None or "DLL load failed" not in last_lines(output):
+            break
     if process.poll() is None:
         # Of no use to the agent, and the next start would add one more.
         process.kill()
