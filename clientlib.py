@@ -3026,7 +3026,16 @@ def write(**state):
                  directory=JOB["shown"], started=JOB["started"])
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(JOB["state"] + ".tmp", JOB["state"])
+    for attempt in range(50):
+        try:
+            os.replace(JOB["state"] + ".tmp", JOB["state"])
+            break
+        except PermissionError:
+            # Windows: while the client reads the state file, it cannot be replaced (WinError
+            # 5). The client reads it in a moment: try again, for a second at most.
+            if attempt == 49:
+                raise
+            time.sleep(0.02)
     # For the job on this side of ssh (render --detach A,B), which reads what this one prints.
     print("AIF-JOB " + json.dumps(state), flush=True)
 
@@ -3101,7 +3110,16 @@ def write(**state):
                  directory=JOB["shown"], started=JOB["started"])
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(JOB["state"] + ".tmp", JOB["state"])
+    for attempt in range(50):
+        try:
+            os.replace(JOB["state"] + ".tmp", JOB["state"])
+            break
+        except PermissionError:
+            # Windows: while the client reads the state file, it cannot be replaced (WinError
+            # 5). The client reads it in a moment: try again, for a second at most.
+            if attempt == 49:
+                raise
+            time.sleep(0.02)
 
 
 def run(argv, what):
@@ -3323,7 +3341,16 @@ def write(**state):
                  sims=JOB["sims"], directory="")
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
-    os.replace(JOB["state"] + ".tmp", JOB["state"])
+    for attempt in range(50):
+        try:
+            os.replace(JOB["state"] + ".tmp", JOB["state"])
+            break
+        except PermissionError:
+            # Windows: while the client reads the state file, it cannot be replaced (WinError
+            # 5). The client reads it in a moment: try again, for a second at most.
+            if attempt == 49:
+                raise
+            time.sleep(0.02)
 
 began = time.time()
 shown = [0.0]
