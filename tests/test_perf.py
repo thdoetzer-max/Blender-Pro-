@@ -6,6 +6,7 @@ Every step is `python3 client.py ...` as a process of its own, the way an agent 
 session directory of its own; the warm-up is watched in the output of Blenders of its own.
 """
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -265,6 +266,51 @@ def test_estimate(agent, session):
     check("the newest 200 are kept", count == 200, str(count))
 
 
+# _warm_wanted of the server, found through the kit, with libEGL loading or not.
+NO_EGL = """import ctypes, os
+server = _aif['_undo'].__globals__
+loads = ctypes.CDLL
+
+def missing(name, *args, **kwargs):
+    if name.startswith('libEGL'):
+        raise OSError(name + ': cannot open shared object file')
+    return loads(name, *args, **kwargs)
+
+saved = os.environ.pop('BLENDER_AI_FIRST_WARM', None)
+ctypes.CDLL = missing
+try:
+    without = [server['_egl_loadable'](), server['_warm_wanted']()]
+finally:
+    ctypes.CDLL = loads
+    if saved is not None:
+        os.environ['BLENDER_AI_FIRST_WARM'] = saved
+result = without + [server['_egl_loadable']()]
+"""
+
+
+def test_no_egl(agent):
+    import ctypes
+
+    code, out, err = agent("run", "-c", NO_EGL)
+    found = json.loads(out) if code == 0 else None
+    if sys.platform.startswith("linux"):
+        check("Linux without libEGL: no warm-up, its picture would end Blender in gpu.init",
+              found is not None and found[:2] == [False, False], out + err)
+    loads = ctypes.CDLL
+
+    def missing(name, *args, **kwargs):
+        if name.startswith("libEGL"):
+            raise OSError(name)
+        return loads(name, *args, **kwargs)
+    ctypes.CDLL = missing
+    try:
+        gone = client.egl_missing()
+    finally:
+        ctypes.CDLL = loads
+    check("start warns of it: look and renders of EEVEE and Workbench would end Blender too",
+          gone == sys.platform.startswith("linux"), str(gone))
+
+
 def first_look(blender, directory, warm):
     """(seconds of the first look --fast, whether it warmed up, the scene's render settings) of
     a Blender started with or without the warm-up."""
@@ -480,6 +526,7 @@ def main():
             test_quality(agent)
             test_changed(agent)
             test_estimate(agent, session)
+            test_no_egl(agent)
             if os.name != "nt":
                 # The stand-in for ssh runs its commands in a POSIX shell.
                 test_hosts(agent, base, blender)

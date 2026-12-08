@@ -2791,9 +2791,10 @@ WARM_IDLE = 0.1
 def _warm_wanted():
     """Whether to draw a first picture after the start: not with BLENDER_AI_FIRST_WARM=0, not
     in a Blender that must not draw (BLENDER_AI_FIRST_GPU=off), not on Windows unless
-    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README). Never
-    before Blender 5: the agent's first request, coming in while it renders, runs Python on a
-    connection thread meanwhile, which 4.x does not survive every time (`_quiet_install`)."""
+    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README), not on
+    Linux without libEGL (`_egl_loadable`). Never before Blender 5: the agent's first request,
+    coming in while it renders, runs Python on a connection thread meanwhile, which 4.x does
+    not survive every time (`_quiet_install`)."""
     import os
     import sys
 
@@ -2805,7 +2806,24 @@ def _warm_wanted():
     if setting("BLENDER_AI_FIRST_WARM") in ("0", "off", "no") or \
             setting("BLENDER_AI_FIRST_GPU") in ("off", "0", "no"):
         return False
+    if sys.platform.startswith("linux") and not _egl_loadable():
+        return False
     return sys.platform != "win32" or setting("BLENDER_AI_FIRST_WARM") in ("1", "on", "yes")
+
+
+def _egl_loadable():
+    """Whether libEGL loads. Blender opens its GPU context through it on Linux: without it the
+    first picture aborts Blender in gpu.init, no exception to catch (no libegl1 installed).
+    Asked before the sandbox, which takes ctypes away."""
+    import ctypes
+
+    for name in ("libEGL.so.1", "libEGL.so"):
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            pass
+    return False
 
 
 def _warm_up():
@@ -2892,6 +2910,8 @@ def serve():
         state.socket_path or "127.0.0.1:{:d}".format(state.port), state.session_path,
         ", sandbox" if _sandbox_on() else "",
     ), flush=True)
+    # Before the sandbox: it needs ctypes.
+    warm = _warm_wanted()
     if _sandbox_on():
         _sandbox()
     _undo_watch()
@@ -2899,7 +2919,6 @@ def serve():
     _quiet_install()
     job = None
     why = None
-    warm = _warm_wanted()
     try:
         while not state.quit:
             try:
