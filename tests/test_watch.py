@@ -10,7 +10,6 @@ the scene keeps checkpoint "auto" (BLENDER_AI_FIRST_AUTOSAVE=2).
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import tempfile
