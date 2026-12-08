@@ -2599,6 +2599,74 @@ def _signals(state):
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
 
+# Seconds Blender waits idle after its start before it draws a first picture for itself
+# (_warm_up): just after `start` answered, while the agent thinks about its first step.
+WARM_IDLE = 0.1
+
+
+def _warm_wanted():
+    """Whether to draw a first picture after the start: not with BLENDER_AI_FIRST_WARM=0, not
+    in a Blender that must not draw (BLENDER_AI_FIRST_GPU=off), not on Windows unless
+    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README)."""
+    import os
+    import sys
+
+    def setting(name):
+        return os.environ.get(name, "").strip().lower()
+    if setting("BLENDER_AI_FIRST_WARM") in ("0", "off", "no") or \
+            setting("BLENDER_AI_FIRST_GPU") in ("off", "0", "no"):
+        return False
+    return sys.platform != "win32" or setting("BLENDER_AI_FIRST_WARM") in ("1", "on", "yes")
+
+
+def _warm_up():
+    """
+    A first picture right after the start, while the agent thinks: Blender opens its GPU
+    context and compiles the shaders of Workbench there, 160 ms of the first look --fast,
+    visible or preview. EEVEE too where a real GPU draws, whose first render compiles its
+    shaders (on llvmpipe EEVEE takes seconds a frame: not there). 32 x 32 pixels, the scene's
+    engine, size, samples and output path are put back. Returns what it drew, as a line.
+    """
+    import gpu
+    import time
+
+    scene = bpy.context.scene
+    if scene is None or scene.camera is None:
+        return None
+    render = scene.render
+    keep = [(render, name, getattr(render, name)) for name in (
+        "engine", "resolution_x", "resolution_y", "resolution_percentage", "filepath")]
+    keep.append((scene.eevee, "taa_render_samples", scene.eevee.taa_render_samples))
+    drawn = []
+    try:
+        render.resolution_x = render.resolution_y = 32
+        render.resolution_percentage = 100
+        scene.eevee.taa_render_samples = 1
+        engines = ["BLENDER_WORKBENCH"]
+        for engine in engines:
+            began = time.perf_counter()
+            render.engine = engine
+            bpy.ops.render.render()
+            drawn.append("{:s} in {:.0f} ms".format(
+                engine.replace("BLENDER_", "").title(), 1000 * (time.perf_counter() - began)))
+            if engine == "BLENDER_WORKBENCH":
+                try:
+                    kind = gpu.platform.device_type_get()
+                except Exception:
+                    kind = "SOFTWARE"
+                if kind != "SOFTWARE":
+                    names = bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items
+                    engines.append("BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in names
+                                   else "BLENDER_EEVEE")
+    finally:
+        for owner, name, value in keep:
+            try:
+                setattr(owner, name, value)
+            except Exception:
+                pass
+    return ", ".join(drawn)
+
+
 def serve():
     """
     Run the channel on the main thread until a quit request, SIGTERM or Ctrl-C.
@@ -2624,12 +2692,26 @@ def serve():
     _owners_watch()
     _quiet_install()
     job = None
+    warm = _warm_wanted()
     try:
         while not state.quit:
             try:
-                job = state.jobs.get(timeout=0.5)
+                job = state.jobs.get(timeout=WARM_IDLE if warm else 0.5)
             except queue.Empty:
+                if warm:
+                    # Once, when no request waits: one that comes meanwhile waits for it.
+                    # Only before the agent's first code, it may change the scene after.
+                    warm = False
+                    try:
+                        drawn = _warm_up()
+                        if drawn:
+                            print("AI-first: warmed up, " + drawn, flush=True)
+                    except Exception as ex:
+                        print("AI-first: not warmed up:", repr(ex), flush=True)
                 continue
+            if job["request"].get("type", "exec") == "exec":
+                # The agent works already (start's ping is no work): no picture of its own now.
+                warm = False
             response = _job_run(state, job)
             _job_finish(job, response or {"ok": False, "error": "Not run, its client left"})
             if _quiet:

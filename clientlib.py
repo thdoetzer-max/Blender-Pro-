@@ -191,25 +191,93 @@ def find_session(pid=None):
     return session
 
 
-def blender_side():
-    """(code that loads kit.py and qc.py into Blender, version of that code).
+# The compiled code of kit.py and qc.py, by their version and the Python of Blender, in this
+# folder of the session folder: a Blender loads it in 1 ms instead of compiling 50 to 60 ms, at
+# its first command, in each render job and after a restart. The newest KIT_CACHE_KEEP stay.
+KIT_CACHE = "kit-cache"
+KIT_CACHE_KEEP = 8
+
+# Runs in Blender (a request, a render job): the namespace of the helpers, from the cache or
+# compiled from `sources` [(name, text)] and kept there; None when not in the cache and no
+# sources were given.
+KIT_LOADER = r'''
+def _aif_kit_load(version, directory, sources=None, keep=8):
+    import importlib.util
+    import marshal
+    import os
+    path = os.path.join(directory, "kit-{:s}-{:s}.marshal".format(
+        version, importlib.util.MAGIC_NUMBER.hex()))
+    codes = None
+    try:
+        with open(path, "rb") as fh:
+            codes = marshal.load(fh)
+        if not (isinstance(codes, list) and
+                all(type(code) is type(_aif_kit_load.__code__) for code in codes)):
+            codes = None
+    except (OSError, EOFError, ValueError, TypeError):
+        codes = None
+    if codes is None:
+        if sources is None:
+            return None
+        codes = [compile(text, "<" + name + ">", "exec") for name, text in sources]
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            part = "{:s}.{:d}.part".format(path, os.getpid())
+            with open(part, "wb") as fh:
+                marshal.dump(codes, fh)
+            os.replace(part, path)
+            kept = sorted((entry for entry in os.scandir(directory)
+                           if entry.name.endswith(".marshal")),
+                          key=lambda entry: entry.stat().st_mtime, reverse=True)
+            for entry in kept[keep:]:
+                os.remove(entry.path)
+        except OSError:
+            pass
+    kit = {"__name__": "aif_kit"}
+    for code in codes:
+        exec(code, kit)
+    return kit
+'''
+
+
+def kit_sources():
+    """[(name, text)] of kit.py and qc.py."""
+    sources = []
+    for name in BLENDER_SIDE:
+        with open(os.path.join(HERE, name), encoding="utf-8") as fh:
+            sources.append((name, fh.read()))
+    return sources
+
+
+def kit_version(sources=None):
+    import hashlib
+    sources = kit_sources() if sources is None else sources
+    return hashlib.sha1("".join(s for _n, s in sources).encode("utf-8")).hexdigest()[:12]
+
+
+def blender_side(sources=True):
+    """(code that loads kit.py and qc.py into Blender, version of that code). Its result is
+    True once they are loaded. With sources=False it sends only the version: they come from
+    the cache of compiled code (KIT_CACHE) or not at all, then its result is False.
 
     Both files run in one namespace of their own, `_aif`. Their public names are then copied
     into the namespace of the agent's code. A variable of the agent with the name of a helper
     can so never break the helpers, they do not look their names up in the agent's namespace.
     """
-    import hashlib
-    sources = []
-    for name in BLENDER_SIDE:
-        with open(os.path.join(HERE, name), encoding="utf-8") as fh:
-            sources.append((name, fh.read()))
-    version = hashlib.sha1("".join(s for _n, s in sources).encode("utf-8")).hexdigest()[:12]
-    code = '_aif = {"__name__": "aif_kit"}\n' + "".join(
-        'exec(compile({!r}, "<{:s}>", "exec"), _aif)\n'.format(source, name)
-        for name, source in sources)
-    code += ('globals().update((name, value) for name, value in _aif.items() '
-             'if not name.startswith("_"))\n')
-    return code + "_aif_kit = {!r}\n".format(version), version
+    texts = kit_sources()
+    version = kit_version(texts)
+    code = KIT_LOADER + (
+        "_aif_found = _aif_kit_load({!r}, {!r}, {!r}, {:d})\n"
+        "if _aif_found is not None:\n"
+        "    _aif = _aif_found\n"
+        "    globals().update((name, value) for name, value in _aif.items()\n"
+        "                     if not name.startswith('_'))\n"
+        "    _aif_kit = {!r}\n"
+        "result = _aif_found is not None\n"
+        "del _aif_found, _aif_kit_load\n").format(
+            version, os.path.join(session_dir(), KIT_CACHE), texts if sources else None,
+            KIT_CACHE_KEEP, version)
+    return code, version
 
 
 def reference():
@@ -939,8 +1007,11 @@ class Blender:
         return session_key(self.session)
 
     def load_kit(self):
-        code, version = blender_side()
+        # From the cache first: the sources only when they are not there (once per version).
+        code, version = blender_side(sources=False)
         response = self.request(type="exec", code=code)
+        if response.get("ok") and response.get("result") is False:
+            response = self.request(type="exec", code=blender_side()[0])
         if not response.get("ok"):
             raise BlenderError(response.get("error", "unknown error"))
         with open(self._kit_file(), "w", encoding="utf-8") as fh:
@@ -957,7 +1028,7 @@ class Blender:
         take back, with atomic= and quiet= (server.py). The whole answer is `self.response`.
         """
         if kit:
-            version = blender_side()[1]
+            version = kit_version()
             try:
                 with open(self._kit_file(), encoding="utf-8") as fh:
                     loaded = fh.read() == version + self.key()
@@ -2659,6 +2730,7 @@ JOB_SCRIPT = r'''
 import json, os, sys, time, traceback
 import bpy
 JOB = json.loads({job!r})
+{loader}
 
 def write(**state):
     state.update(id=JOB["id"], total=len(JOB["frames"]), pid=os.getpid(),
@@ -2671,10 +2743,13 @@ done = 0
 try:
     write(state="running", done=0)
     bpy.ops.wm.open_mainfile(filepath=JOB["blend"])
-    kit = {{"__name__": "aif_kit"}}
-    for name in ("kit.py", "qc.py"):
-        with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
-            exec(compile(fh.read(), "<" + name + ">", "exec"), kit)
+    kit = _aif_kit_load(JOB["kit"], JOB["cache"])
+    if kit is None:
+        sources = []
+        for name in ("kit.py", "qc.py"):
+            with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
+                sources.append((name, fh.read()))
+        kit = _aif_kit_load(JOB["kit"], JOB["cache"], sources)
     scene = bpy.context.scene
     if scene.render.engine == 'CYCLES' and scene.cycles.device == 'GPU':
         # The GPU is a preference of Blender, not saved in the file: chosen again here.
@@ -2738,6 +2813,7 @@ def detach_render(args, blender, out):
     # Each part takes every core, the system shares them out. A fixed share (a quarter of the
     # cores for each of 4) made Cycles of Blender 4.x twice as slow, 4 parts slower than one.
     names = []
+    version = kit_version()
     for part in range(parts):
         job_id = "render-{:d}".format(number + part)
         blend = os.path.join(folder, job_id + ".blend")
@@ -2748,10 +2824,11 @@ def detach_render(args, blender, out):
         mine = frames[part::parts]
         job = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
                    blend=blend, state=os.path.join(folder, job_id + ".json"), here=HERE,
-                   started=time.time())
+                   started=time.time(), kit=version,
+                   cache=os.path.join(session_dir(), KIT_CACHE))
         script = os.path.join(folder, job_id + ".py")
         with open(script, "w", encoding="utf-8") as fh:
-            fh.write(JOB_SCRIPT.format(job=json.dumps(job)))
+            fh.write(JOB_SCRIPT.format(job=json.dumps(job), loader=KIT_LOADER))
         with open(job["state"], "w", encoding="utf-8") as fh:
             json.dump(dict(id=job_id, state="starting", done=0, total=len(mine),
                            directory=args.directory, started=job["started"]), fh)
