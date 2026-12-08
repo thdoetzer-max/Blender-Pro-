@@ -2161,6 +2161,19 @@ def positive(text):
     return value
 
 
+def detach_spec(text):
+    """render --detach: N more Blenders here, or the machines A,B (ssh names; here: this one)."""
+    if text.strip().isdigit():
+        return positive(text)
+    hosts = [host.strip() for host in text.split(",")]
+    for host in hosts:
+        # Not an option of ssh (-oProxyCommand=...), not a command of the shell.
+        if not re.match(r"[\w@][\w.@-]*$", host):
+            raise argparse.ArgumentTypeError(
+                "{!r}: a number, or machines as ssh names them: A,B".format(host))
+    return hosts
+
+
 def build_parser():
     parser = Parser(prog="client.py", description=__doc__.split("\n")[0])
     parser.add_argument("--pid", type=int, help="process ID of the Blender to talk to")
@@ -2316,8 +2329,9 @@ def build_parser():
                         help="only the frames without a file, to go on after a stop")
     render.add_argument("--estimate", action="store_true",
                         help="how long it would take, from one small frame; renders nothing")
-    render.add_argument("--detach", nargs="?", const=1, type=positive, metavar="N",
-                        help="in N Blenders in the background (1), each every Nth frame")
+    render.add_argument("--detach", nargs="?", const=1, type=detach_spec, metavar="N|A,B",
+                        help="in N Blenders in the background (1), or on the machines A,B over "
+                        "ssh (here: this one); each every Nth frame")
     render.add_argument("--wait", action="store_true",
                         help="all frames in this step, however long they take")
     render.add_argument("--draft", action="store_true",
@@ -2660,11 +2674,13 @@ def command(args, blender, out, stdin):
     elif name == "wait":
         return wait_jobs(blender, out, args.id, args.timeout), 0
     elif name == "render" and args.estimate:
-        seconds, frames = blender.run("result = _aif['aif_estimate']({!r}, {!r}, {:d}, {!r})"
-                                      .format(args.start, args.end, args.every, args.draft),
-                                      kit=True, timeout=0)
-        out("about {:s} a frame, {:s} for {:d} frames".format(
-            duration(seconds), duration(seconds * frames), frames))
+        seconds, frames, learned = blender.run(
+            "result = _aif['aif_estimate']({!r}, {!r}, {:d}, {!r})".format(
+                args.start, args.end, args.every, args.draft), kit=True, timeout=0)
+        out("about {:s} a frame, {:s} for {:d} frames{:s}".format(
+            duration(seconds), duration(seconds * frames), frames,
+            "; learned from {:d} render{:s} after an estimate".format(
+                learned, "" if learned == 1 else "s") if learned else ""))
     elif name == "still":
         width, height = blender.run("result = _aif['aif_still']({!r}, {!r}, {!r})".format(
             target(args.file), args.frame, args.transparent), kit=True, timeout=0)
@@ -2739,6 +2755,11 @@ JOB_SCRIPT = r'''
 import json, os, sys, time, traceback
 import bpy
 JOB = json.loads({job!r})
+if JOB.get("relative"):
+    # On another machine (render --detach A,B): its files are next to this script.
+    for name in ("directory", "blend", "state", "here", "cache"):
+        JOB[name] = os.path.join(os.path.dirname(os.path.abspath(__file__)), JOB[name])
+    os.makedirs(JOB["directory"], exist_ok=True)
 {loader}
 
 def write(**state):
@@ -2747,6 +2768,8 @@ def write(**state):
     with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(state, fh)
     os.replace(JOB["state"] + ".tmp", JOB["state"])
+    # For the job on this side of ssh (render --detach A,B), which reads what this one prints.
+    print("AIF-JOB " + json.dumps(state), flush=True)
 
 done = 0
 try:
@@ -2784,6 +2807,132 @@ finally:
 '''
 
 
+# render --detach A,B: a job on this machine for each other one. It copies the scene, a job script
+# (JOB_SCRIPT, its paths next to it) and the helpers there with scp, runs Blender there with
+# ssh, keeps the state file here as the job there prints it, and copies the frames back.
+REMOTE_SCRIPT = r'''
+import json, os, queue, shlex, signal, subprocess, sys, threading, time
+JOB = json.loads({job!r})
+SSH = shlex.split(JOB["ssh"]) + [JOB["host"]]
+SCP = shlex.split(JOB["scp"])
+began = time.time()
+
+
+class Cancelled(Exception):
+    pass
+
+
+def cancelled(*_):
+    raise Cancelled()
+
+
+# jobs --cancel ends this process with SIGTERM: the job there is stopped first.
+signal.signal(signal.SIGTERM, cancelled)
+
+
+def write(**state):
+    state.update(id=JOB["id"], total=len(JOB["frames"]), pid=os.getpid(), host=JOB["host"],
+                 directory=JOB["shown"], started=JOB["started"])
+    with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(JOB["state"] + ".tmp", JOB["state"])
+
+
+def run(argv, what):
+    done = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if done.returncode:
+        lines = (done.stderr + done.stdout).strip().splitlines() or ["exit %d" % done.returncode]
+        raise RuntimeError("%s on %s: %s" % (what, JOB["host"], lines[-1]))
+    return done.stdout
+
+
+def fetch():
+    run(SCP + [JOB["host"] + ":" + remote + "/frames/*.png", JOB["directory"] + "/"], "scp")
+
+
+done, remote, process, there = 0, None, None, {{}}
+try:
+    write(state="starting", done=0)
+    remote = run(SSH + ["mktemp -d"], "ssh").strip().splitlines()[-1]
+    files = [os.path.join(JOB["stage"], name) for name in ("scene.blend", "job.py")]
+    files += [os.path.join(JOB["here"], name) for name in ("kit.py", "qc.py")]
+    run(SCP + files + [JOB["host"] + ":" + remote + "/"], "scp")
+    blender = JOB["blender"]
+    command = [blender, "job.py"] if os.path.basename(blender).startswith("python") else \
+        [blender, "-b", "--factory-startup", "--python", "job.py"]
+    # Its temporary files in that folder too: a Blender stopped by jobs --cancel leaves them.
+    process = subprocess.Popen(
+        SSH + ["cd {{0}} && TMPDIR={{0}} {{1}}".format(shlex.quote(remote),
+                                                     " ".join(map(shlex.quote, command)))],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
+    lines, tail = queue.Queue(), []
+
+    def read():
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        if os.path.exists(JOB["state"] + ".cancel"):
+            raise Cancelled()
+        try:
+            line = lines.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if line is None:
+            break
+        tail = (tail + [line.rstrip()])[-5:]
+        if line.startswith("AIF-JOB "):
+            there = json.loads(line[8:])
+            done = there.get("done", done)
+            write(state="running", done=done, seconds=time.time() - began)
+    process.wait()
+    if there.get("state") != "done":
+        raise RuntimeError(there.get("error") or "Blender on %s ended: %s" % (
+            JOB["host"], (tail or ["no output"])[-1]))
+    fetch()
+    write(state="done", done=done, seconds=time.time() - began)
+except Cancelled:
+    if there.get("pid"):
+        subprocess.run(SSH + ["kill %d" % there["pid"]], capture_output=True,
+                       stdin=subprocess.DEVNULL)
+    if process:
+        process.kill()
+    # The frames done there, as render --detach keeps them.
+    try:
+        if done:
+            fetch()
+    except Exception:
+        pass
+    write(state="cancelled", done=done, seconds=time.time() - began)
+except Exception as ex:
+    write(state="failed", done=done, error=str(ex))
+finally:
+    if process and process.poll() is None:
+        process.kill()
+    if remote:
+        subprocess.run(SSH + ["rm -rf " + shlex.quote(remote)], capture_output=True,
+                       stdin=subprocess.DEVNULL)
+    for name in ("scene.blend", "job.py"):
+        try:
+            os.remove(os.path.join(JOB["stage"], name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(JOB["stage"])
+    except OSError:
+        pass
+'''
+
+
+def remote_settings():
+    """(ssh, scp, Blender there) for render --detach A,B: BLENDER_AI_FIRST_SSH, _SCP (programs with
+    their options), _REMOTE_BLENDER (blender on the PATH there by default)."""
+    return (os.environ.get("BLENDER_AI_FIRST_SSH") or "ssh -o BatchMode=yes",
+            os.environ.get("BLENDER_AI_FIRST_SCP") or "scp -q -o BatchMode=yes",
+            os.environ.get("BLENDER_AI_FIRST_REMOTE_BLENDER") or "blender")
+
+
 def jobs_dir(blender):
     return os.path.join(session_dir(), "jobs-" + blender.key())
 
@@ -2809,6 +2958,7 @@ def detach_render(args, blender, out):
         out("This Blender did not say what runs it: start it again with python3 client.py start",
             sys.stderr)
         return 1
+    hosts = args.detach if isinstance(args.detach, list) else None
     folder = jobs_dir(blender)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     number = 1 + max([int(m.group(1)) for m in (re.match(r"render-(\d+)\.json$", n)
@@ -2824,43 +2974,70 @@ def detach_render(args, blender, out):
         out("nothing to render: the frames in {:s} are there{:s}".format(
             args.directory, ", unchanged" if getattr(args, "changed", False) else ""))
         return 0
-    parts = max(1, min(args.detach, len(frames)))
+    # With hosts one part on each, frames shared out as to parts.
+    parts = len(hosts[:len(frames)]) if hosts else max(1, min(args.detach, len(frames)))
     # Each part takes every core, the system shares them out. A fixed share (a quarter of the
     # cores for each of 4) made Cycles of Blender 4.x twice as slow, 4 parts slower than one.
     names = []
     version = kit_version()
+    ssh, scp, remote_blender = remote_settings()
     for part in range(parts):
         job_id = "render-{:d}".format(number + part)
-        blend = os.path.join(folder, job_id + ".blend")
-        if blend != first:
-            # A copy each: a job removes its copy when it ends, while others may still load.
-            shutil.copyfile(first, blend)
+        host = hosts[part] if hosts else "here"
         # Every Nth frame, so each part has some of the start and of the end of the film.
         mine = frames[part::parts]
-        job = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
-                   blend=blend, state=os.path.join(folder, job_id + ".json"), here=HERE,
-                   started=time.time(), kit=version,
-                   cache=os.path.join(session_dir(), KIT_CACHE))
+        state = os.path.join(folder, job_id + ".json")
+        started = time.time()
         script = os.path.join(folder, job_id + ".py")
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(JOB_SCRIPT.format(job=json.dumps(job), loader=KIT_LOADER))
-        with open(job["state"], "w", encoding="utf-8") as fh:
-            json.dump(dict(id=job_id, state="starting", done=0, total=len(mine),
-                           directory=args.directory, started=job["started"]), fh)
-        command = [executable, script] if blender.session.get("module") else \
-            [executable, "-b", "--factory-startup", "--python", script]
-        process, _output = launch(command, folder, dict(os.environ, BLENDER_AI_FIRST_GPU="off")
-                                  if blender.session.get("gpu") == "off" else None)
+        if host == "here":
+            blend = os.path.join(folder, job_id + ".blend")
+            if blend != first:
+                # A copy each: a job removes its copy when it ends, while others may still load.
+                shutil.copyfile(first, blend)
+            job = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
+                       blend=blend, state=state, here=HERE, started=started, kit=version,
+                       cache=os.path.join(session_dir(), KIT_CACHE))
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write(JOB_SCRIPT.format(job=json.dumps(job), loader=KIT_LOADER))
+            command = [executable, script] if blender.session.get("module") else \
+                [executable, "-b", "--factory-startup", "--python", script]
+            environ = dict(os.environ, BLENDER_AI_FIRST_GPU="off") \
+                if blender.session.get("gpu") == "off" else None
+        else:
+            # What goes to the host, with paths next to the job script there.
+            stage = os.path.join(folder, job_id + ".stage")
+            os.makedirs(stage, mode=0o700, exist_ok=True)
+            shutil.copyfile(first, os.path.join(stage, "scene.blend"))
+            job = dict(id=job_id, frames=mine, directory="frames", shown=args.directory,
+                       blend="scene.blend", state="state.json", here=".", started=started,
+                       kit=version, cache=KIT_CACHE, relative=True)
+            with open(os.path.join(stage, "job.py"), "w", encoding="utf-8") as fh:
+                fh.write(JOB_SCRIPT.format(job=json.dumps(job), loader=KIT_LOADER))
+            local = dict(id=job_id, frames=mine, directory=directory, shown=args.directory,
+                         state=state, here=HERE, stage=stage, started=started, host=host,
+                         ssh=ssh, scp=scp, blender=remote_blender)
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write(REMOTE_SCRIPT.format(job=json.dumps(local)))
+            command, environ = [sys.executable, script], None
+        with open(state, "w", encoding="utf-8") as fh:
+            json.dump(dict(id=job_id, state="starting", done=0, total=len(mine), host=host,
+                           directory=args.directory, started=started), fh)
+        process, _output = launch(command, folder, environ)
         # In a file of its own: the job writes its state file meanwhile.
         with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
             fh.write(str(process.pid))
         names.append(job_id)
+    if hosts and hosts[0] != "here":
+        # No job here loads it.
+        with contextlib.suppress(OSError):
+            os.remove(first)
+    where = " on " + ", ".join(hosts[:parts]) if hosts else ""
     if parts == 1:
-        out("{:s}: {:d} frames to {:s} in the background; jobs, wait".format(
-            names[0], len(frames), args.directory))
+        out("{:s}: {:d} frames to {:s} in the background{:s}; jobs, wait".format(
+            names[0], len(frames), args.directory, where))
     else:
-        out("{:s} to {:s}: {:d} frames in {:d} parts to {:s} in the background; jobs, "
-            "wait".format(names[0], names[-1], len(frames), parts, args.directory))
+        out("{:s} to {:s}: {:d} frames in {:d} parts to {:s} in the background{:s}; jobs, "
+            "wait".format(names[0], names[-1], len(frames), parts, args.directory, where))
     return 0
 
 
@@ -2890,6 +3067,8 @@ def job_states(blender):
 def job_line(state):
     done, total = state.get("done", 0), state.get("total", 0)
     seconds = state.get("seconds") or 0
+    if state.get("host", "here") != "here":
+        state = dict(state, id="{:s} on {:s}".format(state["id"], state["host"]))
     if state["state"] == "done":
         return "{:s}: done, {:d} frames in {:s} to {:s}".format(
             state["id"], done, duration(seconds), state.get("directory", "?"))

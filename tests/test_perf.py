@@ -5,8 +5,10 @@
 Every step is `python3 client.py ...` as a process of its own, the way an agent types it, in a
 session directory of its own; the warm-up is watched in the output of Blenders of its own.
 """
+import contextlib
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -196,6 +198,57 @@ def test_changed(agent):
           out + err)
 
 
+def estimate(agent, folder="out/e", *argv):
+    """(seconds a frame, renders learned from) as render --estimate says them."""
+    code, out, err = agent("render", folder, "--estimate", *argv)
+    found = re.match(r"about ([\d.]+) (ms|s) a frame, .*? for \d+ frames(?:; learned from "
+                     r"(\d+) renders? after an estimate)?$", out.strip())
+    if not found:
+        return out + err
+    seconds = float(found.group(1)) / (1000 if found.group(2) == "ms" else 1)
+    return seconds, int(found.group(3) or 0)
+
+
+def test_estimate(agent, session):
+    import json
+    log = os.path.join(session, "renders.jsonl")
+    with contextlib.suppress(OSError):
+        os.remove(log)
+    agent("run", "-c", "bpy.ops.wm.read_homefile(use_factory_startup=True)\nclear(4)\n"
+          "add('plane', pbr('Ground', '#808080'), 'Ground', size=20)\n"
+          "add('sphere', pbr('Ball', '#3070d0'), 'Ball', loc=(0, 0, 1))\n"
+          "camera((0, -8, 3), (0, 0, 1))\nlight('SUN', 'Sun', 3, rot=(40, 0, 30))\n"
+          "render_setup(160, 90, engine='CYCLES', samples=32)")
+    first = estimate(agent)
+    check("render --estimate the first time: nothing learned yet",
+          isinstance(first, tuple) and first[1] == 0, str(first))
+    agent("render", "out/e")
+    with open(log, encoding="utf-8") as fh:
+        entries = [json.loads(line) for line in fh]
+    real = [entry for entry in entries if entry["kind"] == "render"][-1]
+    check("a render notes its seconds a frame for this machine, by engine, size and samples",
+          real["key"] == ["CYCLES", 160, 90, 32] and real["seconds"] > 0, str(entries))
+    second = estimate(agent)
+    print("estimate {:.3f} s a frame, learned {:.3f} s, real {:.3f} s".format(
+        first[0], second[0] if isinstance(second, tuple) else -1, real["seconds"]))
+    check("the next estimate has learned from it, and is nearer to the real time",
+          isinstance(second, tuple) and second[1] == 1 and
+          abs(second[0] - real["seconds"]) < abs(first[0] - real["seconds"]),
+          "{} {} {}".format(first, second, real["seconds"]))
+    agent("run", "-c", "render_setup(160, 90, engine='WORKBENCH')")
+    other = estimate(agent)
+    check("another engine learns on its own", isinstance(other, tuple) and other[1] == 0,
+          str(other))
+    with open(log, "a", encoding="utf-8") as fh:
+        for number in range(250):
+            fh.write(json.dumps({"kind": "render", "key": ["EEVEE", 1, 1, 1], "seconds": 1,
+                                 "at": number}) + "\n")
+    estimate(agent)
+    with open(log, encoding="utf-8") as fh:
+        count = len(fh.read().splitlines())
+    check("the newest 200 are kept", count == 200, str(count))
+
+
 def first_look(blender, directory, warm):
     """(seconds of the first look --fast, whether it warmed up, the scene's render settings) of
     a Blender started with or without the warm-up."""
@@ -261,6 +314,128 @@ def test_warm(blender, base):
           not WARMED.search(text), text[-300:])
 
 
+# Stand-ins for ssh and scp: each "host" is this machine, its temporary folders in REMOTE; the
+# host "down" cannot be reached.
+FAKE_SSH = r'''
+import os, subprocess, sys
+host, command = sys.argv[1], sys.argv[2]
+if host == "down":
+    sys.stderr.write("ssh: connect to host down port 22: Connection refused\n")
+    sys.exit(255)
+with open(os.environ["AIF_FAKE_LOG"], "a") as fh:
+    fh.write(host + " " + command + "\n")
+remote = dict(os.environ, TMPDIR=os.environ["AIF_FAKE_REMOTE"])
+sys.exit(subprocess.run(command, shell=True, env=remote).returncode)
+'''
+FAKE_SCP = r'''
+import glob, os, re, shutil, sys
+*sources, target = [re.sub(r"^[a-z]+:", "", arg) for arg in sys.argv[1:] if arg != "-q"]
+paths = [path for source in sources for path in sorted(glob.glob(source))]
+if not paths:
+    sys.exit("scp: " + sources[0] + ": No such file or directory")
+for path in paths:
+    shutil.copy(path, target)
+'''
+SLOW_SCENE = ("bpy.ops.wm.read_homefile(use_factory_startup=True)\nclear(100)\n"
+              "add('sphere', flat('Ball', '#e8463a'), 'Ball')\ncamera((0, -6, 2), (0, 0, 0))\n"
+              "render_setup(96, 54, samples=8, engine='CYCLES')")
+
+
+def remote_left(remote):
+    """The temporary folders still on the hosts, once they had 10 s to go."""
+    end = time.monotonic() + 10
+    while os.listdir(remote) and time.monotonic() < end:
+        time.sleep(0.2)
+    return os.listdir(remote)
+
+
+def test_hosts(agent, base, blender):
+    shims, remote = os.path.join(base, "shims"), os.path.join(base, "remote")
+    os.makedirs(shims)
+    os.makedirs(remote)
+    for name, text in (("ssh.py", FAKE_SSH), ("scp.py", FAKE_SCP)):
+        with open(os.path.join(shims, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    log = os.path.join(shims, "log")
+    agent.env.update(
+        BLENDER_AI_FIRST_SSH=" ".join(shlex.quote(part) for part in (
+            sys.executable, os.path.join(shims, "ssh.py"))),
+        BLENDER_AI_FIRST_SCP=" ".join(shlex.quote(part) for part in (
+            sys.executable, os.path.join(shims, "scp.py"))),
+        BLENDER_AI_FIRST_REMOTE_BLENDER=blender, AIF_FAKE_LOG=log, AIF_FAKE_REMOTE=remote)
+    agent("run", "-c", CHANGED_SCENE)
+    code, out, err = agent("render", "out/h", "--detach", "alpha,beta")
+    check("render --detach A,B: a job on each machine, every second frame", code == 0 and re.match(
+        r"render-\d+ to render-\d+: 4 frames in 2 parts to out/h in the background on alpha, "
+        r"beta; jobs, wait", out), out + err)
+    code, out, err = agent("wait", "--timeout", "100")
+    frames = sorted(os.listdir(os.path.join(agent.work, "out", "h")))
+    check("the frames come back from there", code == 0 and [name for name in frames
+          if name.endswith(".png")] == ["0001.png", "0002.png", "0003.png", "0004.png"],
+          "{} {}".format(frames, out + err))
+    check("jobs says where each ran", re.search(r"render-\d+ on alpha: done, 2 frames", out) and
+          re.search(r"render-\d+ on beta: done, 2 frames", out), out)
+    with open(log, encoding="utf-8") as fh:
+        commands = fh.read()
+    check("it ran Blender there, in a folder of its own", "alpha mktemp -d" in commands and
+          "job.py" in commands, commands)
+    check("and removed that folder", remote_left(remote) == [], str(os.listdir(remote)))
+    code, out, err = agent("check", "out/h")
+    check("check finds the frames whole", code == 0 and " E " not in out, out + err)
+    code, out, err = agent("render", "out/h2", "--detach", "here,alpha")
+    agent("wait", "--timeout", "100")
+    frames = sorted(os.listdir(os.path.join(agent.work, "out", "h2")))
+    check("here is this machine", code == 0 and
+          "on here, alpha" in out and [name for name in frames if name.endswith(".png")] ==
+          ["0001.png", "0002.png", "0003.png", "0004.png"], "{} {}".format(frames, out + err))
+    code, out, err = agent("render", "out/h3", "--detach", "alpha,-oProxyCommand=x")
+    check("a host that would be an option of ssh: refused", code == 2 and
+          "a number, or machines as ssh names them" in err, out + err)
+    code, out, err = agent("render", "out/h3", "--detach", "down")
+    code, out, err = agent("wait", "--timeout", "100")
+    check("a host that cannot be reached: the job failed, with what ssh said", code == 1 and
+          re.search(r"render-\d+ on down: failed at 0/4: ssh on down: ssh: connect to host down "
+                    r"port 22: Connection refused", out), out + err)
+    agent.env["BLENDER_AI_FIRST_REMOTE_BLENDER"] = "/no/blender"
+    agent("render", "out/h3", "--detach", "alpha")
+    code, out, err = agent("wait", "--timeout", "100")
+    check("no Blender there: failed, with what the shell there said", code == 1 and
+          re.search(r"on alpha: failed at 0/4: Blender on alpha ended: .*/no/blender.*not found",
+                    out), out + err)
+    agent.env["BLENDER_AI_FIRST_REMOTE_BLENDER"] = blender
+    agent("run", "-c", SLOW_SCENE)
+    code, out, err = agent("render", "out/h4", "--detach", "alpha")
+    job = out.split(":")[0]
+    end, done = time.monotonic() + 60, 0
+    while time.monotonic() < end and not done:
+        _code, out, _err = agent("jobs")
+        found = re.search(re.escape(job) + r" on alpha: (\d+)/100", out)
+        done = int(found.group(1)) if found else 0
+        time.sleep(0.2)
+    code, out, err = agent("jobs", "--cancel", job)
+    time.sleep(1)
+    _code, out, _err = agent("jobs")
+    fetched = [name for name in os.listdir(os.path.join(agent.work, "out", "h4"))
+               if name.endswith(".png")] if os.path.isdir(os.path.join(agent.work, "out", "h4")) \
+        else []
+    found = re.search(re.escape(job) + r" on alpha: cancelled at (\d+)/100", out)
+    check("jobs --cancel: the job there stops, the frames done come back", done and found and
+          0 < int(found.group(1)) < 100 and len(fetched) >= int(found.group(1)),
+          "{} {} {}".format(done, fetched, out))
+    check("and its folder there is removed", remote_left(remote) == [], str(os.listdir(remote)))
+    if os.path.isdir("/proc"):
+        left = []
+        for pid in os.listdir("/proc"):
+            with contextlib.suppress(OSError):
+                with open("/proc/{:s}/cmdline".format(pid), "rb") as fh:
+                    if b"job.py" in fh.read():
+                        left.append(pid)
+        check("and no Blender renders on there", left == [], str(left))
+    for name in ("BLENDER_AI_FIRST_SSH", "BLENDER_AI_FIRST_SCP",
+                 "BLENDER_AI_FIRST_REMOTE_BLENDER"):
+        agent.env.pop(name)
+
+
 def main():
     blender = blender_path()
     with tempfile.TemporaryDirectory() as base:
@@ -279,6 +454,10 @@ def main():
             test_cache(agent, session)
             test_quality(agent)
             test_changed(agent)
+            test_estimate(agent, session)
+            if os.name != "nt":
+                # The stand-in for ssh runs its commands in a POSIX shell.
+                test_hosts(agent, base, blender)
         finally:
             agent("stop")
         warm = os.path.join(base, "warm")

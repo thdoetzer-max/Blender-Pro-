@@ -222,19 +222,19 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
       EEVEE, CYCLES (denoised) or WORKBENCH; device GPU: Cycles on the GPU or an error; sizes
       even (video); flat_colors: no tone mapping; quality draft: half size, 8 samples
   render DIR [--start --end --every N --missing --changed --draft --estimate --detach N --wait]
-      the frames as DIR/0001.png ...; --start/--end N: from, to; --every N: every Nth;
-      --missing: those without a file; --changed: those whose scene changed since; --draft:
-      half size, fewer samples; --estimate: the time; --detach N: in N more Blenders; over
-      80 s: the first frames here, the rest in the background (--wait: all here)
-  jobs [--cancel ID]   renders in the background: frames done, time left
-  wait [ID] [--timeout 100]   until the jobs are done, at most so long; says how far they are
+      frames DIR/0001.png ...; --start/--end N: from, to; --every N: every Nth; --missing:
+      those without a file; --changed: those whose scene changed; --draft: half size, fewer
+      samples; --estimate: the time; --detach N: in N more Blenders, --detach A,B: on these
+      machines (ssh); over 80 s: the first frames here, the rest in the background (--wait: all)
+  jobs [--cancel ID]   background renders: frames done, time left
+  wait [ID] [--timeout 100]   until the jobs are done, at most so long; how far they are
   video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an
       H.264 video; Q lossless high medium low; FILE: a sound (wav, mp3) underneath
   still FILE [--frame N] [--transparent]   one frame at full size to deliver: .png .jpg .exr
       .webp .tif; --transparent: no background (png exr webp tif)
   film(transparent=None, motion_blur=None, time_limit=None, denoise=None)   picture settings,
       None leaves one as it is; time_limit: seconds a frame may take, Cycles (EEVEE 5.3+)
-  use_gpu()   Cycles on the GPU if the machine has one, else the CPU; returns the kind
+  use_gpu()   Cycles on the GPU if there is one, else the CPU; returns the kind
 ## compositing: effects on the rendered picture
   post(bloom=0, vignette=0, grain=0, contrast=0, aberration=0)   effects in every frame, look
       and still: bloom glow round bright parts (1 is clear), vignette darker corners 0-1,
@@ -5305,21 +5305,27 @@ def aif_estimate(start=None, end=None, every=1, draft=False):
     start = scene.frame_start if start is None else start
     end = scene.frame_end if end is None else end
     frames = len(range(start, end + 1, every))
-    with _changed(_draft_changes(scene) if draft else []), tempfile.TemporaryDirectory() as \
-            directory, _png(render.image_settings), _changed([
+    with _changed(_draft_changes(scene) if draft else []):
+        # The settings of the frames, not of the small one.
+        key = _render_key(scene)
+        with tempfile.TemporaryDirectory() as directory, _png(render.image_settings), _changed([
                 (render, "filepath", os.path.join(directory, "estimate.png")),
                 (render, "resolution_percentage", max(1, render.resolution_percentage // 4))]):
-        now = scene.frame_current
-        scene.frame_set((start + end) // 2)
-        try:
-            began = time.perf_counter()
-            _render_still()
-            took = time.perf_counter() - began
-        finally:
-            scene.frame_set(now)
+            now = scene.frame_current
+            scene.frame_set((start + end) // 2)
+            try:
+                began = time.perf_counter()
+                _render_still()
+                took = time.perf_counter() - began
+            finally:
+                scene.frame_set(now)
     # Render time grows with the pixels, a quarter of the size is a 16th of them; a part of the
-    # time does not grow (shaders, scene): this is an upper estimate.
-    return [round(took * 16, 2), frames]
+    # time does not grow (shaders, scene): an upper estimate, which the renders after earlier
+    # estimates correct (_render_learned).
+    raw = took * 16
+    _render_log("estimate", key, raw)
+    factor, learned = _render_learned(key[0])
+    return [round(raw * factor, 2), frames, learned]
 
 
 def aif_encode(directory, video, fps=None, quality="high", audio=None):
@@ -5383,6 +5389,75 @@ def _cancelled():
     return False
 
 
+# [frames, seconds, seconds of the first] of the frames _render_frames rendered last.
+_RENDER_TIMES = []
+# The renders and estimates of this machine, newest last (render --estimate learns from them):
+# {"kind": "render" or "estimate", "key": [engine, width, height, samples], "seconds": of a
+# frame, measured or estimated, "at": time}. The newest RENDER_LOG_KEEP stay.
+RENDER_LOG = "renders.jsonl"
+RENDER_LOG_KEEP = 200
+
+
+def _render_key(scene):
+    render = scene.render
+    engine = render.engine.replace("BLENDER_", "").replace("_NEXT", "")
+    samples = scene.cycles.samples if engine == "CYCLES" and hasattr(scene, "cycles") else \
+        scene.eevee.taa_render_samples if engine == "EEVEE" else 0
+    return [engine, render.resolution_x * render.resolution_percentage // 100,
+            render.resolution_y * render.resolution_percentage // 100, samples]
+
+
+def _render_log_path():
+    return os.path.join(os.environ.get("BLENDER_AI_FIRST_DIR") or os.path.join(
+        os.path.expanduser("~"), ".blender-ai-first"), RENDER_LOG)
+
+
+def _render_log(kind, key, seconds):
+    """Add a render (seconds a frame, measured) or an estimate (before the learning) to the
+    log of this machine. Never a reason for a render to fail."""
+    import json
+    import time
+    path = _render_log_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()[-(RENDER_LOG_KEEP - 1):]
+    except OSError:
+        lines = []
+    lines.append(json.dumps({"kind": kind, "key": key, "seconds": round(seconds, 4),
+                             "at": round(time.time(), 1)}))
+    try:
+        with open(path + ".part", "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.replace(path + ".part", path)
+    except OSError:
+        pass
+
+
+def _render_learned(engine):
+    """[factor, renders]: how far a render of the engine took against the estimate before it of
+    the same settings (median of the last 10), 1.0 and 0 when there were none."""
+    import json
+    try:
+        with open(_render_log_path(), encoding="utf-8") as fh:
+            entries = [json.loads(line) for line in fh if line.strip()]
+    except (OSError, ValueError):
+        return [1.0, 0]
+    estimates, ratios = {}, []
+    for entry in entries:
+        key = tuple(entry.get("key") or ())
+        if entry.get("kind") == "estimate":
+            estimates[key] = entry
+        elif entry.get("kind") == "render" and key in estimates and key[:1] == (engine,):
+            # An estimate of the same settings in the 6 hours before.
+            before = estimates[key]
+            if entry["at"] - before["at"] < 6 * 3600 and before["seconds"] > 0:
+                ratios.append(entry["seconds"] / before["seconds"])
+    ratios = sorted(ratios[-10:])
+    if not ratios:
+        return [1.0, 0]
+    return [ratios[len(ratios) // 2], len(ratios)]
+
+
 def _render_frames(frames, path, budget=None):
     """Render the frames as the PNG files path(frame). The current frame and the output path of
     the scene are put back afterwards. `budget`: seconds; once the frames after the first say
@@ -5392,6 +5467,7 @@ def _render_frames(frames, path, budget=None):
     scene = bpy.context.scene
     frame_before = scene.frame_current
     began = time.monotonic()
+    _RENDER_TIMES.clear()
     try:
         hulls = _hulls_hidden(scene) if scene.render.engine == 'BLENDER_WORKBENCH' else []
         with _changed([(scene.render, "filepath", scene.render.filepath)] + hulls), \
@@ -5406,6 +5482,7 @@ def _render_frames(frames, path, budget=None):
                 if not done:
                     # Shaders, the scene's data: the first frame is slower than the rest.
                     first = spent
+                _RENDER_TIMES[:] = [done + 1, spent, first]
                 left = len(frames) - done - 1
                 if budget and left and (
                         spent > budget / 2 or
@@ -5625,6 +5702,11 @@ def aif_render(directory, start=None, end=None, every=1, missing=False, budget=N
             made = [frame for frame in frames if os.path.exists(path(frame))]
             _render_record_frames(directory, made, draft,
                                   {frame: prints.get(frame) for frame in made})
+        if _RENDER_TIMES:
+            count, seconds, first = _RENDER_TIMES
+            # The frames after the first: the first also loads shaders and the scene's data.
+            _render_log("render", _render_key(scene),
+                        (seconds - first) / (count - 1) if count > 1 else seconds)
     if changed:
         return [done, len(frames), kept]
     return [done, len(frames)] if budget else done
