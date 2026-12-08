@@ -9295,7 +9295,8 @@ def shot(name, start, end, subject=None, framing="medium", side="front", move="s
             if frame >= scene.frame_start:
                 keep = view.exposure
                 view.exposure = value
-                view.keyframe_insert("exposure", frame=frame)
+                # Through the scene: Blender 4.4 makes no path from the view settings.
+                scene.keyframe_insert("view_settings.exposure", frame=frame)
                 view.exposure = keep
     return cam
 
