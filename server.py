@@ -95,6 +95,9 @@ import bpy  # noqa: E402
 
 PORT_DEFAULT = 9977
 REQUEST_SIZE_MAX = 16 * 1024 * 1024
+# Bytes from which glibc maps memory of its own for a block, given back when it is freed
+# (`_memory_return`).
+MMAP_FROM = 4 * 1024 * 1024
 # Characters of JSON. A longer result would flood the context of the agent, it is left out.
 RESULT_SIZE_MAX = 100000
 # The file name of the agent's code in tracebacks and warnings, client.py looks for it.
@@ -120,6 +123,10 @@ CONNECTION_THREADS = 4
 # Connections open at once. One more is answered "Too many connections" and closed: a program
 # that opens them without end does not take Blender's memory and threads.
 CONNECTION_MAX = 32
+# Connections past CONNECTION_MAX that wait for their refusal (`_refuse`); more are closed at once.
+REFUSE_QUEUE = 64
+# Seconds a refused connection may take to send its request before it is closed.
+REFUSE_WAIT = 2.0
 # Seconds before the answer to a wrong token: guessing it costs time (a token has 256 bits).
 WRONG_TOKEN_DELAY = 0.25
 # Wrong tokens within a minute that Blender's output tells of, once a minute.
@@ -938,6 +945,8 @@ def _compile(code):
     """
     Code that is a single expression is compiled to give its value, all other code gives None.
     """
+    # A file saved with a byte order mark (Notepad): Python reads it, compile() of a str not.
+    code = code.removeprefix("\ufeff")
     try:
         return compile(code, CODE_NAME, "eval")
     except SyntaxError:
@@ -2527,6 +2536,26 @@ def _hung_up(connection):
         return True
 
 
+def _memory_return():
+    """
+    Have glibc give large blocks back to the system when they are freed. By default it raises
+    its threshold for that to the largest block freed (up to 32 MB): after a request of 16 MB,
+    each connection thread kept 16 to 32 MB in its arena, Blender grew by 65 MB for good.
+    A fixed threshold turns that off. Nothing where the C library is not glibc.
+    """
+    import ctypes
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        # M_MMAP_THRESHOLD of malloc.h.
+        ctypes.CDLL(None).mallopt(-3, MMAP_FROM)
+    except (OSError, AttributeError):
+        # Not glibc (musl).
+        pass
+
+
 def _close_after_answer(connection, wait=1.0):
     """
     End a connection that was refused, once its answer is sent: say no more (FIN), read what the
@@ -2562,7 +2591,10 @@ def _wrong_token(state):
     now = time.monotonic()
     with state.lock:
         times = state.wrong[0] = [t for t in state.wrong[0] if now - t < 60.0] + [now]
-        tell = len(times) >= WRONG_TOKEN_TOLD and now - state.wrong[1] >= 60.0
+        # None: never told. Not 0.0: time.monotonic() counts from the boot of the machine, a
+        # CI runner may be younger than a minute.
+        tell = len(times) >= WRONG_TOKEN_TOLD and (
+            state.wrong[1] is None or now - state.wrong[1] >= 60.0)
         if tell:
             state.wrong[1] = now
     if tell:
@@ -2591,6 +2623,9 @@ def _connection_handle(state, connection):
             request = None
             if len(line) > REQUEST_SIZE_MAX:
                 response = {"ok": False, "error": "The request is too large"}
+            elif not line.endswith(b"\n"):
+                # The client hung up in the middle of its request: not run, not answered.
+                return
             else:
                 try:
                     request = json.loads(line)
@@ -2603,7 +2638,10 @@ def _connection_handle(state, connection):
                 token = request.get("token")
                 if not (
                         isinstance(token, str) and
-                        hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8"))
+                        # surrogatepass: a token of lone surrogates ("\\ud800") is wrong too,
+                        # it must not end the connection without an answer and the delay.
+                        hmac.compare_digest(token.encode("utf-8", "surrogatepass"),
+                                            state.token.encode("utf-8"))
                 ):
                     response = {"ok": False, "error": "Invalid token"}
                     _wrong_token(state)
@@ -2725,6 +2763,9 @@ def _server_run(state, sock):
 
     for _ in range(CONNECTION_THREADS):
         worker()
+    refused = queue.Queue(REFUSE_QUEUE)
+    threading.Thread(target=_refuse, args=(refused,), name="ai_first_refuse",
+                     daemon=True).start()
     idle[0] = CONNECTION_THREADS
     threads = [CONNECTION_THREADS]
     while True:
@@ -2740,17 +2781,46 @@ def _server_run(state, sock):
                 idle[0] -= 1
         if busy >= CONNECTION_MAX:
             try:
-                connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
-            except OSError:
+                refused.put_nowait(connection)
+            except queue.Full:
                 connection.close()
-                continue
-            # Here no other connection is taken meanwhile: a short wait, and only when full.
-            _close_after_answer(connection, 0.2)
             continue
         if not spare:
             threads[0] += 1
             worker()
         waiting.put(connection)
+
+
+def _refuse(refused):
+    """
+    Answer connections past CONNECTION_MAX "Too many connections", one after the other. Their
+    request is read first: closed with it unread, Windows resets the connection, and the client
+    loses the answer it had not read yet.
+    """
+    import socket
+
+    while True:
+        connection = refused.get()
+        try:
+            connection.settimeout(REFUSE_WAIT)
+            data = b""
+            try:
+                while b"\n" not in data and len(data) < 65536:
+                    part = connection.recv(65536)
+                    if not part:
+                        break
+                    data += part
+            except OSError:
+                pass
+            connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
+            connection.shutdown(socket.SHUT_WR)
+            # Until the client closed its end, which it does once it read the answer; at most
+            # REFUSE_WAIT, a client that keeps sending does not hold the others back.
+            connection.recv(65536)
+        except OSError:
+            pass
+        finally:
+            connection.close()
 
 
 def _directory_private(directory):
@@ -2815,6 +2885,8 @@ def _server_start(state):
     import threading
     import time
 
+    _memory_return()
+
     # Absolute: code of the agent changes the working directory.
     directory = os.path.abspath(os.environ.get("BLENDER_AI_FIRST_DIR") or os.path.join(
         os.path.expanduser("~"), ".blender-ai-first",
@@ -2846,7 +2918,9 @@ def _server_start(state):
                 # In use, for example by another Blender. Use any free port.
                 sock.bind(("127.0.0.1", 0))
             state.port = sock.getsockname()[1]
-        sock.listen(8)
+        # A long queue: a full one refuses a client of a Unix socket at once (EAGAIN), not after
+        # a wait as TCP does. CONNECTION_MAX limits the connections that are taken.
+        sock.listen(socket.SOMAXCONN)
 
         state.token = secrets.token_urlsafe(32)
         state.session_path = os.path.join(directory, "session-{:d}.json".format(pid))
