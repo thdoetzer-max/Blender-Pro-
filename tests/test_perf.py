@@ -23,7 +23,8 @@ WARMED = re.compile(r"^AI-first: warmed up, Workbench in \d+ ms", re.M)
 
 SETTINGS = ("s = bpy.context.scene\n"
             "result = [s.render.engine, s.render.resolution_x, s.render.resolution_y, "
-            "s.render.resolution_percentage, s.render.filepath, s.eevee.taa_render_samples]")
+            "s.render.resolution_percentage, s.render.filepath, s.eevee.taa_render_samples, "
+            "bpy.app.version[0]]")
 
 
 def cache_files(session):
@@ -300,16 +301,21 @@ def test_warm(blender, base):
         cold, cold_warmed, cold_settings = first_look(blender, os.path.join(base, "c%d" % attempt),
                                                       False)
         warm, warmed, settings = first_look(blender, os.path.join(base, "w%d" % attempt), True)
-        if warm < cold:
+        if warm < cold or settings[-1] < 5:
             break
-    print("first look --fast: {:.0f} ms cold, {:.0f} ms after the warm-up".format(
-        1000 * cold, 1000 * warm))
-    check("after start, before the agent's first code: a first picture, said in its output",
-          warmed and not cold_warmed, "{} {}".format(warmed, cold_warmed))
-    check("the scene's engine, size, output path and samples are as they were",
-          settings == cold_settings, "{} {}".format(settings, cold_settings))
-    check("the first look --fast is faster then", warm < cold,
-          "{:.3f} s against {:.3f} s".format(warm, cold))
+    if settings[-1] < 5:
+        check("not in Blender 4.x, even with BLENDER_AI_FIRST_WARM=1: a request that comes while "
+              "it renders would run Python on another thread, which 4.x may not survive",
+              not warmed and not cold_warmed, "{} {}".format(warmed, cold_warmed))
+    else:
+        print("first look --fast: {:.0f} ms cold, {:.0f} ms after the warm-up".format(
+            1000 * cold, 1000 * warm))
+        check("after start, before the agent's first code: a first picture, said in its output",
+              warmed and not cold_warmed, "{} {}".format(warmed, cold_warmed))
+        check("the scene's engine, size, output path and samples are as they were",
+              settings == cold_settings, "{} {}".format(settings, cold_settings))
+        check("the first look --fast is faster then", warm < cold,
+              "{:.3f} s against {:.3f} s".format(warm, cold))
     saved = os.environ.get("BLENDER_AI_FIRST_GPU")
     os.environ["BLENDER_AI_FIRST_GPU"] = "off"
     try:

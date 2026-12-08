@@ -2607,9 +2607,14 @@ WARM_IDLE = 0.1
 def _warm_wanted():
     """Whether to draw a first picture after the start: not with BLENDER_AI_FIRST_WARM=0, not
     in a Blender that must not draw (BLENDER_AI_FIRST_GPU=off), not on Windows unless
-    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README)."""
+    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README). Never
+    before Blender 5: the agent's first request, coming in while it renders, runs Python on a
+    connection thread meanwhile, which 4.x does not survive every time (`_quiet_install`)."""
     import os
     import sys
+
+    if bpy.app.version < (5, 0, 0):
+        return False
 
     def setting(name):
         return os.environ.get(name, "").strip().lower()
