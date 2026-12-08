@@ -2729,6 +2729,22 @@ def _warm_up():
     return ", ".join(drawn)
 
 
+def _faults_shown():
+    """
+    A crash of Blender (a segfault) prints the Python stack of every thread first, into its
+    output, which `start` names after a crash: where it happened, not only that it did.
+    """
+    import faulthandler
+    import sys
+
+    try:
+        if not faulthandler.is_enabled():
+            faulthandler.enable(file=sys.stderr, all_threads=True)
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        # No file behind stderr (a console of Windows without one).
+        pass
+
+
 def serve():
     """
     Run the channel on the main thread until a quit request, SIGTERM or Ctrl-C.
@@ -2739,6 +2755,7 @@ def serve():
 
     global _state
 
+    _faults_shown()
     state = _State()
     _signals(state)
     _server_start(state)

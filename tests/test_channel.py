@@ -98,6 +98,8 @@ def test_client(session):
         waits.append(blender.sock.gettimeout())
     check("the client waits at least as long as the code may run",
           waits[0] >= 5000 and waits[1] is None and waits[2] == waits[3] == 3600.0, waits)
+    check("a segfault would print where it happened: the faulthandler is on",
+          blender.run("import faulthandler\nresult = faulthandler.is_enabled()") is True)
     blender.close()
 
     # Past the client, which only sends numbers.
