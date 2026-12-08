@@ -95,6 +95,11 @@ def test_limits(session, process):
           answer == {"ok": False, "error": "Invalid token"} and took >= 0.2, "%.2f s" % took)
     for _ in range(9):
         raw(session, token="wrong", type="ping")
+    # Its output comes through a pipe and a reader thread: on a busy runner later than 0.2 s.
+    waited = time.monotonic() + 10.0
+    while "requests with a wrong token in a minute" not in harness.output(process) and \
+            time.monotonic() < waited:
+        time.sleep(0.05)
     time.sleep(0.2)
     told = harness.output(process).count("requests with a wrong token in a minute")
     check("10 in a minute: Blender's output tells of them, once", told == 1, str(told))
@@ -436,10 +441,16 @@ def test_terminate(blender, base, started):
     process, session = start(blender, directory)
     started.append(process)
     answers = []
-    asking = threading.Thread(target=lambda: answers.append(
-        raw(session, code="while True:\n    pass")[0]))
+    # The code marks that it runs: SIGTERM before that (Blender still busy with its warm-up
+    # picture, slow on the macOS runner) would test something else.
+    marker = os.path.join(base, "terminate-running")
+    asking = threading.Thread(target=lambda: answers.append(raw(
+        session, code="open({!r}, 'w').close()\nwhile True:\n    pass".format(marker))[0]))
     asking.start()
-    time.sleep(0.5)
+    waited = time.monotonic() + 30.0
+    while not os.path.exists(marker) and time.monotonic() < waited:
+        time.sleep(0.05)
+    time.sleep(0.1)
     os.kill(process.pid, signal.SIGTERM)
     code = ended(process, 5.0)
     asking.join(10)
