@@ -420,8 +420,8 @@ def test_help():
     check("help characters: figure, auto_rig, expression, lipsync, retarget", code == 0 and all(
         "\n  {:s}(".format(name) in text for name in ("figure", "auto_rig", "expression",
                                                      "lipsync", "retarget")), text[:300])
-    code, text = cli("help", "physics")
-    check("help physics: emit, smoke, water", code == 0 and all(
+    code, text = cli("help", "effects")
+    check("help effects: emit, smoke, water", code == 0 and all(
         "\n  {:s}(".format(name) in text for name in ("emit", "smoke", "water")), text[:300])
     code, text = cli("help", "rigging")
     check("help rigging: ik and volume-loss", code == 0 and "\n  ik(" in text and

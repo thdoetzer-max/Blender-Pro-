@@ -21,7 +21,8 @@ from test_helpers import get, new_scene  # noqa: E402
 from test_qc import cli  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
-NAMES = ["turntable", "drop", "wave", "night", "product", "title", "cloth", "path"]
+NAMES = ["turntable", "drop", "wave", "night", "product", "title", "cloth", "fence", "chain",
+         "lamps", "path"]
 # Listed after them: a scene file to fill in, not code (tests/test_script.py builds it).
 LISTED = NAMES + ["brief"]
 
@@ -64,6 +65,28 @@ def low(frame):
     return min((ob.matrix_world @ v.co).z for v in ob.data.vertices)
 a, b = low(1), low(40)
 result = (a - b > 1, round(a, 2), round(b, 2))'''),
+    "fence": ("posts stand on the line, 8 or more, two rails", '''
+dg = bpy.context.evaluated_depsgraph_get()
+posts = bpy.data.objects["Post along Fence Line"].evaluated_get(dg)
+count = len(posts.data.vertices) // len(bpy.data.objects["Post"].data.vertices)
+low = min((posts.matrix_world @ v.co).z for v in posts.data.vertices)
+rails = [o.name for o in bpy.data.objects if o.name.startswith("Rail")]
+result = (count >= 8 and len(rails) == 2 and abs(low) < 0.01, count, rails, round(low, 3))'''),
+    "chain": ("over 30 links, every other turned 90 degrees, hanging 0.7 m or more", '''
+links = sorted((o for o in bpy.data.objects if o.name.startswith("Link ")),
+               key=lambda o: int(o.name.split()[1]))
+zs = [o.location.z for o in links]
+turned = all(abs(math.degrees(o.rotation_euler.x) - (90 if i % 2 else 0)) < 1
+             for i, o in enumerate(links))
+result = (len(links) > 30 and turned and max(zs) - min(zs) > 0.7, len(links), turned,
+          round(max(zs) - min(zs), 2))'''),
+    "lamps": ("over 20 stones on the path and 4 lamps or more beside it", '''
+dg = bpy.context.evaluated_depsgraph_get()
+def copies(holder, one):
+    ev = bpy.data.objects[holder].evaluated_get(dg)
+    return len(ev.data.vertices) // len(bpy.data.objects[one].data.vertices)
+stones, lamps = copies("Stone along Path", "Stone"), copies("Lamp along Lamp Line", "Lamp")
+result = (stones > 20 and lamps >= 4, stones, lamps)'''),
     "path": ("the car drives more than 10 m along the road", '''
 car = bpy.data.objects["Car"]
 bpy.context.scene.frame_set(1); a = car.matrix_world.translation.copy()

@@ -1667,6 +1667,165 @@ def _qc35_accept(scene, found):
     return out
 
 
+# Wave 36: simulations that went wrong, judged from their bake (an unbaked one is W sim-unbaked).
+# Faster than this, meters a second, nothing in a scene of things falling moves: the solver blew
+# up. A cloth or soft body that grows to this many times its size at the start blew up too.
+_BLOWN_SPEED = 60.0
+_BLOWN_GROWTH = 4.0
+# At most this many frames looked at, this many points of a cloth or soft body followed; a
+# share of them over this that cross a collider's surface between two frames went through it.
+_SIM_FRAMES = 120
+_SIM_POINTS = 200
+_THROUGH = 0.25
+
+
+def _qc36_bodies(scene):
+    """[(object, kind)] of what a baked simulation moves: rigid, cloth, soft."""
+    world = scene.rigidbody_world
+    rigid_baked = world is not None and world.enabled and world.point_cache.is_baked
+    bodies = []
+    for ob in scene.objects:
+        if ob.type != 'MESH' or ob.hide_render:
+            continue
+        if rigid_baked and ob.rigid_body is not None and ob.rigid_body.type == 'ACTIVE' and \
+                ob.rigid_body.enabled:
+            bodies.append((ob, "rigid"))
+            continue
+        for mod in ob.modifiers:
+            if mod.type in ('CLOTH', 'SOFT_BODY') and mod.show_render and \
+                    mod.point_cache.is_baked:
+                bodies.append((ob, "cloth" if mod.type == 'CLOTH' else "soft"))
+                break
+    return bodies
+
+
+def _qc36_colliders(scene, bodies):
+    """Objects others fall on: passive rigid bodies and those with a Collision modifier."""
+    moving = {ob.name for ob, _kind in bodies}
+    return [ob for ob in scene.objects if ob.type == 'MESH' and ob.name not in moving and (
+        (ob.rigid_body is not None and ob.rigid_body.type == 'PASSIVE') or
+        any(m.type == 'COLLISION' for m in ob.modifiers))]
+
+
+def _qc36_points(ob, depsgraph, picks):
+    """World points of ob as the simulation has it: the middle of its box (rigid) or some of
+    its vertices (cloth, soft)."""
+    import numpy as np
+    evaluated = ob.evaluated_get(depsgraph)
+    matrix = np.array(evaluated.matrix_world)
+    if picks is None:
+        corners = np.array([tuple(c) for c in evaluated.bound_box])
+        middle = (corners.min(axis=0) + corners.max(axis=0)) / 2
+        return (matrix[:3, :3] @ middle + matrix[:3, 3])[None, :]
+    mesh = evaluated.data
+    local = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", local)
+    local = local.reshape(-1, 3)[picks[picks < len(mesh.vertices)]]
+    return local @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def _qc36_crosses(collider, starts, ends):
+    """How many of the steps from starts to ends (world points) pass through the surface of
+    the collider (evaluated)."""
+    from mathutils import Vector
+    inverse = collider.matrix_world.inverted()
+    count = 0
+    for start, end in zip(starts, ends):
+        a, b = inverse @ Vector(start), inverse @ Vector(end)
+        way = b - a
+        if way.length < 1e-6:
+            continue
+        hit = collider.ray_cast(a, way.normalized(), distance=way.length)[0]
+        count += bool(hit)
+    return count
+
+
+def _qc36_sims(scene):
+    """E sim-explodes: something a simulation moves flies faster than anything falling would,
+    or a cloth or soft body grows to several times its size. E fell-through: it passes through
+    a collider's surface (the middle of a rigid body, a quarter of the points of a cloth)."""
+    import numpy as np
+    bodies = _qc36_bodies(scene)
+    if not bodies:
+        return []
+    colliders = _qc36_colliders(scene, bodies)
+    first, last = scene.frame_start, scene.frame_end
+    step = max(1, math.ceil((last - first + 1) / _SIM_FRAMES))
+    frames = list(range(first, last + 1, step))
+    if frames[-1] != last:
+        frames.append(last)
+    fps = scene.render.fps / scene.render.fps_base
+    rng = np.random.default_rng(0)
+    picks = {}
+    for ob, kind in bodies:
+        if kind != "rigid":
+            count = len(ob.data.vertices)
+            picks[ob.name] = np.sort(rng.choice(count, min(count, _SIM_POINTS), replace=False))
+    blown, through = {}, {}
+    now = scene.frame_current
+    try:
+        before, size0, frame0 = {}, {}, None
+        for frame in frames:
+            scene.frame_set(frame)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            solid = {c.name: c.evaluated_get(depsgraph) for c in colliders}
+            for ob, kind in bodies:
+                points = _qc36_points(ob, depsgraph, picks.get(ob.name))
+                if not np.isfinite(points).all():
+                    blown.setdefault(ob.name, "its points are not numbers at frame {:d}".format(
+                        frame))
+                    continue
+                if kind != "rigid":
+                    size = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+                    size0.setdefault(ob.name, max(size, 1e-6))
+                    if size > _BLOWN_GROWTH * size0[ob.name]:
+                        blown.setdefault(ob.name, "it grows to {:.0f}x its size at frame "
+                                                  "{:d}".format(size / size0[ob.name], frame))
+                old = before.get(ob.name)
+                if old is not None:
+                    seconds = (frame - frame0) / fps
+                    speed = float(np.linalg.norm(points - old, axis=1).max()) / seconds
+                    if speed > _BLOWN_SPEED:
+                        blown.setdefault(ob.name, "it moves {:.0f} m/s at frame {:d}".format(
+                            speed, frame))
+                    if ob.name not in through:
+                        for name, collider in solid.items():
+                            crossed = _qc36_crosses(collider, old, points)
+                            if crossed and crossed >= max(1, _THROUGH * len(points)):
+                                through[ob.name] = (name, frame, kind)
+                                break
+                before[ob.name] = points
+            frame0 = frame
+    finally:
+        scene.frame_set(now)
+    found = []
+    if blown:
+        found.append(["E", "sim-explodes", "the simulation blew up: " + "; ".join(
+            "{:s}: {:s}".format(name, what) for name, what in sorted(blown.items())[:4]) +
+            "; start them apart (no overlap), finer steps (rigidbody_world.substeps_per_frame "
+            "= 20, cloth(quality=10)), then bake()"])
+    if through:
+        kinds = {kind for _name, _frame, kind in through.values()}
+        found.append(["E", "fell-through", "; ".join(
+            "{:s} goes through {:s} at frame {:d}".format(name, other, frame)
+            for name, (other, frame, _kind) in sorted(through.items())[:4]) +
+            ": finer steps (" + ", ".join(
+                (["bpy.context.scene.rigidbody_world.substeps_per_frame = 20"]
+                 if "rigid" in kinds else []) +
+                (["cloth(ob, quality=10), collider(ground) for its Collision"]
+                 if "cloth" in kinds else []) +
+                (["soft(ob, quality=2)"] if "soft" in kinds else [])) +
+            "), a thicker collider, then bake()"])
+    return found
+
+
+def _qc36_kin(pair):
+    """True for two pieces of one object shatter() broke: they touch along their cut."""
+    one, two = (bpy.data.objects.get(name) for name in pair)
+    return one is not None and two is not None and one.get("aif_piece_of") is not None and \
+        one.get("aif_piece_of") == two.get("aif_piece_of")
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -1917,6 +2076,7 @@ def qc_scene():
         found.append(["W", "sim-range", "the simulation stops before the film ends at {:d}: "
                       "{:s}; bake() sets the range".format(scene.frame_end, ", ".join(
                           "{:s} at {:d}".format(owner, end) for owner, end in short[:4]))])
+    found += _qc36_sims(scene)
 
     cycles = getattr(scene, "cycles", None)
     if (scene.render.engine == 'CYCLES' and cycles is not None and cycles.samples > 1000 and
@@ -1965,6 +2125,8 @@ def qc_scene():
     # through a wall between the three frames above: more frames for what moves.
     moving = {name for name, where in places.items() if len(where) > 1}
     moved = _qc21_moving_meets(scene, objects, moving, meets) if moving and meets else {}
+    # Pieces of one shattered object touch along their cuts until they fall apart.
+    moved = {pair: frame for pair, frame in moved.items() if not _qc36_kin(pair)}
     if moved:
         # Rigid bodies that sink into each other at an impact: the simulation steps too coarse.
         solid = any(getattr(bpy.data.objects.get(name), "rigid_body", None) is not None

@@ -489,6 +489,65 @@ cloth(drape, "cotton")
 camera((0, -7, 3), (0, 0, 0.8))
 bake()
 ''', 'track Cloth --step 10; ' + RECIPE_FILM),
+    'fence': ('a wooden fence along a curved line on grass: posts and two rails; a still', '''\
+clear(1)
+render_setup(640, 360, samples=16, engine="AUTO")
+sky(elevation=35)
+ground = add("plane", pbr("Soil", "#4a5a2a", roughness=0.9), "Ground", size=16)
+grass(ground, height=0.12, density=250)
+line = curve("Fence Line", [(-6, -1, 0), (-2, 1.5, 0), (2, 0, 0), (6, 2, 0)])
+wood = pbr("Wood", "#7a5233", roughness=0.8)
+stake = add("cube", wood, "Post", size=1, scale=(0.1, 0.1, 1.2))
+along(stake, line, spacing=1.4, base=True)
+for height in (0.45, 0.95):
+    rail = tube("Rail %.2f" % height, line, 0.035, wood)
+    rail.location.z = height
+camera((-1, -10, 2.6), (0, 0.8, 0.6))
+''', RECIPE_STILL.format("fence")),
+    'chain': ('a steel chain hangs between two posts, its links at right angles; a still', '''\
+clear(1)
+render_setup(640, 360, samples=16, engine="AUTO")
+hdri("studio")
+add("plane", pbr("Floor", "#8a8a8a"), "Ground", size=20)
+wood = pbr("Wood", "#6b4a2e", roughness=0.7)
+for x in (-3, 3):
+    add("cylinder", wood, "Post %+d" % x, loc=(x, 0, 1), radius=0.08, depth=2)
+steel = pbr("Steel", "#a4a9ae", metallic=1, roughness=0.3)
+# A catenary from post to post, 0.8 m deep; a link every 0.16 m along it.
+a, top = 5.8, 1.9
+def height(x):
+    return top - a * (math.cosh(3 / a) - 1) + a * (math.cosh(x / a) - 1)
+spots, x = [], -2.95
+while x < 2.95:
+    spots.append((x, height(x)))
+    dx = 0.16 / math.sqrt(1 + math.sinh(x / a) ** 2)
+    x += dx
+for i, (x, z) in enumerate(spots):
+    slope = math.degrees(math.atan(math.sinh(x / a)))
+    add("torus", steel, "Link %d" % i, loc=(x, 0, z), rot=(90 if i % 2 else 0, -slope, 0),
+        scale=(1.35, 1, 1), major_radius=0.07, minor_radius=0.016)
+camera((0, -7, 1.8), (0, 0, 1.4))
+''', RECIPE_STILL.format("chain")),
+    'lamps': ('lamps and stepping stones along a winding path, copies on a curve; a still', '''\
+clear(1)
+render_setup(640, 360, samples=16, engine="AUTO")
+sky(elevation=12, strength=0.6)
+add("plane", pbr("Grass", "#3f5f2a", roughness=0.9), "Ground", size=40)
+points = [(-12, -4, 0), (-5, 2, 0), (2, -1, 0), (10, 4, 0)]
+path = curve("Path", points)
+stone = add("cylinder", pbr("Stone", "#8d8a84", roughness=0.8), "Stone", radius=0.35,
+            depth=0.08)
+along(stone, path, spacing=0.9, base=True)
+side = curve("Lamp Line", [(x, y + 1.6, z) for x, y, z in points])
+pole = lathe("Pole", [(0, 0), (0.09, 0), (0.05, 0.15), (0.04, 2.5), (0.16, 2.55), (0, 2.65)],
+             pbr("Iron", "#262626", roughness=0.4))
+bulb = add("sphere", pbr("Bulb", "#ffd9a0", emission="#ffcf8a", strength=8), "Bulb",
+           loc=(0, 0, 2.45), radius=0.12)
+lamp = join([pole, bulb], "Lamp")
+along(lamp, side, spacing=4, base=True)
+post(bloom=1)
+camera((-14, -10, 4), (0, 0.5, 0.8))
+''', RECIPE_STILL.format("lamps")),
     'path': ('a car drives along a curved road; 72 frames', '''\
 clear(72)
 render_setup(640, 360, samples=16, engine="AUTO")
@@ -2479,6 +2538,13 @@ def build_parser():
     jobs.add_argument("--cancel", metavar="ID")
 
     wait = commands.add_parser("wait", help="until the background renders are done")
+    simulate = commands.add_parser("simulate", help="bake the simulations, here or in the "
+                                   "background")
+    simulate.add_argument("--detach", action="store_true", help="in a second Blender, in the "
+                          "background")
+    simulate.add_argument("--apply", nargs="?", const="", metavar="ID", help="load what "
+                          "simulate --detach baked")
+    simulate.add_argument("--force", action="store_true", help="--apply though the scene changed")
     wait.add_argument("id", nargs="?")
     wait.add_argument("--timeout", type=float, default=100.0, metavar="S")
 
@@ -2829,6 +2895,17 @@ def command(args, blender, out, stdin):
         return detach_render(args, blender, out), 0
     elif name == "jobs":
         return show_jobs(blender, out, args.cancel), 0
+    elif name == "simulate":
+        if args.apply is not None:
+            return apply_simulate(blender, out, args.apply, args.force), 0
+        if args.detach:
+            return detach_simulate(blender, out), 0
+        began = time.monotonic()
+        count, first, last = blender.run(
+            "result = [bake(), bpy.context.scene.frame_start, bpy.context.scene.frame_end]",
+            kit=True)
+        out("{:d} simulations baked over frames {:d}-{:d} in {:s}".format(
+            count, first, last, duration(time.monotonic() - began)))
     elif name == "wait":
         return wait_jobs(blender, out, args.id, args.timeout), 0
     elif name == "render" and args.estimate:
@@ -3232,11 +3309,138 @@ def detach_render(args, blender, out):
     return 0
 
 
+# simulate --detach: a second Blender bakes the simulations of a copy of the scene and saves it
+# baked; simulate --apply loads that file in place of the scene when the scene is as it was.
+SIM_SCRIPT = r'''
+import json, os, sys, time, traceback
+import bpy
+JOB = json.loads({job!r})
+{loader}
+
+def write(**state):
+    state.update(id=JOB["id"], kind="bake", total=JOB["total"], pid=os.getpid(),
+                 started=JOB["started"], print=JOB["print"], baked=JOB["baked"],
+                 sims=JOB["sims"], directory="")
+    with open(JOB["state"] + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(JOB["state"] + ".tmp", JOB["state"])
+
+began = time.time()
+shown = [0.0]
+try:
+    write(state="running", done=0)
+    bpy.ops.wm.open_mainfile(filepath=JOB["blend"])
+    kit = _aif_kit_load(JOB["kit"], JOB["cache"])
+    if kit is None:
+        sources = []
+        for name in ("kit.py", "qc.py"):
+            with open(os.path.join(JOB["here"], name), encoding="utf-8") as fh:
+                sources.append((name, fh.read()))
+        kit = _aif_kit_load(JOB["kit"], JOB["cache"], sources)
+
+    def progress(scene, *rest):
+        now = time.time()
+        if now - shown[0] > 0.5:
+            shown[0] = now
+            write(state="running", done=max(0, scene.frame_current - scene.frame_start + 1),
+                  seconds=now - began)
+    bpy.app.handlers.frame_change_post.append(progress)
+    kit["bake"]()
+    bpy.app.handlers.frame_change_post.remove(progress)
+    bpy.ops.wm.save_as_mainfile(filepath=JOB["baked"], copy=True)
+    write(state="done", done=JOB["total"], seconds=time.time() - began)
+except BaseException:
+    write(state="failed", done=0, error=traceback.format_exc().strip().split("\n")[-1])
+finally:
+    try:
+        os.remove(JOB["blend"])
+    except OSError:
+        pass
+'''
+
+
+def detach_simulate(blender, out):
+    """simulate --detach: the scene now, baked by a second Blender. Returns the exit code."""
+    executable = blender.session.get("executable")
+    if not executable:
+        out("This Blender did not say what runs it: start it again with python3 client.py start",
+            sys.stderr)
+        return 1
+    folder = jobs_dir(blender)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    number = 1 + max([int(m.group(1)) for m in (re.match(r"bake-(\d+)\.json$", n)
+                                                 for n in os.listdir(folder)) if m] or [0])
+    job_id = "bake-{:d}".format(number)
+    blend = os.path.join(folder, job_id + ".blend")
+    info = blender.run("result = _aif['aif_sim_detach']({!r})".format(blend), kit=True, timeout=0)
+    first, last = info["frames"]
+    state = os.path.join(folder, job_id + ".json")
+    started = time.time()
+    job = dict(id=job_id, blend=blend, baked=os.path.join(folder, job_id + ".baked.blend"),
+               state=state, here=HERE, started=started, kit=kit_version(),
+               cache=os.path.join(session_dir(), KIT_CACHE), total=last - first + 1,
+               print=info["print"], sims=info["sims"])
+    script = os.path.join(folder, job_id + ".py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(SIM_SCRIPT.format(job=json.dumps(job), loader=KIT_LOADER))
+    with open(state, "w", encoding="utf-8") as fh:
+        json.dump(dict(id=job_id, kind="bake", state="starting", done=0, total=job["total"],
+                       started=started, print=info["print"], baked=job["baked"],
+                       sims=info["sims"], directory=""), fh)
+    command = [executable, script] if blender.session.get("module") else \
+        [executable, "-b", "--factory-startup", "--python", script]
+    process, _output = launch(command, folder)
+    with open(os.path.join(folder, job_id + ".pid"), "w", encoding="utf-8") as fh:
+        fh.write(str(process.pid))
+    out("{:s}: {:d} simulations over frames {:d}-{:d} baked in the background; go on, then "
+        "wait {:s} and simulate --apply".format(job_id, info["sims"], first, last, job_id))
+    return 0
+
+
+def apply_simulate(blender, out, job_id, force=False):
+    """simulate --apply: the scene that a simulate --detach baked, loaded in place of this one
+    when this one is as it was then (force: anyway). Returns the exit code."""
+    bakes = [s for s in job_states(blender) if s.get("kind") == "bake"]
+    if not bakes:
+        out("No simulate --detach to apply: simulate --detach first", sys.stderr)
+        return 1
+    if job_id:
+        state = next((s for s in bakes if s["id"] == job_id), None)
+        if state is None:
+            out("No job {:s}, there are: {:s}".format(job_id, " ".join(
+                s["id"] for s in bakes)), sys.stderr)
+            return 1
+    else:
+        state = bakes[-1]
+    if state["state"] in ("starting", "running"):
+        out("{:s} is not done: wait {:s}".format(state["id"], state["id"]), sys.stderr)
+        return 1
+    if state["state"] != "done" or not os.path.exists(state.get("baked", "")):
+        out("{:s}: nothing to apply ({:s}): simulate --detach again".format(
+            state["id"], job_line(state)), sys.stderr)
+        return 1
+    now = blender.run("result = _aif['aif_sim_print']()", kit=True, timeout=0)
+    if now != state.get("print") and not force:
+        out("The scene changed after simulate --detach ({:s} baked it as it was then): "
+            "simulate --detach again, or simulate --apply --force loads that scene, baked, and "
+            "drops the changes".format(state["id"]), sys.stderr)
+        return 1
+    blender.run(RESTORE + "_aif_restore(globals(), {!r}, {!r})\n"
+                "del _aif_paths, _aif_restore\n".format(state["id"], state["baked"]))
+    state["state"] = "applied"
+    with open(os.path.join(jobs_dir(blender), state["id"] + ".json"), "w",
+              encoding="utf-8") as fh:
+        json.dump(state, fh)
+    out("{:s} applied: {:d} simulations baked over {:d} frames".format(
+        state["id"], state.get("sims", 0), state.get("total", 0)))
+    return 0
+
+
 def job_states(blender):
     folder = jobs_dir(blender)
     states = []
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        if re.match(r"render-\d+\.json$", name):
+        if re.match(r"(render|bake)-\d+\.json$", name):
             try:
                 with open(os.path.join(folder, name), encoding="utf-8") as fh:
                     states.append(json.load(fh))
@@ -3252,12 +3456,17 @@ def job_states(blender):
                 not pid_alive(state["pid"]):
             state["state"] = "failed"
             state.setdefault("error", "the render process ended without finishing")
-    return sorted(states, key=lambda state: int(state["id"].split("-")[1]))
+    return sorted(states, key=lambda state: (int(state["id"].split("-")[1]), state["id"]))
 
 
 def job_line(state):
     done, total = state.get("done", 0), state.get("total", 0)
     seconds = state.get("seconds") or 0
+    if state.get("kind") == "bake" and state["state"] == "done":
+        return "{:s}: done, {:d} simulations over {:d} frames in {:s}: simulate --apply " \
+            "loads them".format(state["id"], state.get("sims", 0), total, duration(seconds))
+    if state.get("kind") == "bake" and state["state"] == "applied":
+        return "{:s}: applied".format(state["id"])
     if state.get("host", "here") != "here":
         state = dict(state, id="{:s} on {:s}".format(state["id"], state["host"]))
     if state["state"] == "done":
