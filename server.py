@@ -184,8 +184,9 @@ class _State:
         self.started = time.monotonic()
         self.token = ""
         # When requests with a wrong token came, by time.monotonic(), of the last minute; and
-        # when Blender's output last told of them.
-        self.wrong = [[], 0.0]
+        # when Blender's output last told of them. Never yet: not 0.0, time.monotonic() counts
+        # from the start of the machine, less than a minute on a fresh CI runner.
+        self.wrong = [[], float("-inf")]
 
 
 _state = None
@@ -2357,6 +2358,32 @@ def _hung_up(connection):
         return True
 
 
+def _close_after_answer(connection, wait=1.0):
+    """
+    End a connection that was refused, once its answer is sent: say no more (FIN), read what the
+    client still sends until it closes or `wait` s passed, then close. A socket closed with
+    unread data sends a reset, and on Windows a reset throws away the answer the client has not
+    read yet (ConnectionAbortedError 10053 instead of "Too many connections").
+    """
+    import socket
+    import time
+
+    try:
+        connection.shutdown(socket.SHUT_WR)
+        end = time.monotonic() + wait
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            connection.settimeout(left)
+            if not connection.recv(65536):
+                break
+    except OSError:
+        pass
+    finally:
+        connection.close()
+
+
 def _wrong_token(state):
     """
     A request with a wrong token: wait before the answer; tell Blender's output when many came.
@@ -2491,6 +2518,7 @@ def _connection_handle(state, connection):
                 if job is not None:
                     job["sent"].set()
             if close:
+                _close_after_answer(connection)
                 return
 
 
@@ -2545,8 +2573,10 @@ def _server_run(state, sock):
             try:
                 connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
             except OSError:
-                pass
-            connection.close()
+                connection.close()
+                continue
+            # Here no other connection is taken meanwhile: a short wait, and only when full.
+            _close_after_answer(connection, 0.2)
             continue
         if not spare:
             threads[0] += 1
