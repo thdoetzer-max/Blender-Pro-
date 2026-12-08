@@ -96,7 +96,7 @@ def test_speed():
 
 def test_help():
     code, text = cli("help", "render")
-    check("help render: --detach [N]", code == 0 and "[--detach [N]]" in text, text[:200])
+    check("help render: --detach N", code == 0 and "--detach N" in text, text[:200])
 
 
 def main():

@@ -569,9 +569,10 @@ def stats(agent):
             ("pixels", PIXEL_LIMIT, "about 1275 tokens for 4 pictures")):
         check("cost: {:s} at most {:d} ({:s})".format(key, limit, why), got[key] <= limit,
               str(got[key]))
-    # A command is one request; the helpers are sent once per Blender.
-    check("cost: one request to Blender per command, and one to load the helpers",
-          got["requests"] <= got["commands"] + 1,
+    # A command is one request; the helpers are loaded once per Blender: from the compiled ones
+    # kept (wave 26), else sent, compiled and kept, one request more.
+    check("cost: one request to Blender per command, and two to load the helpers",
+          got["requests"] <= got["commands"] + 2,
           "{:d} requests for {:d} commands".format(got["requests"], got["commands"]))
     return got
 
@@ -604,7 +605,8 @@ def end(agent, pid):
     check("the Blender process is gone", not pid_alive(pid), str(pid))
     running = processes_of(session)
     check("nothing of this session is left running", not running, str(running))
-    left = sorted(os.listdir(session)) if os.path.isdir(session) else []
+    # The compiled helpers stay for the next Blender (wave 26).
+    left = sorted(set(os.listdir(session)) - {"kit-cache"}) if os.path.isdir(session) else []
     check("no session, output, checkpoint or usage file is left behind", not left, " ".join(left))
     answer = agent("ping")
     check("ping after stop: no Blender, exit 2, one line",

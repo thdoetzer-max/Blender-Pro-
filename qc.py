@@ -1170,15 +1170,23 @@ def qc_frames(directory, expect=None):
             len(numbers), expect)])
 
     size_want = _output_size(scene)
+    # Drafts (render --draft) have the size they were rendered at, half of the scene's.
+    record = _render_record(directory)  # noqa: F821, from kit.py
+    drafts = set(record.get("draft") or []) & set(numbers)
+    size_draft = tuple(record.get("draft_size") or ())
     codes = {}
     sizes = set()
+    wrong = set()
     previous = before = None
     steps = []
     # (frame, mean brightness, change from the frame before, change from the one before that)
     rows = []
     for number in numbers:
         pixels = aif_pixels(os.path.join(directory, files[number]))  # noqa: F821, from kit.py
-        sizes.add((pixels.shape[1], pixels.shape[0]))
+        size = (pixels.shape[1], pixels.shape[0])
+        if size != (size_draft if number in drafts else size_want):
+            sizes.add(size)
+            wrong.add(number)
         small = _small(pixels)
         luma = small @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
         low, high = np.percentile(luma, [5, 95])
@@ -1205,9 +1213,15 @@ def qc_frames(directory, expect=None):
         rows.append((number, float(luma.mean()), step, back))
         previous, before = small, previous
 
-    if sizes != {size_want}:
-        found.append(["E", "wrong-size", "frames are {:s}, the scene is set to {:d}x{:d}".format(
-            ", ".join("{:d}x{:d}".format(*s) for s in sorted(sizes)), *size_want)])
+    if wrong:
+        found.append(["E", "wrong-size", "frames {:s} are {:s}, the scene is set to {:d}x{:d}"
+                      .format(_ranges(sorted(wrong)),
+                              ", ".join("{:d}x{:d}".format(*s) for s in sorted(sizes)),
+                              *size_want)])
+    if drafts:
+        found.append(["W", "draft", "frames {:s} are drafts (render --draft: half the size, fewer "
+                      "samples): render without --draft for the film".format(
+                          _ranges(sorted(drafts)))])
     texts = {
         "black-frame": ("E", "black frames: "),
         "single-color": ("E", "frames with one plain color and nothing else: "),

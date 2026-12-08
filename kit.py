@@ -218,15 +218,15 @@ A texture again into the same input replaces the one before.
 Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake() first.
 ## render: settings and output
   render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO",
-      device="CPU")   engine: AUTO (EEVEE on a real GPU, else Cycles: EEVEE on a software GPU
-      takes 3 to 30 s a frame), EEVEE, CYCLES (denoised) or WORKBENCH; device GPU: Cycles
-      on the GPU or an error; sizes rounded up to even (video); flat_colors: no tone mapping
-  render DIR [--start N] [--end N] [--every N] [--missing] [--estimate] [--detach [N]] [--wait]
-      the frames as DIR/0001.png ...; --every N: every Nth only; --missing: the frames
-      without a file; --estimate: the time, from one small frame; --detach N: in N more
-      Blenders (1), each every Nth frame, this one stays free; over 80 s: the first frames
-      here, the rest in the background (--wait: all here)
-  jobs [--cancel ID]   renders in the background: frames done, time a frame, time left
+      device="CPU", quality="final")   engine: AUTO (EEVEE on a real GPU, else Cycles),
+      EEVEE, CYCLES (denoised) or WORKBENCH; device GPU: Cycles on the GPU or an error; sizes
+      even (video); flat_colors: no tone mapping; quality draft: half size, 8 samples
+  render DIR [--start --end --every N --missing --changed --draft --estimate --detach N --wait]
+      the frames as DIR/0001.png ...; --start/--end N: from, to; --every N: every Nth;
+      --missing: those without a file; --changed: those whose scene changed since; --draft:
+      half size, fewer samples; --estimate: the time; --detach N: in N more Blenders; over
+      80 s: the first frames here, the rest in the background (--wait: all here)
+  jobs [--cancel ID]   renders in the background: frames done, time left
   wait [ID] [--timeout 100]   until the jobs are done, at most so long; says how far they are
   video DIR FILE [--fps N] [--quality Q] [--audio FILE]   cut the rendered frames into an
       H.264 video; Q lossless high medium low; FILE: a sound (wav, mp3) underneath
@@ -1142,22 +1142,40 @@ def _device(scene, device):
     scene.cycles.device = kind
 
 
+# A draft (render_setup(quality="draft"), render --draft): samples at most, by engine, and the
+# levels of subdivision at render at most. Half the size besides.
+_DRAFT_SAMPLES = {"EEVEE": 8, "CYCLES": 16}
+_DRAFT_SUBDIVISION = 1
+
+
 def render_setup(width, height, fps=24, samples=32, flat_colors=True, engine="AUTO",
-                 device="CPU"):
+                 device="CPU", quality="final"):
     scene = bpy.context.scene
+    kind = str(quality).lower()
+    if kind not in ("final", "draft"):
+        raise ValueError("quality is \"final\" or \"draft\", not {!r}".format(quality))
+    draft = kind == "draft"
     _engine(scene, engine, samples)
     _device(scene, device)
     # Even: H.264 takes no odd width or height, and the frames are rendered before the video.
-    scene.render.resolution_x = 2 * math.ceil(width / 2)
-    scene.render.resolution_y = 2 * math.ceil(height / 2)
-    scene.render.resolution_percentage = 100
+    # A draft is half of it: a multiple of 4 then, so that the half is even too.
+    unit = 4 if draft else 2
+    scene.render.resolution_x = unit * math.ceil(width / unit)
+    scene.render.resolution_y = unit * math.ceil(height / unit)
+    scene.render.resolution_percentage = 50 if draft else 100
+    if draft or scene.get("aif_quality") == "draft":
+        scene.render.use_simplify = draft
+        scene.render.simplify_subdivision_render = _DRAFT_SUBDIVISION if draft else 6
+    if draft and hasattr(scene, "cycles"):
+        scene.cycles.samples = min(samples, _DRAFT_SAMPLES["CYCLES"])
+    scene["aif_quality"] = kind
     _set_fps(scene.render, fps)
     image = scene.render.image_settings
     if hasattr(image, "media_type"):
         # Blender 5: a video output knows no PNG, the type comes first.
         image.media_type = 'IMAGE'
     image.file_format = 'PNG'
-    scene.eevee.taa_render_samples = samples
+    scene.eevee.taa_render_samples = min(samples, _DRAFT_SAMPLES["EEVEE"]) if draft else samples
     if flat_colors:
         # No tone mapping, so the colors on screen are the colors that were chosen.
         scene.view_settings.view_transform = 'Standard'
@@ -5277,7 +5295,7 @@ def aif_still(path, frame=None, transparent=False):
     return [int(render.resolution_x * size), int(render.resolution_y * size)]
 
 
-def aif_estimate(start=None, end=None, every=1):
+def aif_estimate(start=None, end=None, every=1, draft=False):
     """How long render would take: one frame in the middle, at a quarter of the size, timed,
     times 16 for the full size, times the frames. Returns [seconds a frame, frames]."""
     import tempfile
@@ -5287,9 +5305,10 @@ def aif_estimate(start=None, end=None, every=1):
     start = scene.frame_start if start is None else start
     end = scene.frame_end if end is None else end
     frames = len(range(start, end + 1, every))
-    with tempfile.TemporaryDirectory() as directory, _png(render.image_settings), _changed([
-            (render, "filepath", os.path.join(directory, "estimate.png")),
-            (render, "resolution_percentage", max(1, render.resolution_percentage // 4))]):
+    with _changed(_draft_changes(scene) if draft else []), tempfile.TemporaryDirectory() as \
+            directory, _png(render.image_settings), _changed([
+                (render, "filepath", os.path.join(directory, "estimate.png")),
+                (render, "resolution_percentage", max(1, render.resolution_percentage // 4))]):
         now = scene.frame_current
         scene.frame_set((start + end) // 2)
         try:
@@ -5397,10 +5416,188 @@ def _render_frames(frames, path, budget=None):
     return len(frames)
 
 
-def aif_render(directory, start=None, end=None, every=1, missing=False, budget=None):
+# What render wrote into a folder of frames, for check and the next render: {"draft": [the
+# frames rendered as drafts], "draft_size": [width, height], "prints": {frame: fingerprint}}
+# (render --changed, _frame_print).
+RENDER_RECORD = ".aif-render.json"
+
+
+def _draft_changes(scene):
+    """(owner, name, value) that make a render of the scene a draft, for a while: half its size
+    (even, for a video), samples at most _DRAFT_SAMPLES, subdivision at most 1."""
+    render = scene.render
+    width = render.resolution_x * render.resolution_percentage // 100
+    height = render.resolution_y * render.resolution_percentage // 100
+    changes = [(render, "resolution_x", max(2, 2 * math.ceil(width / 4))),
+               (render, "resolution_y", max(2, 2 * math.ceil(height / 4))),
+               (render, "resolution_percentage", 100),
+               (scene.eevee, "taa_render_samples",
+                min(scene.eevee.taa_render_samples, _DRAFT_SAMPLES["EEVEE"])),
+               (render, "use_simplify", True),
+               (render, "simplify_subdivision_render", min(
+                   render.simplify_subdivision_render if render.use_simplify else 6,
+                   _DRAFT_SUBDIVISION))]
+    if hasattr(scene, "cycles"):
+        changes.append((scene.cycles, "samples", min(scene.cycles.samples,
+                                                     _DRAFT_SAMPLES["CYCLES"])))
+    return changes
+
+
+def _render_record(directory):
+    import json
+    try:
+        with open(os.path.join(directory, RENDER_RECORD), encoding="utf-8") as fh:
+            record = json.load(fh)
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _render_record_frames(directory, frames, draft, prints=None):
+    """Note in the folder's record which frames are drafts now: `frames` were rendered (or go
+    to a job) as drafts or not; and their fingerprints (render --changed), None where none was
+    taken: a later render --changed renders those again."""
+    import json
+    record = _render_record(directory)
+    known = record.get("prints") or {}
+    for frame in frames:
+        known.pop(str(frame), None)
+        if prints and prints.get(frame):
+            known[str(frame)] = prints[frame]
+    record["prints"] = known
+    if not known:
+        record.pop("prints")
+    drafts = set(record.get("draft") or []) - set(frames)
+    if draft:
+        drafts |= set(frames)
+        render = bpy.context.scene.render
+        record["draft_size"] = [render.resolution_x * render.resolution_percentage // 100,
+                                render.resolution_y * render.resolution_percentage // 100]
+    record["draft"] = sorted(drafts)
+    if not drafts:
+        record.pop("draft_size", None)
+    path = os.path.join(directory, RENDER_RECORD)
+    if not record.get("draft") and set(record) <= {"draft", "prints"} and not known:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        return
+    with open(path + ".part", "w", encoding="utf-8") as fh:
+        json.dump(record, fh)
+    os.replace(path + ".part", path)
+
+
+def _rna_values(struct, depth=1):
+    """[(name, value)] of the properties of a struct of Blender, those of the structs it holds
+    `depth` deep; an ID by its name. Collections are left out."""
+    values = []
+    for prop in struct.bl_rna.properties:
+        name = prop.identifier
+        if name == "rna_type" or prop.type == 'COLLECTION':
+            continue
+        try:
+            value = getattr(struct, name)
+        except Exception:
+            continue
+        if isinstance(value, bpy.types.ID):
+            value = value.name_full
+        elif isinstance(value, bpy.types.bpy_struct):
+            if not depth:
+                continue
+            value = _rna_values(value, depth - 1)
+        elif hasattr(value, "__len__") and not isinstance(value, str):
+            value = tuple(tuple(item) if hasattr(item, "__len__") else item for item in value)
+        values.append((name, value))
+    return values
+
+
+def _tree_print(tree, seen):
+    """What a node tree computes: its nodes with their settings and input values, its links,
+    the files of its pictures (by size and time), node groups inside; `seen` against loops."""
+    if tree is None or tree.name_full in seen:
+        return None
+    seen.add(tree.name_full)
+    nodes = []
+    for node in tree.nodes:
+        inputs = [(socket.identifier, tuple(socket.default_value)
+                   if hasattr(socket.default_value, "__len__") else socket.default_value)
+                  for socket in node.inputs if hasattr(socket, "default_value")]
+        image = getattr(node, "image", None)
+        picture = None
+        if image is not None:
+            path = bpy.path.abspath(image.filepath, library=image.library)
+            try:
+                found = os.stat(path)
+                picture = (path, found.st_size, found.st_mtime_ns)
+            except OSError:
+                picture = (path, image.packed_file is not None, tuple(image.size))
+        nodes.append((node.bl_idname, node.name, _rna_values(node, 0), inputs, picture,
+                      _tree_print(getattr(node, "node_tree", None), seen)))
+    links = sorted((link.from_node.name, link.from_socket.identifier, link.to_node.name,
+                    link.to_socket.identifier, link.is_muted) for link in tree.links)
+    return (nodes, links)
+
+
+def _frame_print(scene, frame):
+    """A fingerprint of what the scene shows in the frame: the render settings, the world and
+    the compositor, and of each object that renders: its place, its evaluated geometry (points,
+    faces, UVs), its materials, the data of lights and cameras. Equal: the frame looks the same."""
+    import hashlib
+    import numpy as np
+    scene.frame_set(frame)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    seen = set()
+    parts = [_rna_values(scene.render), _rna_values(scene.eevee, 0),
+             _rna_values(scene.cycles, 0) if hasattr(scene, "cycles") else None,
+             _rna_values(scene.view_settings), _rna_values(scene.display, 2),
+             scene.camera.name_full if scene.camera else None,
+             _tree_print(scene.world.node_tree if scene.world else None, seen),
+             _rna_values(scene.world, 0) if scene.world else None,
+             _tree_print(getattr(scene, "compositing_node_group", None) or
+                         getattr(scene, "node_tree", None), seen)]
+    digest = hashlib.sha1(repr(parts).encode("utf-8"))
+    materials = {}
+    for instance in depsgraph.object_instances:
+        ob = instance.object
+        if ob.original.hide_render:
+            continue
+        matrix = np.array(instance.matrix_world, dtype=np.float64).round(6)
+        digest.update(repr((ob.name_full, ob.type, tuple(ob.color))).encode("utf-8"))
+        digest.update(matrix.tobytes())
+        data = ob.data
+        if ob.type == 'MESH':
+            points = np.empty(len(data.vertices) * 3, dtype=np.float32)
+            data.vertices.foreach_get("co", points)
+            digest.update(points.tobytes())
+            corners = np.empty(len(data.loops), dtype=np.int32)
+            data.loops.foreach_get("vertex_index", corners)
+            digest.update(corners.tobytes())
+            layer = data.uv_layers.active
+            if layer is not None:
+                uvs = np.empty(len(layer.data) * 2, dtype=np.float32)
+                layer.data.foreach_get("uv", uvs)
+                digest.update(uvs.tobytes())
+        elif ob.type in ('LIGHT', 'CAMERA') or data is not None:
+            digest.update(repr(_rna_values(data, 0)).encode("utf-8"))
+        for slot in ob.material_slots:
+            material = slot.material
+            if material is None:
+                continue
+            if material.name_full not in materials:
+                materials[material.name_full] = repr((
+                    _rna_values(material, 0),
+                    _tree_print(material.node_tree if material.use_nodes else None, seen)))
+            digest.update(materials[material.name_full].encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def aif_render(directory, start=None, end=None, every=1, missing=False, budget=None,
+               draft=False, changed=False):
     """Render the frames start to end (those of the scene by default) as DIR/0001.png and so on.
-    `every`: every Nth frame only. `missing`: only those that have no file yet. Returns how many
-    frames were rendered; with a `budget` (seconds, _render_frames) [rendered, of how many]."""
+    `every`: every Nth frame only. `missing`: only those that have no file yet. `draft`: at half
+    the size, fewer samples (_draft_changes), the scene stays as it is. `changed`: only those
+    whose fingerprint (_frame_print) differs from that of their file. Returns how many frames
+    were rendered; with a `budget` (seconds, _render_frames) [rendered, of how many]; with
+    `changed` [rendered, of how many, kept as they were]."""
     scene = bpy.context.scene
     start = scene.frame_start if start is None else start
     end = scene.frame_end if end is None else end
@@ -5409,19 +5606,57 @@ def aif_render(directory, start=None, end=None, every=1, missing=False, budget=N
         return os.path.join(directory, "{:04d}.png".format(frame))
     frames = [frame for frame in range(start, end + 1, every)
               if not (missing and os.path.exists(path(frame)))]
-    done = _render_frames(frames, path, budget)
+    with _changed(_draft_changes(scene) if draft else []):
+        prints, kept = {}, 0
+        if changed:
+            before = _render_record(directory).get("prints") or {}
+            now = scene.frame_current
+            try:
+                prints = {frame: _frame_print(scene, frame) for frame in frames}
+            finally:
+                scene.frame_set(now)
+            wanted = [frame for frame in frames if not (
+                os.path.exists(path(frame)) and before.get(str(frame)) == prints[frame])]
+            kept, frames = len(frames) - len(wanted), wanted
+        try:
+            done = _render_frames(frames, path, budget)
+        finally:
+            # Also those of a render that stopped: the files there are what they are.
+            made = [frame for frame in frames if os.path.exists(path(frame))]
+            _render_record_frames(directory, made, draft,
+                                  {frame: prints.get(frame) for frame in made})
+    if changed:
+        return [done, len(frames), kept]
     return [done, len(frames)] if budget else done
 
 
-def aif_detach(directory, blend, start=None, end=None, every=1, missing=False):
+def aif_detach(directory, blend, start=None, end=None, every=1, missing=False, draft=False,
+               changed=False):
     """For render --detach: the scene as it is now saved to blend (a copy, the open file stays),
-    and the frames to render. Returns the list of frames."""
+    as a draft with `draft`, and the frames to render, with `changed` those that changed
+    (aif_render). Returns the list of frames."""
     scene = bpy.context.scene
     start = scene.frame_start if start is None else start
     end = scene.frame_end if end is None else end
-    frames = [frame for frame in range(start, end + 1, every) if not (
-        missing and os.path.exists(os.path.join(directory, "{:04d}.png".format(frame))))]
-    bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+
+    def path(frame):
+        return os.path.join(directory, "{:04d}.png".format(frame))
+    frames = [frame for frame in range(start, end + 1, every)
+              if not (missing and os.path.exists(path(frame)))]
+    with _changed(_draft_changes(scene) if draft else []):
+        prints = {}
+        if changed:
+            before = _render_record(directory).get("prints") or {}
+            now = scene.frame_current
+            try:
+                prints = {frame: _frame_print(scene, frame) for frame in frames}
+            finally:
+                scene.frame_set(now)
+            frames = [frame for frame in frames if not (
+                os.path.exists(path(frame)) and before.get(str(frame)) == prints[frame])]
+        if frames:
+            bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+        _render_record_frames(directory, frames, draft, prints)
     return frames
 
 

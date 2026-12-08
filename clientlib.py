@@ -2320,6 +2320,10 @@ def build_parser():
                         help="in N Blenders in the background (1), each every Nth frame")
     render.add_argument("--wait", action="store_true",
                         help="all frames in this step, however long they take")
+    render.add_argument("--draft", action="store_true",
+                        help="half the size, fewer samples, to check the motion; the scene stays")
+    render.add_argument("--changed", action="store_true",
+                        help="only the frames whose scene changed since the last render --changed")
 
     jobs = commands.add_parser("jobs", help="renders in the background")
     jobs.add_argument("--cancel", metavar="ID")
@@ -2656,8 +2660,9 @@ def command(args, blender, out, stdin):
     elif name == "wait":
         return wait_jobs(blender, out, args.id, args.timeout), 0
     elif name == "render" and args.estimate:
-        seconds, frames = blender.run("result = _aif['aif_estimate']({!r}, {!r}, {:d})".format(
-            args.start, args.end, args.every), kit=True, timeout=0)
+        seconds, frames = blender.run("result = _aif['aif_estimate']({!r}, {!r}, {:d}, {!r})"
+                                      .format(args.start, args.end, args.every, args.draft),
+                                      kit=True, timeout=0)
         out("about {:s} a frame, {:s} for {:d} frames".format(
             duration(seconds), duration(seconds * frames), frames))
     elif name == "still":
@@ -2672,16 +2677,20 @@ def command(args, blender, out, stdin):
         # All frames in one request, without a time limit; unless they would take longer than
         # the agent's tool waits: then the frames so far, and the rest in the background.
         budget = 0.0 if args.wait else render_budget()
-        found = blender.run("result = _aif['aif_render']({!r}, {!r}, {!r}, {:d}, {!r}, {!r})"
-                            .format(directory, args.start, args.end, args.every, args.missing,
-                                    budget or None), kit=True, timeout=0)
-        count, total = found if budget else (found, found)
+        found = blender.run("result = _aif['aif_render']({!r}, {!r}, {!r}, {:d}, {!r}, {!r}, "
+                            "{!r}, {!r})".format(directory, args.start, args.end, args.every,
+                                                 args.missing, budget or None, args.draft,
+                                                 args.changed), kit=True, timeout=0)
+        count, total = found[:2] if budget or args.changed else (found, found)
+        kept = ", {:d} unchanged kept".format(found[2]) if args.changed else ""
         seconds = time.monotonic() - time_start
         if count == total:
-            out("{:d} frames in {:s}, {:.0f} s".format(count, args.directory, seconds))
+            out("{:d} frames in {:s}{:s}, {:.0f} s".format(count, args.directory, kept, seconds))
             return 0, 0
         rest = argparse.Namespace(**vars(args))
-        rest.missing, rest.detach = True, 1
+        # The rest: those without a file; with --changed those that changed, which the frames
+        # rendered here are not anymore.
+        rest.missing, rest.detach = not args.changed, 1
         said = []
         code = detach_render(rest, blender, lambda text, stream=None: said.append(text))
         each = seconds / max(1, count)
@@ -2807,8 +2816,14 @@ def detach_render(args, blender, out):
     directory = os.path.abspath(args.directory)
     os.makedirs(directory, exist_ok=True)
     first = os.path.join(folder, "render-{:d}.blend".format(number))
-    frames = blender.run("result = _aif['aif_detach']({!r}, {!r}, {!r}, {!r}, {:d}, {!r})".format(
-        directory, first, args.start, args.end, args.every, args.missing), kit=True, timeout=0)
+    frames = blender.run("result = _aif['aif_detach']({!r}, {!r}, {!r}, {!r}, {:d}, {!r}, {!r}, "
+                         "{!r})".format(directory, first, args.start, args.end, args.every,
+                                        args.missing, getattr(args, "draft", False),
+                                        getattr(args, "changed", False)), kit=True, timeout=0)
+    if not frames:
+        out("nothing to render: the frames in {:s} are there{:s}".format(
+            args.directory, ", unchanged" if getattr(args, "changed", False) else ""))
+        return 0
     parts = max(1, min(args.detach, len(frames)))
     # Each part takes every core, the system shares them out. A fixed share (a quarter of the
     # cores for each of 4) made Cycles of Blender 4.x twice as slow, 4 parts slower than one.

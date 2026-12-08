@@ -78,6 +78,124 @@ def test_cache(agent, session):
           frames == ["0001.png", "0002.png"], "{} {}".format(frames, out + err))
 
 
+QUALITY = ("s = bpy.context.scene\nr = s.render\n"
+           "result = [r.resolution_x, r.resolution_y, r.resolution_percentage, "
+           "s.eevee.taa_render_samples, r.use_simplify, r.simplify_subdivision_render, "
+           "s.cycles.samples]")
+
+
+def sizes(agent, folder):
+    code, out, err = agent("run", "-c", "result = sorted(set(tuple(aif_pixels(os.path.join("
+                           "{!r}, n)).shape[1::-1]) for n in os.listdir({!r}) if "
+                           "n.endswith('.png')))".format(folder, folder))
+    return out.strip()
+
+
+def test_quality(agent):
+    agent("run", "-c", "bpy.ops.wm.read_homefile(use_factory_startup=True)")
+    code, out, err = agent("run", "-c", "render_setup(1366, 768, engine='CYCLES', samples=64, "
+                           "quality='draft')\n" + QUALITY)
+    check("render_setup quality draft: half the size, even (684x384), 8 samples, Cycles 16, "
+          "subdivision 1", out.strip() == "[1368,768,50,8,true,1,16]", out + err)
+    code, out, err = agent("run", "-c", "render_setup(1366, 768, engine='CYCLES', samples=64)\n"
+                           + QUALITY)
+    check("quality final, the default: all back", out.strip() == "[1366,768,100,64,false,6,64]",
+          out + err)
+    code, out, err = agent("run", "-c", "render_setup(64, 36, quality='best')")
+    check("another quality: an error that names the two", code == 1 and
+          'quality is "final" or "draft"' in err, err)
+
+    agent("run", "-c", "clear(4)\nball = add('sphere', flat('Ball', '#3070d0'), 'Ball')\n"
+          "key(ball, 1, location=(-1, 0, 0))\nkey(ball, 4, location=(1, 0, 0))\n"
+          "camera((0, -6, 1), (0, 0, 0))\nrender_setup(96, 54, engine='WORKBENCH')")
+    code, out, err = agent("render", "out/d", "--draft")
+    folder = os.path.join(agent.work, "out", "d")
+    check("render --draft: the frames at half the size", code == 0 and
+          sizes(agent, folder) == "[[48,28]]", out + err + sizes(agent, folder))
+    code, out, err = agent("run", "-c", QUALITY)
+    check("the scene stays as it was", out.strip().startswith("[96,54,100,"), out + err)
+    code, out, err = agent("check", "out/d")
+    check("check: no wrong size, one line that they are drafts", "wrong-size" not in out and
+          "W draft: frames 1-4 are drafts" in out, out + err)
+    agent("render", "out/d", "--start", "1", "--end", "2")
+    code, out, err = agent("check", "out/d")
+    check("rendered again without --draft: those are not drafts anymore",
+          "wrong-size" not in out and "W draft: frames 3-4 are drafts" in out, out + err)
+    os.remove(os.path.join(folder, ".aif-render.json"))
+    code, out, err = agent("check", "out/d")
+    check("without the folder's record they are of the wrong size",
+          "E wrong-size: frames 3-4 are 48x28" in out, out + err)
+    agent("render", "out/j", "--draft", "--detach")
+    agent("wait", "--timeout", "100")
+    check("render --detach --draft: the jobs render drafts",
+          sizes(agent, os.path.join(agent.work, "out", "j")) == "[[48,28]]",
+          sizes(agent, os.path.join(agent.work, "out", "j")))
+
+    agent("run", "-c", "render_setup(320, 180, engine='CYCLES', samples=64)")
+    times = {}
+    for draft in (False, True):
+        began = time.monotonic()
+        agent("render", "out/t{:d}".format(draft), *(["--draft"] if draft else []))
+        times[draft] = time.monotonic() - began
+    print("Cycles, 4 frames 320x180, 64 samples: {:.1f} s, as drafts {:.1f} s".format(
+        times[False], times[True]))
+    check("a draft takes less time", times[True] < times[False],
+          "{:.1f} s against {:.1f} s".format(times[True], times[False]))
+
+
+CHANGED_SCENE = """bpy.ops.wm.read_homefile(use_factory_startup=True)
+clear(4)
+ball = add('sphere', flat('Ball', '#3070d0'), 'Ball')
+key(ball, 1, location=(-1, 0, 0))
+key(ball, 4, location=(1, 0, 0))
+box = add('cube', flat('Box', '#d04030'), 'Box', loc=(0, 2, 0))
+key(box, 3, location=(0, 2, 0), interp='CONSTANT')
+key(box, 4, location=(0, 2, 1), interp='CONSTANT')
+camera((0, -8, 2), (0, 0, 0))
+render_setup(64, 36, engine='WORKBENCH')"""
+
+
+def rendered(agent, *argv):
+    """(frames rendered, kept) as render --changed says them."""
+    code, out, err = agent("render", "out/c", "--changed", *argv)
+    found = re.match(r"(\d+) frames in out/c, (\d+) unchanged kept", out)
+    return (int(found.group(1)), int(found.group(2))) if found else out + err
+
+
+def test_changed(agent):
+    agent("run", "-c", CHANGED_SCENE)
+    first = rendered(agent)
+    check("render --changed the first time: all frames", first == (4, 0), str(first))
+    found = rendered(agent)
+    check("again, nothing changed: none, all four kept", found == (0, 4), str(found))
+    agent("run", "-c", "key(box, 4, location=(0, 2, 1.5), interp='CONSTANT')")
+    found = rendered(agent)
+    check("a key of the box in frame 4 moved: frame 4 only", found == (1, 3), str(found))
+    os.remove(os.path.join(agent.work, "out", "c", "0002.png"))
+    found = rendered(agent)
+    check("a file gone: that frame", found == (1, 3), str(found))
+    agent("run", "-c", "flat('Ball', '#20c040')")
+    found = rendered(agent)
+    check("a material changed: every frame it is in", found == (4, 0), str(found))
+    agent("run", "-c", "bpy.context.scene.render.resolution_x = 80")
+    found = rendered(agent)
+    check("a setting of the render changed: all", found == (4, 0), str(found))
+    found = rendered(agent, "--draft")
+    check("as drafts: all, they differ from the full ones", found == (4, 0), str(found))
+    agent("render", "out/c")
+    found = rendered(agent)
+    check("a render without --changed in between: all again", found == (4, 0), str(found))
+    agent("run", "-c", "key(box, 4, location=(0, 2, 2), interp='CONSTANT')")
+    code, out, err = agent("render", "out/c", "--changed", "--detach")
+    agent("wait", "--timeout", "100")
+    check("render --changed --detach: a job for frame 4 only",
+          code == 0 and out.startswith("render-") and ": 1 frames to out/c" in out, out + err)
+    code, out, err = agent("render", "out/c", "--changed", "--detach")
+    check("and none when nothing changed", code == 0 and
+          out.strip() == "nothing to render: the frames in out/c are there, unchanged",
+          out + err)
+
+
 def first_look(blender, directory, warm):
     """(seconds of the first look --fast, whether it warmed up, the scene's render settings) of
     a Blender started with or without the warm-up."""
@@ -159,6 +277,8 @@ def main():
             code, out, err = agent("start", "--blender", blender)
             check("start", code == 0, out + err)
             test_cache(agent, session)
+            test_quality(agent)
+            test_changed(agent)
         finally:
             agent("stop")
         warm = os.path.join(base, "warm")
