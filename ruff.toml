@@ -1,0 +1,6 @@
+# Lint for the code outside the kit (C9). Start small: syntax errors (E9) and pyflakes (F).
+# kit.py and its parts are left out until the split into kit_*.py has landed.
+extend-exclude = ["kit.py", "kit_*.py", "kit/", "source-build/", "out/"]
+
+[lint]
+select = ["E9", "F"]

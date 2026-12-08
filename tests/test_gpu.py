@@ -5,7 +5,8 @@
 Starts one headless Blender and drives it through client.py, the way an agent does. Where this
 Blender has a GPU for Cycles (OptiX, CUDA, HIP, Metal, oneAPI), a frame is rendered on it and
 compared with the CPU's; where it has none, device="GPU" must say so in one line. The CI
-runners have none: the GPU part runs on a machine that has one.
+runners have none (macOS: only the virtual machine's, Apple Paravirtual device, which Cycles
+lists but does not finish a frame on): the GPU part runs on a machine that has one.
 """
 import os
 import sys
@@ -50,6 +51,16 @@ def test_device():
               "devices): render_setup(..., device=\"CPU\")" in found, str(found))
         print("test_device: no GPU for Cycles here ({:s}), none rendered on".format(
             sys.platform))
+        return
+    names = get('result = [d.name for d in bpy.context.preferences.addons["cycles"]'
+                '.preferences.devices if d.use and d.type != "CPU"]')
+    if isinstance(names, list) and names and all("Paravirtual" in n for n in names):
+        # The macOS runner of GitHub: Cycles lists the virtual machine's Metal device, but a
+        # frame on it did not end within 400 s. Not a GPU to test Cycles on.
+        check("device GPU: Cycles finds the virtual machine's Metal device",
+              devices == "METAL", "{!r}: {!r}".format(devices, names))
+        print("test_device: only a virtual machine's GPU ({:s}), none rendered on".format(
+            ", ".join(names)))
         return
     cli("render", "out/c", "--start", "1", "--end", "1")
     os.replace("out/c/0001.png", "out/cpu.png")

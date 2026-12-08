@@ -1,5 +1,7 @@
 # blender-ai-first
 
+[English](README.en.md) · Deutsch
+
 Blender nur für KI. Ein headless Blender öffnet einen Befehlskanal, eine KI steuert es mit
 `python3 client.py`. Kein Fenster, keine Oberfläche, kein Mensch an Tastatur und Maus.
 
@@ -43,7 +45,7 @@ Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
   Sitzungsordner aufbewahrt; Blender und Render-Jobs laden sie von dort.
 - Nach dem Start rendert der Kanal in der ersten Pause ein winziges Bild, damit das erste
   `look` schnell ist (ab Blender 5; `BLENDER_AI_FIRST_WARM=0` schaltet das ab, unter Windows
-  nur mit `1`).
+  nur mit `1`, unter Linux nicht ohne libEGL).
 - `render DIR --draft` rendert halb so groß mit weniger Samples, `render DIR --changed` nur
   die Bilder, deren Szene sich geändert hat; `render --estimate` lernt aus früheren Renders
   (`renders.jsonl` im Sitzungsordner).
@@ -63,6 +65,7 @@ Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
 | `kit.py` | Hilfsfunktionen, die der Client einmal in Blender lädt |
 | `qc.py` | Qualitätsprüfung für Szene, Bilder und Video |
 | `ROADMAP.md` | was in welcher Welle dazukam |
+| `CHANGELOG.md`, `CONTRIBUTING.md` | Änderungen je Welle; wie man an diesem Ordner mitarbeitet |
 | `pyproject.toml`, `Dockerfile` | Paket und Container |
 | `CLAUDE.md`, `.claude/settings.json` | Anweisungen und Rechte für Claude Code |
 | `tests/` | alle Tests, headless |
@@ -115,7 +118,9 @@ python3 tests/agent_bench.py --model haiku --runs 2 --json out/bench.json
 - Blender 4.2 bis 4.5 stürzen ab, wenn ein zweiter Python-Thread läuft, während Operatoren
   arbeiten (Datei laden, Undo). Dort schlafen die Threads des Kanals deshalb, solange ein
   Schritt läuft, und ein SIGALRM alle 0,25 s übernimmt Zeitlimit, Abbruch und Fortschritt.
-  Unter Windows gibt es kein SIGALRM: Dort hat ein Schritt mit 4.x kein Zeitlimit. Das
+  Unter Windows gibt es kein SIGALRM: Dort hält ein eigener Thread das Zeitlimit (er wacht nur
+  auf, wenn die Zeit um ist); einen Aufruf in C (`time.sleep`, Rendern) beendet er erst, wenn
+  der zurückkehrt, und einen Client, der aufgelegt hat, bemerkt er nicht. Das
   bpy-Modul 4.4 braucht `numpy<2`, das von 4.2 hat keinen Ton (`video --audio` sagt es). Einmal
   in vielen Läufen stürzte 4.5 beim Rendern ab (Segfault in Python 3.11), nicht reproduzierbar.
 - Ohne GPU rendert `engine="AUTO"` (Standard) mit Cycles; EEVEE braucht auf der CPU (llvmpipe)
