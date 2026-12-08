@@ -22,7 +22,7 @@ jobs:
   daily:
     name: daily ${{ matrix.cycle }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +53,7 @@ jobs:
         run: python -u tests/run_all.py "${{ steps.build.outputs.blender }}"
         env:
           PYTHONIOENCODING: utf-8
+          AIF_TEST_TIMEOUT: "900"
       - name: the client without a Blender (none for this platform)
         if: steps.build.outputs.blender == ''
         run: |
@@ -68,7 +69,7 @@ jobs:
   windows-arm:
     name: Windows on ARM, bpy 5.3
     runs-on: windows-11-arm
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -131,3 +132,4 @@ jobs:
         run: python -u tests/run_all.py "${{ steps.python.outputs.python-path }}"
         env:
           PYTHONIOENCODING: utf-8
+          AIF_TEST_TIMEOUT: "900"

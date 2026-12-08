@@ -19,17 +19,19 @@ jobs:
   test:
     name: ${{ matrix.os }} bpy ${{ matrix.bpy }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # About twice what a run takes (Linux 15, Windows 25, macOS 6 minutes): a hang costs little.
+    # macOS minutes count ten times; a macOS job that hung to 90 minutes used up the account's.
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, python: "3.13", bpy: "5.3.*"}
-          - {os: windows-latest, python: "3.13", bpy: "5.3.*"}
-          - {os: macos-latest, python: "3.13", bpy: "5.3.*"}
+          - {os: ubuntu-latest, python: "3.13", bpy: "5.3.*", minutes: 35, test_seconds: 600}
+          - {os: windows-latest, python: "3.13", bpy: "5.3.*", minutes: 50, test_seconds: 600}
+          - {os: macos-latest, python: "3.13", bpy: "5.3.*", minutes: 15, test_seconds: 300}
           # The LTS versions before 5: Python 3.11 (server.py, `_quiet_install`).
-          - {os: ubuntu-latest, python: "3.11", bpy: "4.5.*"}
-          - {os: ubuntu-latest, python: "3.11", bpy: "4.2.*"}
+          - {os: ubuntu-latest, python: "3.11", bpy: "4.5.*", minutes: 35, test_seconds: 600}
+          - {os: ubuntu-latest, python: "3.11", bpy: "4.2.*", minutes: 35, test_seconds: 600}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -93,6 +95,8 @@ jobs:
         run: python -u tests/run_all.py "${{ steps.python.outputs.python-path }}"
         env:
           PYTHONIOENCODING: utf-8
+          # A test file that hangs is stopped and named well before the job's limit.
+          AIF_TEST_TIMEOUT: ${{ matrix.test_seconds }}
       - name: Crash files of Blender
         if: failure() && runner.os == 'Windows'
         shell: pwsh
