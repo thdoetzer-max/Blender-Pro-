@@ -1563,7 +1563,6 @@ def _qc35_box(scene, ob, depsgraph):
 
 def _qc35_one(scene, form, parts, codes):
     """(met, what it found) of one criterion."""
-    from mathutils import Vector
     if form == "length":
         fps = scene.render.fps / scene.render.fps_base
         frames = scene.frame_end - scene.frame_start + 1
@@ -1653,7 +1652,7 @@ def _qc35_accept(scene, found):
     out, met = [], []
     for line in lines:
         try:
-            form, parts = _accept_parse(line)
+            form, parts = _accept_parse(line)  # noqa: F821 (kit.py, same namespace)
             ok, what = _qc35_one(scene, form, parts, codes)
         except ValueError as exc:
             ok, what = False, str(exc)

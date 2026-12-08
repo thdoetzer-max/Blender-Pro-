@@ -3,6 +3,7 @@
 Stand: 8. Dezember 2026. Auf `claude/wave22-179667258415320` liegen die Wellen 21 bis 36
 (PR #3 nach `main`, das noch auf Welle 20 steht). Was jede Welle bringt, steht in
 [ROADMAP.md](ROADMAP.md).
+Alle 210 Ideen mit Nummer, Welle und Stand: [IDEAS.md](IDEAS.md).
 
 Regel für jede Welle: Sie kommt erst auf den Branch, wenn die vorige gepusht ist und die volle
 Suite (`tests/run_all.py`) auf Blender 5.3, 5.2, 4.5, 4.4 und 4.2 grün ist. Die Wellen laufen

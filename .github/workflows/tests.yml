@@ -19,8 +19,9 @@ jobs:
   test:
     name: ${{ matrix.os }} bpy ${{ matrix.bpy }}
     runs-on: ${{ matrix.os }}
-    # About twice what a run takes (Linux 15, Windows 25, macOS 6 minutes): a hang costs little.
-    # macOS minutes count ten times; a macOS job that hung to 90 minutes used up the account's.
+    # About twice what a run takes (Linux 15, Windows 25, macOS 13 minutes): a hang costs little.
+    # macOS minutes count ten times in a private repository; a macOS job that hung to 90 minutes
+    # used up the account's once. A test file that hangs is stopped after test_seconds anyway.
     timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
@@ -28,7 +29,7 @@ jobs:
         include:
           - {os: ubuntu-latest, python: "3.13", bpy: "5.3.*", minutes: 35, test_seconds: 600}
           - {os: windows-latest, python: "3.13", bpy: "5.3.*", minutes: 50, test_seconds: 600}
-          - {os: macos-latest, python: "3.13", bpy: "5.3.*", minutes: 15, test_seconds: 300}
+          - {os: macos-latest, python: "3.13", bpy: "5.3.*", minutes: 25, test_seconds: 300}
           # The LTS versions before 5: Python 3.11 (server.py, `_quiet_install`).
           - {os: ubuntu-latest, python: "3.11", bpy: "4.5.*", minutes: 35, test_seconds: 600}
           - {os: ubuntu-latest, python: "3.11", bpy: "4.2.*", minutes: 35, test_seconds: 600}
