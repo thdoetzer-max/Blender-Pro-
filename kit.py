@@ -69,11 +69,8 @@ Warnings about your code come on stderr: fix them, they mean deprecated or wrong
   parent(child, parent)   child keeps its place in the world; parent None: unparent
   delete(pattern)   remove the objects matching ("Tree*"; or objects, a list) and their unused
       data; returns how many
-  scatter(ob, count, area=(-5,5,-5,5), seed=0, scale=(0.8,1.2), rot_z=True, z=None)
-      ob and count-1 linked copies at random in area (x0, x1, y0, y1); returns them
-  ring(ob, count, radius, center=(0,0), face=True)   ob and count-1 linked copies on a
-      circle, turned along it; returns them
-Helpers that make something return it. scatter and ring run again replace their copies.
+Helpers that make something return it. Copies at random, on a ground or a circle; objects
+lined up, spaced, fitted: help arrange.
 ## modelling: the shape of objects
   modifier(ob, kind, name=None, **settings)   add a modifier, or set the one of that name:
       modifier(ob, "BEVEL", width=0.1); kind as in bpy or as Blender shows it ("Array");
@@ -91,8 +88,11 @@ Helpers that make something return it. scatter and ring run again replace their 
   place_on(ob, target=None, gap=0.0)   move ob up or down until its lowest point rests on the
       target (first over its middle if not over it), else on what is below it, else z=0;
       a sphere added at z=0 is half sunk
+  bisect(ob, point=(0,0,0), normal=(0,0,1), keep="below", fill=True, other=None)   cut at a
+      plane: keep "below", "above" or "both" (the rest a new object); fill closes the cut
 Mesh data, bmesh, UV, origin, bpy.ops without a context error: help mesh. Round edges,
-subdivide, thickness, fewer faces: help detail. Rooms, stairs, terrain, rocks: help parts.
+subdivide, thickness, fewer faces: help detail. Rooms, stairs, pipes, furniture: help parts.
+Trees, terrain, rocks: help nature.
 ## mesh: mesh data, bmesh, UV, origin; bpy.ops without "poll() failed, context is incorrect"
   mesh(name, verts, faces=(), edges=(), mat=None, loc=(0,0,0))   object from vertices and
       faces (lists of vertex indices), checked; closed shapes get outward normals
@@ -144,7 +144,7 @@ Run again, each changes what has its name: no copies.
       1/64 of the longest side): overlapping parts become one
 Each is a modifier, returned and set again when run again. Sizes are meters in the world (an
 uneven scale goes into the mesh first); past 2 million faces an error says what fits.
-## parts: rooms, stairs, terrain, rocks
+## parts: rooms, stairs, pipes, furniture
   room(width=4, depth=4, height=2.6, wall=0.15, doors=(), windows=(), mat=None, floor=True,
       ceiling=False, name="Room", loc=(0,0,0))   walls round width x depth inside, on loc;
       doors [(side, along, w, h)], windows [(side, along, w, h, sill=0.9)]; side N S E W
@@ -152,12 +152,43 @@ uneven scale goes into the mesh first); past 2 million faces an error says what 
       True, False or a material; returns the walls, floor and ceiling their children
   stairs(steps=10, width=1, rise=0.18, run=0.28, mat=None, name="Stairs", loc=(0,0,0),
       rot_z=0)   solid stairs up along +y from loc, centered on x; the top at steps * rise
+  pipe(name, points, radius, mat=None, bend=None, wall=0, flanges=False, segments=16)
+      straight runs through the points, round elbows of bend (None: 3 * radius); wall:
+      hollow, open ends; flanges: rings at the ends and at each elbow
+  furniture(kind=None, mat=None, soft=None, name=None, loc=(0,0,0), rot_z=0, width=None,
+      depth=None, height=None)   table desk chair stool shelf bed sofa cabinet lamp in their
+      usual sizes, front toward -y, on loc; soft: cushions, mattress; furniture(): the sizes
+Run again: replaced.
+## nature: trees, terrain, rocks, ground from a picture
+  plant(height=4, kind="leafy", seed=0, bark=None, leaves=None, name="Tree", loc=(0,0,0))
+      a tree: "leafy" or "pine", standing on loc, exactly height tall; bark, leaves:
+      materials
   terrain(size=20, height=2, seed=0, detail=64, roughness=0.5, mat=None, name="Terrain",
       loc=(0,0,0))   hills: size x size meters, detail squares a side, z 0 to height;
       roughness 0 smooth to 1 rugged; UVs
   rock(size=1, seed=0, detail=3, roughness=0.4, mat=None, name="Rock", loc=(0,0,0))   a
       stone size long, flat base resting on loc; detail 1 to 5
-The same seed makes the same shape, another seed another one. Run again: replaced.
+  from_heightmap(image, size=20, height=2, detail=128, mat=None, name="Heightmap",
+      loc=(0,0,0))   ground from a picture: white high, black low; size along its longer
+      side; UVs over it
+Stones or trees on it: scatter(ob, n, on=ground), help arrange. The same seed makes the same
+shape, another seed another one. Run again: replaced.
+## arrange: copies at random or on a circle, line up, space, fit
+  scatter(ob, count, area=None, seed=0, scale=(0.8,1.2), rot_z=True, z=None, on=None,
+      spacing=None, align=False)   ob and count-1 linked copies at random: in area (x0, x1,
+      y0, y1; -5 to 5) at z, or on the surface of on, base down; spacing: meters apart;
+      align: along the surface; past 300 on a surface instances by Geometry Nodes (ob hidden,
+      the modifier returned)
+  ring(ob, count, radius, center=(0,0), face=True)   ob and count-1 linked copies on a
+      circle, turned along it; returns them
+  align(objects, axis="X", to="min", target=None)   line up by their boxes: to "min"
+      "center" "max"; axis "X", "XY"...; target: a number, an object, None: the first
+  distribute(objects, axis="X", gap=None)   even gaps between their boxes, first and last
+      stay; gap: meters, from the first on
+  fit_inside(ob, container, margin=0, keep_ratio=True)   scale and move ob into an object's
+      box, two corners or a size (x, y, z) around it
+objects: objects, names or patterns ("Chair*"). scatter and ring run again replace their
+copies.
 ## materials: colors and materials
   col(color)   linear (r, g, b) for bpy, from "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1
   flat(name, color, strength=1)   material with one unlit color
@@ -300,6 +331,9 @@ Unbaked, a frame jumped to (look --frame, render --every) shows the start: bake(
   append(path, kind=None, names=None)   materials node_groups worlds objects collections
       actions images meshes texts of a .blend copied in; a name that exists is replaced; no
       kind: prints what the file has
+  from_svg(path, depth=0.05, size=1, mat=None, name=None, mesh=False, loc=(0,0,0),
+      rot=(90,0,0))   a logo: the filled shapes of an SVG, size across, standing like text();
+      its colors as materials "SVG #rrggbb" unless mat; mesh: a mesh object
 ## recipes: code and scene files to start from
   build FILE [--add] [--code] [--to F] [--timeout S]   a new scene (--add: into this one) from
       YAML or JSON: frames fps render world hdri sky materials objects camera steps frame post
@@ -351,7 +385,7 @@ import random
 import re
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 
 def col(color):
@@ -987,23 +1021,224 @@ def _copies(ob, count):
     return copies
 
 
-def scatter(ob, count, area=(-5, 5, -5, 5), seed=0, scale=(0.8, 1.2), rot_z=True, z=None):
-    """ob and count - 1 linked copies at random places in area (x from, x to, y from, y to),
-    the same places for the same seed. ob keeps its own size and turn, so that running the step
-    again changes nothing."""
+def scatter(ob, count, area=None, seed=0, scale=(0.8, 1.2), rot_z=True, z=None, on=None,
+            spacing=None, align=False):
+    """ob and count - 1 linked copies at random places, the same places for the same seed.
+    Without on: in area (x from, x to, y from, y to; -5 to 5 by default) at the height z (that
+    of ob). on: an object whose surface they stand on, base down (area limits them in x and
+    y); spacing: meters at least between them; align: upright along the surface, else up.
+    Past SCATTER_COPIES on a surface no copies are made: Geometry Nodes on the surface show
+    ob that often (about count; ob is hidden) and the modifier is returned. ob keeps its own
+    size and turn, so that running the step again changes nothing."""
+    import warnings
+    ob = _object_of(ob)
+    if not isinstance(count, int) or count < 1:
+        raise ValueError("scatter: count is a whole number of 1 or more, not {!r}".format(count))
+    if spacing is not None and spacing <= 0:
+        raise ValueError("scatter: spacing is meters over 0, not {!r}".format(spacing))
     rng = random.Random(seed)
+    surface = None
+    if on is not None:
+        surface = _object_of(on, "surface")
+        if surface == ob:
+            raise ValueError("scatter: ob can not stand on itself")
+        if surface.type != 'MESH':
+            raise ValueError("scatter: on is a mesh to stand on, {:s} is a {:s}".format(
+                surface.name, surface.type))
+        if count > SCATTER_COPIES:
+            return _scatter_nodes(ob, surface, count, seed, scale, rot_z, spacing, align)
+    _scatter_nodes_off(ob)
     size, turn = ob.scale.copy(), ob.rotation_euler.z
-    height = ob.location.z if z is None else z
-    copies = _copies(ob, count)
-    for i, item in enumerate(copies):
-        item.location = (rng.uniform(area[0], area[1]), rng.uniform(area[2], area[3]), height)
+    if surface is None:
+        area = (-5, 5, -5, 5) if area is None else area
+        height = ob.location.z if z is None else z
+        places = [((rng.uniform(area[0], area[1]), rng.uniform(area[2], area[3]), height), None)
+                  for _i in range(count)]
+    else:
+        places = _surface_points(surface, count, rng, spacing, area)
+        if len(places) < count:
+            warnings.warn("scatter: room for {:d} of {:d} on {:s} with spacing {:g}".format(
+                len(places), count, surface.name, spacing), stacklevel=2)
+    copies = _copies(ob, len(places))
+    # The lowest point of ob below its origin: that goes onto the surface.
+    bottom = min(corner[2] for corner in ob.bound_box)
+    own = ob.rotation_euler.to_quaternion()
+    for i, (item, (point, normal)) in enumerate(zip(copies, places)):
         factor, angle = rng.uniform(*scale), rng.uniform(0.0, 2.0 * math.pi)
         if i:
             item.scale = size * factor
-            if rot_z:
+        if normal is None:
+            item.location = point
+            if i and rot_z:
                 item.rotation_euler.z = turn + angle
+            continue
+        up = normal if align and i else Vector((0.0, 0.0, 1.0))
+        if i:
+            twist = Quaternion((0.0, 0.0, 1.0), angle if rot_z else 0.0)
+            item.rotation_euler = (Vector((0.0, 0.0, 1.0)).rotation_difference(up) @ twist @
+                                   own).to_euler()
+        item.location = Vector(point) - up * bottom * item.scale.z
     return copies
 
+
+# More copies than this on a surface: Geometry Nodes instances instead (scatter).
+SCATTER_COPIES = 300
+
+
+def _surface_points(surface, count, rng, spacing, area):
+    """[(point, normal)] in the world: random on the faces of the surface as it renders, as many
+    on each face as its area gives; spacing apart (fewer when there is no room)."""
+    import bisect as bisection
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    shown = surface.evaluated_get(depsgraph)
+    mesh = shown.to_mesh()
+    try:
+        matrix = shown.matrix_world.copy()
+        mesh.calc_loop_triangles()
+        corners = [matrix @ vert.co for vert in mesh.vertices]
+        triangles, totals, total = [], [], 0.0
+        for tri in mesh.loop_triangles:
+            a, b, c = (corners[i] for i in tri.vertices)
+            size = (b - a).cross(c - a).length / 2
+            if size > 1e-12:
+                total += size
+                triangles.append((a, b, c))
+                totals.append(total)
+    finally:
+        shown.to_mesh_clear()
+    if not triangles:
+        raise ValueError("scatter: {:s} has no faces to stand on".format(surface.name))
+    cells, found = {}, []
+    tries = 0
+    while len(found) < count and tries < 30 * count + 100:
+        tries += 1
+        a, b, c = triangles[min(bisection.bisect_right(totals, rng.random() * total),
+                                len(triangles) - 1)]
+        u, v = rng.random(), rng.random()
+        if u + v > 1.0:
+            u, v = 1.0 - u, 1.0 - v
+        point = a + (b - a) * u + (c - a) * v
+        if area is not None and not (area[0] <= point.x <= area[1] and
+                                     area[2] <= point.y <= area[3]):
+            continue
+        if spacing:
+            key = tuple(int(math.floor(value / spacing)) for value in point)
+            near = (cells.get((key[0] + i, key[1] + j, key[2] + k), ())
+                    for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1))
+            if any((point - other).length < spacing for group in near for other in group):
+                continue
+            cells.setdefault(key, []).append(point)
+        normal = (b - a).cross(c - a).normalized()
+        found.append((point, normal if normal.z >= 0 else -normal))
+    return found
+
+
+def _scatter_nodes_off(ob):
+    """Remove the Geometry Nodes scatter of ob (from any surface), show ob again."""
+    name = "Scatter " + ob.name
+    for other in bpy.data.objects:
+        mod = other.modifiers.get(name)
+        if mod is not None and mod.type == 'NODES':
+            other.modifiers.remove(mod)
+    tree = bpy.data.node_groups.get(name)
+    if tree is not None and tree.users == 0:
+        bpy.data.node_groups.remove(tree)
+    if ob.get("aif_scatter_hidden"):
+        ob.hide_render = False
+        ob.hide_viewport = False
+        del ob["aif_scatter_hidden"]
+
+
+def _scatter_nodes(ob, surface, count, seed, scale, rot_z, spacing, align):
+    """scatter past SCATTER_COPIES: a node group on the surface that puts instances of ob on
+    its faces. Returns the modifier."""
+    _copies(ob, 1)
+    _scatter_nodes_off(ob)
+    name = "Scatter " + ob.name
+    tree = bpy.data.node_groups.get(name) or bpy.data.node_groups.new(name, 'GeometryNodeTree')
+    tree.nodes.clear()
+    tree.interface.clear()
+    tree.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    tree.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    nodes, links = tree.nodes, tree.links
+    bpy.context.view_layer.update()
+    # The nodes work in the space of the surface: its scale divides sizes and spacing.
+    stretch = surface.matrix_world.to_scale()
+    local_area = sum(face.area for face in surface.data.polygons) or 1.0
+    source, sink = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+    spread = nodes.new("GeometryNodeDistributePointsOnFaces")
+    spread.distribute_method = 'POISSON' if spacing else 'RANDOM'
+    spread.inputs["Seed"].default_value = seed
+    if spacing:
+        spread.inputs["Distance Min"].default_value = spacing / (sum(stretch) / 3)
+        # Poisson takes the points that are too close away: count or fewer.
+        spread.inputs["Density Max"].default_value = count / local_area
+    else:
+        spread.inputs["Density"].default_value = count / local_area
+    links.new(source.outputs[0], spread.inputs["Mesh"])
+    info = nodes.new("GeometryNodeObjectInfo")
+    info.transform_space = 'ORIGINAL'
+    info.inputs["Object"].default_value = ob
+    info.inputs["As Instance"].default_value = True
+    place = nodes.new("GeometryNodeInstanceOnPoints")
+    links.new(spread.outputs["Points"], place.inputs["Points"])
+    links.new(info.outputs["Geometry"], place.inputs["Instance"])
+    factor = _random_float(nodes, scale[0], scale[1], seed + 1)
+    sized = nodes.new("ShaderNodeVectorMath")
+    sized.operation = 'SCALE'
+    sized.inputs[0].default_value = Vector([s / t for s, t in zip(ob.scale, stretch)])
+    links.new(factor, sized.inputs["Scale"])
+    links.new(sized.outputs[0], place.inputs["Scale"])
+    own = nodes.new("FunctionNodeEulerToRotation")
+    own.inputs[0].default_value = ob.rotation_euler
+    rotation = own.outputs[0]
+    if rot_z:
+        angle = _random_float(nodes, 0.0, 2.0 * math.pi, seed + 2)
+        axis = nodes.new("ShaderNodeCombineXYZ")
+        links.new(angle, axis.inputs["Z"])
+        twist = nodes.new("FunctionNodeEulerToRotation")
+        links.new(axis.outputs[0], twist.inputs[0])
+        turned = nodes.new("FunctionNodeRotateRotation")
+        turned.rotation_space = 'GLOBAL'
+        links.new(rotation, turned.inputs["Rotation"])
+        links.new(twist.outputs[0], turned.inputs["Rotate By"])
+        rotation = turned.outputs[0]
+    if align:
+        upright = nodes.new("FunctionNodeRotateRotation")
+        upright.rotation_space = 'GLOBAL'
+        links.new(rotation, upright.inputs["Rotation"])
+        links.new(spread.outputs["Rotation"], upright.inputs["Rotate By"])
+        rotation = upright.outputs[0]
+    links.new(rotation, place.inputs["Rotation"])
+    # Base down: the lowest point of ob onto the surface, in the space of each instance.
+    lift = nodes.new("GeometryNodeTranslateInstances")
+    lift.inputs["Local Space"].default_value = True
+    lift.inputs["Translation"].default_value = (0.0, 0.0, -min(c[2] for c in ob.bound_box))
+    links.new(place.outputs[0], lift.inputs["Instances"])
+    join_node = nodes.new("GeometryNodeJoinGeometry")
+    links.new(lift.outputs[0], join_node.inputs[0])
+    links.new(source.outputs[0], join_node.inputs[0])
+    links.new(join_node.outputs[0], sink.inputs[0])
+    mod = surface.modifiers.new(name, 'NODES')
+    mod.node_group = tree
+    # ob is what they show: not itself in the picture.
+    ob.hide_render = True
+    ob.hide_viewport = True
+    ob["aif_scatter_hidden"] = True
+    return mod
+
+
+def _random_float(nodes, low, high, seed):
+    """The output of a new Random Value node of numbers from low to high. Its sockets differ:
+    one set for each type before Blender 5, those of the type only since."""
+    node = nodes.new("FunctionNodeRandomValue")
+    node.data_type = 'FLOAT'
+    numbers = [socket for socket in node.inputs if socket.type == 'VALUE' and
+               socket.name in ("Min", "Max")]
+    numbers[0].default_value, numbers[1].default_value = low, high
+    node.inputs["Seed"].default_value = seed
+    return next(socket for socket in node.outputs if socket.type == 'VALUE')
 
 def ring(ob, count, radius, center=(0, 0), face=True):
     """ob and count - 1 linked copies on a circle around center, at the height of ob unless
@@ -1018,6 +1253,227 @@ def ring(ob, count, radius, center=(0, 0), face=True):
         if face:
             item.rotation_euler.z = turn + angle
     return copies
+
+
+def _bounds(ob, depsgraph):
+    """(low, high): the box in the world of ob as it renders, its children with it; the place
+    of an object without a surface."""
+    import numpy as np
+    group = [item for item in [ob] + _descendants(ob)
+             if item.type in _GEOMETRY_TYPES and not item.hide_render]
+    if not group:
+        point = ob.matrix_world.translation
+        return point.copy(), point.copy()
+    points = np.concatenate([_points_of(item, depsgraph) for item in group])
+    return Vector(points.min(axis=0).tolist()), Vector(points.max(axis=0).tolist())
+
+
+def _axes_of(axis, what):
+    """[0, 1, 2] indices of "X", "XY", ... (one letter each)."""
+    text = str(axis).upper()
+    if not text or any(letter not in "XYZ" for letter in text) or len(set(text)) != len(text):
+        raise ValueError("{:s}: axis is X, Y, Z or some of them (\"XY\"), not {!r}".format(
+            what, axis))
+    return ["XYZ".index(letter) for letter in text]
+
+
+def _move_world(ob, delta):
+    """Move ob by delta in the world, also when it has a parent."""
+    ob.matrix_world = Matrix.Translation(delta) @ ob.matrix_world
+
+
+def _arranged(objects, what):
+    """The objects of a list (names, patterns as delete takes them), each once, without those
+    whose parent is among them: they move with it."""
+    import fnmatch
+    found = []
+    for item in [objects] if isinstance(objects, (str, bpy.types.Object)) else objects:
+        if isinstance(item, str) and any(c in item for c in "*?["):
+            found += sorted((ob for ob in bpy.data.objects if fnmatch.fnmatchcase(ob.name, item)),
+                            key=lambda ob: ob.name)
+        else:
+            found.append(_object_of(item))
+    found = list(dict.fromkeys(found))
+    if not found:
+        raise ValueError("{:s}: no objects".format(what))
+    inside = set(found)
+    return [ob for ob in found if not any(up in inside for up in _ancestors(ob))]
+
+
+def _ancestors(ob):
+    found, up = [], ob.parent
+    while up is not None:
+        found.append(up)
+        up = up.parent
+    return found
+
+
+def align(objects, axis="X", to="min", target=None):
+    """Line the objects up along axis (X, Y, Z or some: "XY") by their boxes in the world:
+    to "min" (their low sides), "center" or "max". target: where (a number), an object (its
+    side), None: where the first one is. Children move with their parent. Returns them."""
+    obs = _arranged(objects, "align")
+    sides = {"min": 0, "center": 1, "max": 2}
+    if to not in sides:
+        raise ValueError("align: to is \"min\", \"center\" or \"max\", not {!r}".format(to))
+    axes = _axes_of(axis, "align")
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    def side(box, index):
+        low, high = box
+        return (low[index], (low[index] + high[index]) / 2, high[index])[sides[to]]
+
+    boxes = [_bounds(ob, depsgraph) for ob in obs]
+    if isinstance(target, (int, float)):
+        goal = {index: float(target) for index in axes}
+    else:
+        box = boxes[0] if target is None else _bounds(_object_of(target, "target"), depsgraph)
+        goal = {index: side(box, index) for index in axes}
+    for ob, box in zip(obs, boxes):
+        delta = Vector((0.0, 0.0, 0.0))
+        for index in axes:
+            delta[index] = goal[index] - side(box, index)
+        _move_world(ob, delta)
+    return obs
+
+
+def distribute(objects, axis="X", gap=None):
+    """Space the objects evenly along axis by their boxes in the world, in the order they are
+    along it now. gap None: the first and the last stay, the gaps between the boxes are made
+    equal; a gap in meters: the first stays, each next one starts gap after the one before.
+    Returns them in that order."""
+    obs = _arranged(objects, "distribute")
+    index = _axes_of(axis, "distribute")
+    if len(index) != 1:
+        raise ValueError("distribute: one axis, X, Y or Z, not {!r}".format(axis))
+    index = index[0]
+    if len(obs) < 2:
+        return obs
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    boxes = {ob: _bounds(ob, depsgraph) for ob in obs}
+    obs.sort(key=lambda ob: (boxes[ob][0][index] + boxes[ob][1][index]) / 2)
+    lengths = [boxes[ob][1][index] - boxes[ob][0][index] for ob in obs]
+    start = boxes[obs[0]][0][index]
+    if gap is None:
+        span = boxes[obs[-1]][1][index] - start
+        gap = (span - sum(lengths)) / (len(obs) - 1)
+    at = start
+    for ob, length in zip(obs, lengths):
+        delta = Vector((0.0, 0.0, 0.0))
+        delta[index] = at - boxes[ob][0][index]
+        _move_world(ob, delta)
+        at += length + gap
+    return obs
+
+
+def fit_inside(ob, container, margin=0.0, keep_ratio=True):
+    """Scale and move ob so that its box in the world fills the container's, margin meters
+    inside each side, centered in it. container: an object, two corners ((x, y, z), (x, y, z))
+    or a size (x, y, z) around where ob is now. keep_ratio: one scale for all axes (it touches
+    the container on the tightest one), False: each axis fills (an object not turned).
+    Returns it."""
+    ob = _object_of(ob)
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    low, high = _bounds(ob, depsgraph)
+    middle = (low + high) / 2
+    if isinstance(container, (bpy.types.Object, str)):
+        box_low, box_high = _bounds(_object_of(container, "container"), depsgraph)
+    else:
+        values = list(container)
+        if len(values) == 2 and all(len(corner) == 3 for corner in values):
+            corners = [Vector(corner) for corner in values]
+            box_low = Vector([min(c[i] for c in corners) for i in range(3)])
+            box_high = Vector([max(c[i] for c in corners) for i in range(3)])
+        elif len(values) == 3 and all(isinstance(v, (int, float)) for v in values):
+            half = Vector(values) / 2
+            box_low, box_high = middle - half, middle + half
+        else:
+            raise ValueError("fit_inside: container is an object, two corners or a size "
+                             "(x, y, z), not {!r}".format(container))
+    room = (box_high - box_low) - Vector((2 * margin,) * 3)
+    if min(room) <= 0:
+        raise ValueError("fit_inside: the margin {:g} leaves no room in a container of {:s}"
+                         .format(margin, ", ".join("{:.3g}".format(v) for v in box_high - box_low)))
+    size = high - low
+    factors = [room[i] / size[i] if size[i] > 1e-9 else None for i in range(3)]
+    if all(factor is None for factor in factors):
+        raise ValueError("fit_inside: {:s} has no size".format(ob.name))
+    if keep_ratio:
+        scale = Vector((min(factor for factor in factors if factor is not None),) * 3)
+    else:
+        turn = ob.matrix_world.to_3x3().normalized()
+        if any(max(abs(value) for value in row) < 1 - 1e-4 for row in turn):
+            raise ValueError("fit_inside: {:s} is turned, so keep_ratio=False would shear it: "
+                             "apply(ob) first, or keep_ratio=True".format(ob.name))
+        scale = Vector([factor if factor is not None else 1.0 for factor in factors])
+    goal = (box_low + box_high) / 2
+    ob.matrix_world = (Matrix.Translation(goal) @ Matrix.Diagonal(scale.to_4d()) @
+                       Matrix.Translation(-middle) @ ob.matrix_world)
+    return ob
+
+
+def bisect(ob, point=(0, 0, 0), normal=(0, 0, 1), keep="below", fill=True, other=None):
+    """Cut the mesh of ob at the plane through point (world) facing along normal. keep: the
+    part "below" the plane (against the normal), "above" or "both" (the part above becomes a
+    new object, named other or "Name above"). fill: closes the cut of a closed mesh. The mesh
+    changes: run it once (a mesh other objects share gets its own). Returns ob, or both."""
+    import bmesh
+    ob = _object_of(ob)
+    if ob.type != 'MESH':
+        raise ValueError("bisect: {:s} is a {:s}, not a mesh".format(ob.name, ob.type))
+    if keep not in ("below", "above", "both"):
+        raise ValueError("bisect: keep is \"below\", \"above\" or \"both\", not {!r}".format(
+            keep))
+    normal = Vector(normal)
+    if normal.length < 1e-9:
+        raise ValueError("bisect: normal has no direction")
+    normal.normalize()
+    if keep == "both":
+        name = other or ob.name + " above"
+        twin = ob.copy()
+        twin.data = ob.data.copy()
+        for collection in ob.users_collection:
+            collection.objects.link(twin)
+        _replace(name, twin)
+        bisect(ob, point, normal, "below", fill)
+        bisect(twin, point, normal, "above", fill)
+        return [ob, twin]
+    if ob.data.users > 1:
+        ob.data = ob.data.copy()
+    bpy.context.view_layer.update()
+    matrix = ob.matrix_world
+    inverse = matrix.inverted()
+    local_point = inverse @ Vector(point)
+    local_normal = (matrix.to_3x3().transposed() @ normal).normalized()
+    _object_mode()
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    closed = all(edge.is_manifold for edge in bm.edges)
+    geom = bm.verts[:] + bm.edges[:] + bm.faces[:]
+    done = bmesh.ops.bisect_plane(bm, geom=geom, dist=1e-6, plane_co=local_point,
+                                  plane_no=local_normal, clear_outer=keep == "below",
+                                  clear_inner=keep == "above")
+    if fill and closed:
+        edges = [item for item in done["geom_cut"] if isinstance(item, bmesh.types.BMEdge)
+                 and item.is_valid and item.is_boundary]
+        if edges:
+            made = bmesh.ops.triangle_fill(bm, use_beauty=True, use_dissolve=True, edges=edges,
+                                           normal=local_normal)
+            # The cap looks out of the part that is kept: toward the side that went.
+            out = local_normal if keep == "below" else -local_normal
+            for face in made["geom"]:
+                if isinstance(face, bmesh.types.BMFace):
+                    face.smooth = False
+                    face.normal_update()
+                    if face.normal.dot(out) < 0:
+                        face.normal_flip()
+    bm.to_mesh(ob.data)
+    bm.free()
+    ob.data.update()
+    return ob
 
 
 def modifier(ob, kind, name=None, **settings):
@@ -2298,6 +2754,113 @@ def tube(name, points, radius, mat=None, closed=False, segments=12, smooth=True)
     return ob
 
 
+def _ring_prism(bm, center, direction, outer, inner, length, segments):
+    """A closed ring around the axis direction through center: outer and inner radius (inner 0:
+    a disc), length along the axis. Its faces, the normals out."""
+    import bmesh
+    direction = Vector(direction).normalized()
+    side = direction.orthogonal().normalized()
+    other = direction.cross(side)
+    circles = []
+    for offset, radius in ((-0.5, outer), (0.5, outer), (0.5, inner), (-0.5, inner)):
+        if radius <= 0:
+            circles.append(None)
+            continue
+        middle = Vector(center) + direction * (offset * length)
+        circles.append([bm.verts.new(middle + radius * (math.cos(2 * math.pi * k / segments) *
+                                                         side + math.sin(2 * math.pi * k /
+                                                                         segments) * other))
+                        for k in range(segments)])
+    faces = []
+    for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+        low, high = circles[a], circles[b]
+        if low is None and high is None:
+            continue
+        if low is None or high is None:
+            ring = high if low is None else low
+            faces.append(bm.faces.new(ring))
+            continue
+        for k in range(segments):
+            k2 = (k + 1) % segments
+            faces.append(bm.faces.new((low[k], low[k2], high[k2], high[k])))
+    bmesh.ops.recalc_face_normals(bm, faces=faces)
+    for face in faces:
+        face.smooth = True
+    return faces
+
+
+def pipe(name, points, radius, mat=None, bend=None, wall=0.0, flanges=False, segments=16):
+    """A pipe along the points [(x, y, z), ...]: straight runs joined by round elbows of the
+    bend radius (None: 3 * radius, as elbows are), unlike tube's corners. wall: hollow, open
+    ends that thick; flanges: rings at its ends and where each elbow begins and ends. Returns
+    it."""
+    import bmesh
+    points = [Vector(point) for point in points]
+    points = [p for i, p in enumerate(points) if i == 0 or (p - points[i - 1]).length > 1e-9]
+    if len(points) < 2:
+        raise ValueError("pipe: two points or more, apart")
+    if radius <= 0 or not 0 <= wall < radius:
+        raise ValueError("pipe: radius over 0, wall 0 or more and under the radius")
+    bend = 3.0 * radius if bend is None else bend
+    if bend <= radius:
+        raise ValueError("pipe: bend {:g} is no more than the radius {:g}: the inside of the "
+                         "elbow would fold".format(bend, radius))
+    # How much of the runs before and after each corner its elbow takes, per meter of bend.
+    takes = [0.0] * len(points)
+    for i in range(1, len(points) - 1):
+        a = (points[i] - points[i - 1]).normalized()
+        b = (points[i + 1] - points[i]).normalized()
+        turn = a.angle(b, 0.0)
+        if turn > math.radians(179):
+            raise ValueError("pipe: at point {:d} it turns back on itself".format(i))
+        takes[i] = math.tan(turn / 2)
+    room = min(((points[i + 1] - points[i]).length / (takes[i] + takes[i + 1])
+                for i in range(len(points) - 1) if takes[i] + takes[i + 1] > 0), default=None)
+    if room is not None and bend > room + 1e-9:
+        raise ValueError("pipe: the elbows of bend {:g} do not fit between the points: bend={:.3g} "
+                         "fits".format(bend, room))
+    path, joints = [points[0]], []
+    for i in range(1, len(points) - 1):
+        if takes[i] < 1e-6:
+            path.append(points[i])
+            continue
+        a = (points[i] - points[i - 1]).normalized()
+        b = (points[i + 1] - points[i]).normalized()
+        turn = a.angle(b, 0.0)
+        start = points[i] - a * (bend * takes[i])
+        inward = (b - a * a.dot(b)).normalized()
+        middle = start + inward * bend
+        axis = a.cross(b).normalized()
+        steps = max(2, math.ceil(turn / math.radians(7.5)))
+        for k in range(steps + 1):
+            path.append(middle + Matrix.Rotation(turn * k / steps, 3, axis) @ (start - middle))
+        joints += [(path[-steps - 1], a), (path[-1], b)]
+    path.append(points[-1])
+    ob = tube(name, path, radius, mat, segments=segments, smooth=False)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    if wall:
+        # Open ends (the caps are the faces that are not smooth), then the wall inward.
+        bmesh.ops.delete(bm, geom=[face for face in bm.faces if not face.smooth],
+                         context='FACES_ONLY')
+        shell = bmesh.ops.solidify(bm, geom=bm.faces[:], thickness=wall)
+        del shell
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    if flanges:
+        length = radius * 0.5
+        ends = [(points[0], (points[1] - points[0]).normalized(), 1),
+                (points[-1], (points[-1] - points[-2]).normalized(), -1)]
+        for point, direction, inward in ends:
+            _ring_prism(bm, point + direction * (inward * length / 2), direction, radius * 1.7,
+                        radius, length, segments)
+        for point, direction in joints:
+            _ring_prism(bm, point, direction, radius * 1.7, radius, length, segments)
+    bm.to_mesh(ob.data)
+    bm.free()
+    ob.data.update()
+    return ob
+
+
 def array(ob, count, offset=(1, 0, 0), relative=True, merge=False):
     """The Array modifier: count copies in a row, each `offset` further, in sizes of the object
     (relative) or in meters. merge: copies that touch are welded into one mesh."""
@@ -2681,6 +3244,452 @@ def rock(size=1.0, seed=0, detail=3, roughness=0.4, mat=None, name="Rock", loc=(
     bm.to_mesh(data)
     bm.free()
     _smooth(data, 40)
+    return _shape_object(name, data, mat, loc)
+
+
+def _taper(bm, path, start, end, segments=8):
+    """A closed tube in bm along path (Vectors) whose radius goes from start to end. Its faces,
+    the normals out."""
+    import bmesh
+    count = len(path)
+    rings, normal, before = [], None, None
+    for i, point in enumerate(path):
+        ahead = (path[min(i + 1, count - 1)] - path[max(i - 1, 0)]).normalized()
+        if normal is None:
+            normal = ahead.orthogonal().normalized()
+        else:
+            normal = before.rotation_difference(ahead) @ normal
+            normal = (normal - normal.dot(ahead) * ahead).normalized()
+        before = ahead
+        side = ahead.cross(normal)
+        radius = start + (end - start) * i / (count - 1)
+        rings.append([bm.verts.new(point + radius * (math.cos(2 * math.pi * k / segments) *
+                                                     normal + math.sin(2 * math.pi * k /
+                                                                       segments) * side))
+                      for k in range(segments)])
+    faces = [bm.faces.new((low[k], low[(k + 1) % segments], high[(k + 1) % segments], high[k]))
+             for low, high in zip(rings, rings[1:]) for k in range(segments)]
+    faces += [bm.faces.new(rings[0]), bm.faces.new(rings[-1])]
+    bmesh.ops.recalc_face_normals(bm, faces=faces)
+    return faces
+
+
+def _blob(bm, center, radius, rng, offset, flat=0.8):
+    """A dented sphere (a clump of leaves) in bm. Its faces."""
+    import bmesh
+    made = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0)
+    turn = Vector([rng.uniform(-500.0, 500.0) for _axis in range(3)])
+    for vert in made["verts"]:
+        normal = vert.co.normalized()
+        size = radius * (1.0 + 0.25 * _noise_at(normal * 1.7 + turn, offset, 3, 0.5))
+        vert.co = Vector(center) + Vector((normal.x * size, normal.y * size,
+                                           normal.z * size * flat))
+    faces = list({face for vert in made["verts"] for face in vert.link_faces})
+    bmesh.ops.recalc_face_normals(bm, faces=faces)
+    return faces
+
+
+def plant(height=4.0, kind="leafy", seed=0, bark=None, leaves=None, name="Tree",
+          loc=(0, 0, 0)):
+    """A tree height meters tall standing on loc: kind "leafy" (a trunk, branches and clumps of
+    leaves) or "pine" (a trunk in tiers of cones). One object, two materials: bark and leaves
+    (None: brown and green). seed: another tree. Returns it. Not tree(): `tree` is the name
+    code gives a node tree (mat, tree = material(...))."""
+    import bmesh
+    if kind not in ("leafy", "pine"):
+        raise ValueError("plant: kind is \"leafy\" or \"pine\", not {!r}".format(kind))
+    if height <= 0:
+        raise ValueError("plant: height is meters over 0, not {!r}".format(height))
+    rng = random.Random(seed)
+    offset = Vector([rng.uniform(-500.0, 500.0) for _axis in range(3)])
+    bark = _mat(bark) if bark is not None else pbr("Tree bark", "#5b4030", roughness=0.9)
+    leaves = _mat(leaves) if leaves is not None else pbr(
+        "Tree leaves" if kind == "leafy" else "Pine needles",
+        "#4f7f35" if kind == "leafy" else "#2f5a3a", roughness=0.8)
+    bm = bmesh.new()
+    crown = []
+
+    def bent(start, direction, length, pieces, droop=0.0, wobble=0.08):
+        """Points from start along direction, each a little off, bending up or down."""
+        points, here = [Vector(start)], Vector(start)
+        direction = Vector(direction).normalized()
+        for _piece in range(pieces):
+            off = Vector([rng.gauss(0.0, wobble) for _axis in range(3)])
+            direction = (direction + off + Vector((0.0, 0.0, droop))).normalized()
+            here = here + direction * (length / pieces)
+            points.append(here)
+        return points
+
+    if kind == "leafy":
+        base = height / 28
+        trunk = bent((0, 0, 0), (0, 0, 1), height * 0.62, 6, wobble=0.04)
+        _taper(bm, trunk, base, base * 0.5, 10)
+        crown += _blob(bm, trunk[-1] + Vector((0, 0, height * 0.12)), height * 0.24, rng, offset)
+        count = rng.randint(4, 6)
+        for i in range(count):
+            at = rng.uniform(0.55, 0.95)
+            index = at * (len(trunk) - 1)
+            low = int(index)
+            start = trunk[low].lerp(trunk[min(low + 1, len(trunk) - 1)], index - low)
+            turn = 2 * math.pi * (i + rng.uniform(-0.3, 0.3)) / count
+            rise = math.radians(rng.uniform(30, 55))
+            direction = Vector((math.cos(turn) * math.cos(rise), math.sin(turn) * math.cos(rise),
+                                math.sin(rise)))
+            branch = bent(start, direction, height * rng.uniform(0.22, 0.32), 3, 0.05)
+            _taper(bm, branch, base * 0.45, base * 0.15, 6)
+            crown += _blob(bm, branch[-1], height * rng.uniform(0.13, 0.18), rng, offset)
+    else:
+        base = height / 35
+        trunk = bent((0, 0, 0), (0, 0, 1), height * 0.9, 5, wobble=0.02)
+        _taper(bm, trunk, base, base * 0.3, 8)
+        tiers = 5
+        for i in range(tiers):
+            share = i / (tiers - 1)
+            radius = height * (0.33 - 0.2 * share) * rng.uniform(0.9, 1.1)
+            depth = height * (0.34 - 0.1 * share)
+            bottom = height * (0.18 + 0.56 * share) if i < tiers - 1 else height - depth
+            made = bmesh.ops.create_cone(bm, cap_ends=True, segments=12, radius1=radius,
+                                         radius2=0.0, depth=depth)
+            middle = trunk[0].lerp(trunk[-1], min(1.0, (bottom + depth / 2) / (height * 0.9)))
+            spin = Matrix.Rotation(rng.uniform(0, math.pi), 3, 'Z')
+            for vert in made["verts"]:
+                # The rim of each tier a little uneven.
+                if vert.co.z < 0:
+                    vert.co.x *= rng.uniform(0.85, 1.1)
+                    vert.co.y *= rng.uniform(0.85, 1.1)
+                    vert.co.z -= depth * rng.uniform(0.0, 0.08)
+                vert.co = spin @ vert.co + Vector((middle.x, middle.y, bottom + depth / 2))
+            faces = list({face for vert in made["verts"] for face in vert.link_faces})
+            bmesh.ops.recalc_face_normals(bm, faces=faces)
+            crown += faces
+    for face in crown:
+        face.material_index = 1
+    for face in bm.faces:
+        face.smooth = face.material_index == 1 or len(face.verts) == 4
+    # Exactly that tall, the base at 0.
+    low = min(vert.co.z for vert in bm.verts)
+    high = max(vert.co.z for vert in bm.verts)
+    factor = height / (high - low)
+    for vert in bm.verts:
+        vert.co = Vector((vert.co.x * factor, vert.co.y * factor, (vert.co.z - low) * factor))
+    data = bpy.data.meshes.new(name)
+    bm.to_mesh(data)
+    bm.free()
+    data.materials.append(bark)
+    data.materials.append(leaves)
+    return _shape_object(name, data, None, loc)
+
+
+# The kinds of furniture(): width (x), depth (y), height (z) in meters, as they are sold.
+FURNITURE = {
+    "table": (1.6, 0.9, 0.75), "desk": (1.4, 0.7, 0.75), "chair": (0.45, 0.5, 0.9),
+    "stool": (0.4, 0.4, 0.65), "shelf": (0.8, 0.3, 1.8), "bed": (1.6, 2.1, 0.9),
+    "sofa": (2.0, 0.9, 0.85), "cabinet": (0.8, 0.45, 0.9), "lamp": (0.4, 0.4, 1.6)}
+
+
+def _block(bm, low, high, soft=False):
+    """A box from corner low to corner high in bm; soft ones get the second material."""
+    import bmesh
+    low, high = Vector(low), Vector(high)
+    made = bmesh.ops.create_cube(bm, size=1.0)
+    for vert in made["verts"]:
+        vert.co = Vector([lo + (c + 0.5) * (hi - lo) for c, lo, hi in zip(vert.co, low, high)])
+    for face in {face for vert in made["verts"] for face in vert.link_faces}:
+        face.material_index = 1 if soft else 0
+
+
+def _round(bm, bottom, radius, height, top_radius=None, soft=False, segments=24):
+    """A cylinder (a cone part with top_radius) standing on the point bottom in bm."""
+    import bmesh
+    top_radius = radius if top_radius is None else top_radius
+    made = bmesh.ops.create_cone(bm, cap_ends=True, segments=segments, radius1=radius,
+                                 radius2=top_radius, depth=height)
+    for vert in made["verts"]:
+        vert.co += Vector(bottom) + Vector((0.0, 0.0, height / 2))
+    for face in {face for vert in made["verts"] for face in vert.link_faces}:
+        face.material_index = 1 if soft else 0
+        face.smooth = len(face.verts) == 4
+
+
+def _legs(bm, w, d, top, size, inset):
+    """Four square legs from the floor up to top, inset from the corners."""
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            x, y = sx * (w / 2 - inset - size / 2), sy * (d / 2 - inset - size / 2)
+            _block(bm, (x - size / 2, y - size / 2, 0), (x + size / 2, y + size / 2, top))
+
+
+def _furniture_parts(bm, kind, w, d, h):
+    """The parts of a piece of furniture, its floor at z 0, its front toward -y."""
+    if kind == "table":
+        _block(bm, (-w / 2, -d / 2, h - 0.04), (w / 2, d / 2, h))
+        _legs(bm, w, d, h - 0.04, 0.06, 0.05)
+        for sy in (-1, 1):
+            y = sy * (d / 2 - 0.08)
+            _block(bm, (-w / 2 + 0.11, y - 0.01, h - 0.12), (w / 2 - 0.11, y + 0.01, h - 0.04))
+    elif kind == "desk":
+        _block(bm, (-w / 2, -d / 2, h - 0.03), (w / 2, d / 2, h))
+        for sx in (-1, 1):
+            x = sx * (w / 2 - 0.0125)
+            _block(bm, (x - 0.0125, -d / 2 + 0.02, 0), (x + 0.0125, d / 2 - 0.02, h - 0.03))
+        _block(bm, (-w / 2 + 0.025, d / 2 - 0.06, h * 0.35), (w / 2 - 0.025, d / 2 - 0.04,
+                                                             h - 0.03))
+    elif kind == "chair":
+        seat = min(0.45, h * 0.5)
+        _block(bm, (-w / 2, -d / 2, seat - 0.04), (w / 2, d / 2, seat))
+        for sx in (-1, 1):
+            x = sx * (w / 2 - 0.04)
+            _block(bm, (x - 0.02, -d / 2 + 0.02, 0), (x + 0.02, -d / 2 + 0.06, seat - 0.04))
+            _block(bm, (x - 0.02, d / 2 - 0.06, 0), (x + 0.02, d / 2 - 0.02, h))
+        _block(bm, (-w / 2 + 0.06, d / 2 - 0.05, seat + (h - seat) * 0.45),
+               (w / 2 - 0.06, d / 2 - 0.03, h - 0.02))
+    elif kind == "stool":
+        _round(bm, (0, 0, h - 0.04), min(w, d) / 2, 0.04)
+        _legs(bm, w * 0.8, d * 0.8, h - 0.04, 0.035, 0.0)
+        span = min(w, d) * 0.8 - 0.035
+        for sx in (-1, 1):
+            x = sx * (span / 2)
+            _block(bm, (x - 0.01, -span / 2, h * 0.3), (x + 0.01, span / 2, h * 0.3 + 0.025))
+    elif kind == "shelf":
+        for sx in (-1, 1):
+            x = sx * (w / 2 - 0.01)
+            _block(bm, (x - 0.01, -d / 2, 0), (x + 0.01, d / 2, h))
+        boards = 5
+        for i in range(boards):
+            z = 0.06 + (h - 0.08) * i / (boards - 1)
+            _block(bm, (-w / 2 + 0.02, -d / 2, z), (w / 2 - 0.02, d / 2 - 0.006, z + 0.02))
+        _block(bm, (-w / 2 + 0.02, -d / 2 + 0.01, 0), (w / 2 - 0.02, -d / 2 + 0.03, 0.06))
+        _block(bm, (-w / 2 + 0.02, d / 2 - 0.006, 0.06), (w / 2 - 0.02, d / 2, h))
+    elif kind == "bed":
+        _legs(bm, w, d, 0.15, 0.06, 0.02)
+        _block(bm, (-w / 2, -d / 2, 0.15), (w / 2, d / 2 - 0.06, 0.32))
+        _block(bm, (-w / 2 + 0.02, -d / 2 + 0.02, 0.32), (w / 2 - 0.02, d / 2 - 0.08, 0.52),
+               soft=True)
+        _block(bm, (-w / 2, d / 2 - 0.06, 0), (w / 2, d / 2, h))
+        for sx in ((-1, 1) if w > 1.2 else (0,)):
+            x = sx * w / 4 if sx else 0.0
+            size = w / 2 - 0.12 if sx else w - 0.2
+            _block(bm, (x - size / 2, d / 2 - 0.5, 0.52), (x + size / 2, d / 2 - 0.12, 0.62),
+                   soft=True)
+    elif kind == "sofa":
+        _legs(bm, w, d, 0.08, 0.05, 0.05)
+        _block(bm, (-w / 2, -d / 2, 0.08), (w / 2, d / 2, 0.38))
+        for sx in (-1, 1):
+            _block(bm, (sx * w / 2 - (0.18 if sx > 0 else 0), -d / 2, 0.38),
+                   (sx * w / 2 + (0.18 if sx < 0 else 0), d / 2, 0.62), soft=True)
+        inner = w - 0.36
+        for i in range(2):
+            x0 = -inner / 2 + i * inner / 2
+            _block(bm, (x0 + 0.005, -d / 2 + 0.02, 0.38), (x0 + inner / 2 - 0.005, d / 2 - 0.22,
+                                                            0.52), soft=True)
+        _block(bm, (-inner / 2, d / 2 - 0.22, 0.38), (inner / 2, d / 2, h), soft=True)
+    elif kind == "cabinet":
+        front = -d / 2 + 0.045
+        _block(bm, (-w / 2 + 0.03, front + 0.03, 0), (w / 2 - 0.03, d / 2 - 0.02, 0.08))
+        _block(bm, (-w / 2, front, 0.08), (w / 2, d / 2, h))
+        for sx in (-1, 1):
+            x0, x1 = (0.0015, w / 2) if sx > 0 else (-w / 2, -0.0015)
+            _block(bm, (x0, front - 0.02, 0.085), (x1, front, h - 0.005))
+            x = sx * 0.05
+            _block(bm, (x - 0.006, -d / 2, h * 0.55), (x + 0.006, front - 0.02, h * 0.75))
+    elif kind == "lamp":
+        _round(bm, (0, 0, 0), min(w, d) * 0.45, 0.03)
+        _round(bm, (0, 0, 0.03), 0.012, h - 0.03 - 0.25, segments=12)
+        _round(bm, (0, 0, h - 0.28), min(w, d) / 2, 0.28, min(w, d) * 0.3, soft=True)
+
+
+def furniture(kind=None, mat=None, soft=None, name=None, loc=(0, 0, 0), rot_z=0, width=None,
+              depth=None, height=None):
+    """A piece of furniture of its usual size (width x, depth y, height z: FURNITURE), its
+    front toward -y, standing on loc, turned by rot_z degrees. kind: table desk chair stool
+    shelf bed sofa cabinet lamp; furniture() alone: {kind: size}. width, depth, height: other
+    sizes. mat: the hard parts (None: wood), soft: cushions, mattress, shade (None: fabric).
+    One object of closed boxes, edges rounded a little. Returns it."""
+    if kind is None:
+        return dict(FURNITURE)
+    if kind not in FURNITURE:
+        import difflib
+        close = difflib.get_close_matches(str(kind), FURNITURE, 1)
+        raise ValueError("furniture: no kind {!r}{:s}; kinds: {:s}".format(
+            kind, " (" + close[0] + "?)" if close else "", " ".join(FURNITURE)))
+    import bmesh
+    w, d, h = (given if given is not None else usual for given, usual in zip(
+        (width, depth, height), FURNITURE[kind]))
+    if min(w, d, h) <= 0.1:
+        raise ValueError("furniture: width, depth and height are meters over 0.1")
+    mat = _mat(mat) if mat is not None else pbr("Wood", "#8a5a35", roughness=0.55)
+    soft = _mat(soft) if soft is not None else pbr("Fabric", "#8c96a3", roughness=1.0)
+    bm = bmesh.new()
+    _furniture_parts(bm, kind, w, d, h)
+    name = name or kind.capitalize()
+    data = bpy.data.meshes.new(name)
+    bm.to_mesh(data)
+    bm.free()
+    data.materials.append(mat)
+    data.materials.append(soft)
+    ob = _shape_object(name, data, None, loc, (0, 0, rot_z))
+    bevel(ob, width=0.004, segments=2)
+    return ob
+
+
+def _hex(color):
+    """#rrggbb of a linear color (as Blender keeps them)."""
+    def srgb(value):
+        value = min(max(value, 0.0), 1.0)
+        return value * 12.92 if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
+    return "#" + "".join("{:02x}".format(round(255 * srgb(c))) for c in color[:3])
+
+
+def from_svg(path, depth=0.05, size=1.0, mat=None, name=None, mesh=False, loc=(0, 0, 0),
+             rot=(90, 0, 0)):
+    """A logo or drawing from an SVG file: its filled shapes as one curve object, size meters
+    across its longer side, depth thick, centered on loc and standing like text() (rot, read
+    from -Y). Its colors become materials "SVG #rrggbb" unless mat gives one for all. mesh:
+    a mesh object. Returns it."""
+    import addon_utils
+    path = os.path.abspath(os.path.expanduser(str(path)))
+    if not os.path.isfile(path):
+        raise ValueError("from_svg: no file {:s}".format(path))
+    if size <= 0 or depth < 0:
+        raise ValueError("from_svg: size over 0, depth 0 or more")
+    mat = _mat(mat)
+    _object_mode()
+    if not addon_utils.check("io_curve_svg")[1]:
+        addon_utils.enable("io_curve_svg", default_set=False)
+    before = set(bpy.data.objects)
+    materials, collections = set(bpy.data.materials), set(bpy.data.collections)
+    bpy.ops.import_curve.svg(filepath=path)
+    made = [ob for ob in bpy.data.objects if ob not in before]
+    shapes = [ob for ob in made if ob.type == 'CURVE' and ob.data.splines]
+    # By name: join removes the objects it joins, reading one of them then fails.
+    made = [ob.name for ob in made]
+    new_materials = [m.name for m in bpy.data.materials if m not in materials]
+    try:
+        if not shapes:
+            raise ValueError("from_svg: no filled shapes in {:s}".format(path))
+        # One material per color, the same one when the logo comes again.
+        for ob in shapes:
+            for slot in ob.material_slots:
+                if slot.material is None:
+                    continue
+                if mat is not None:
+                    slot.material = mat
+                    continue
+                wanted = "SVG " + _hex(slot.material.diffuse_color)
+                found = bpy.data.materials.get(wanted)
+                if found is None:
+                    slot.material.name = wanted
+                else:
+                    slot.material = found
+        # Joined curves keep the materials of the first one only: each gets all of them, its
+        # splines the index of their own, before.
+        palette = list(dict.fromkeys(slot.material for ob in shapes for slot in ob.material_slots
+                                     if slot.material is not None))
+        for ob in shapes:
+            own = [slot.material for slot in ob.material_slots]
+            indices = [palette.index(own[spline.material_index])
+                       if spline.material_index < len(own) and own[spline.material_index] in
+                       palette else 0 for spline in ob.data.splines]
+            ob.data.materials.clear()
+            for material in palette:
+                ob.data.materials.append(material)
+            # After the materials: an index past the slots there are falls back to 0.
+            for spline, index in zip(ob.data.splines, indices):
+                spline.material_index = index
+            ob.data.transform(ob.matrix_world)
+            ob.matrix_world = Matrix()
+        ob = join(shapes) if len(shapes) > 1 else shapes[0]
+        made.remove(ob.name)
+        data = ob.data
+        points = [point.co for spline in data.splines for point in spline.bezier_points]
+        points += [point.co.xyz for spline in data.splines for point in spline.points]
+        low = Vector([min(p[i] for p in points) for i in range(2)])
+        high = Vector([max(p[i] for p in points) for i in range(2)])
+        middle, longest = (low + high) / 2, max(high - low)
+        if longest <= 0:
+            raise ValueError("from_svg: the shapes in {:s} have no size".format(path))
+        data.transform(Matrix.Scale(size / longest, 4) @ Matrix.Translation(
+            (-middle.x, -middle.y, 0.0)))
+        # transform scales the radius of the points too, which scales the depth.
+        for spline in data.splines:
+            for point in list(spline.bezier_points) + list(spline.points):
+                point.radius = 1.0
+        data.dimensions = '2D'
+        data.fill_mode = 'BOTH'
+        data.extrude = depth / 2
+        for collection in list(ob.users_collection):
+            collection.objects.unlink(ob)
+        bpy.context.collection.objects.link(ob)
+        _replace(name or os.path.splitext(os.path.basename(path))[0], ob)
+        ob.location = loc
+        ob.rotation_euler = _radians(rot)
+        if mesh:
+            ob = _as_mesh(ob)
+        return ob
+    finally:
+        _remove([bpy.data.objects[item] for item in made if item in bpy.data.objects])
+        bpy.data.batch_remove([bpy.data.materials[m] for m in new_materials
+                               if m in bpy.data.materials and bpy.data.materials[m].users == 0])
+        bpy.data.batch_remove([c for c in bpy.data.collections if c not in collections and
+                               not c.objects and not c.children])
+
+
+def from_heightmap(image, size=20.0, height=2.0, detail=128, mat=None, name="Heightmap",
+                   loc=(0, 0, 0)):
+    """Ground from a picture: white high, black low. A grid size meters along the longer side
+    of the picture (the other side as the picture is), detail squares along it, z 0 to height
+    by the brightness there; UVs over the picture. image: a file or a loaded image. Returns
+    it."""
+    import numpy as np
+    if not isinstance(detail, int) or not 1 <= detail <= 1024:
+        raise ValueError("from_heightmap: detail is 1 to 1024 squares, not {!r}".format(detail))
+    if size <= 0:
+        raise ValueError("from_heightmap: size is meters over 0, not {!r}".format(size))
+    loaded = None
+    if isinstance(image, bpy.types.Image):
+        picture = image
+    else:
+        path = os.path.abspath(os.path.expanduser(str(image)))
+        if not os.path.isfile(path):
+            raise ValueError("from_heightmap: no image file {:s}".format(path))
+        picture = loaded = bpy.data.images.load(path, check_existing=False)
+    try:
+        width, tall = picture.size
+        if not width or not tall:
+            raise ValueError("from_heightmap: {:s} has no pixels".format(picture.name))
+        pixels = np.empty(width * tall * 4, dtype=np.float32)
+        picture.pixels.foreach_get(pixels)
+    finally:
+        if loaded is not None:
+            bpy.data.images.remove(loaded)
+    pixels = pixels.reshape(tall, width, 4)
+    bright = pixels[:, :, 0] * 0.2126 + pixels[:, :, 1] * 0.7152 + pixels[:, :, 2] * 0.0722
+    across = (detail, max(1, round(detail * tall / width))) if width >= tall else \
+        (max(1, round(detail * width / tall)), detail)
+    span = (size, size * tall / width) if width >= tall else (size * width / tall, size)
+    us, vs = np.linspace(0.0, 1.0, across[0] + 1), np.linspace(0.0, 1.0, across[1] + 1)
+    # Bilinear between the pixels: (0, 0) the middle of the first one, (1, 1) of the last.
+    px, py = us * (width - 1), vs * (tall - 1)
+    x0, y0 = np.floor(px).astype(int), np.floor(py).astype(int)
+    x1, y1 = np.minimum(x0 + 1, width - 1), np.minimum(y0 + 1, tall - 1)
+    fx, fy = px - x0, py - y0
+    top = bright[np.ix_(y0, x0)] * (1 - fx) + bright[np.ix_(y0, x1)] * fx
+    bottom = bright[np.ix_(y1, x0)] * (1 - fx) + bright[np.ix_(y1, x1)] * fx
+    values = top * (1 - fy)[:, None] + bottom * fy[:, None]
+    count = across[0] + 1
+    verts = [(span[0] * (u - 0.5), span[1] * (v - 0.5), height * float(values[j, i]))
+             for j, v in enumerate(vs) for i, u in enumerate(us)]
+    faces = [(j * count + i, j * count + i + 1, (j + 1) * count + i + 1, (j + 1) * count + i)
+             for j in range(across[1]) for i in range(across[0])]
+    data = bpy.data.meshes.new(name)
+    data.from_pydata(verts, [], faces)
+    layer = data.uv_layers.new(name="UVMap")
+    corners = [0] * len(data.loops)
+    data.loops.foreach_get("vertex_index", corners)
+    layer.data.foreach_set("uv", [c for index in corners for c in (
+        us[index % count], vs[index // count])])
+    data.update()
+    data.shade_smooth()
     return _shape_object(name, data, mat, loc)
 
 

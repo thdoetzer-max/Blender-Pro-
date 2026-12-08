@@ -272,12 +272,12 @@ def test_terrain_rock():
 
 def test_help():
     for topic, names in (("detail", ("bevel", "subdivide", "solidify", "decimate", "remesh")),
-                         ("parts", ("room", "stairs", "terrain", "rock"))):
+                         ("parts", ("room", "stairs")), ("nature", ("terrain", "rock"))):
         code, text = cli("help", topic)
         check("help {:s}: an entry for each helper".format(topic), code == 0 and all(
             "\n  {:s}(".format(name) in text for name in names), text[:200])
     code, text = cli("help")
-    check("the core lists both topics", code == 0 and {"detail", "parts"} <= set(
+    check("the core lists the topics", code == 0 and {"detail", "parts", "nature"} <= set(
         text.rpartition("\nTopics: ")[2].split()), text.strip().split("\n")[-1])
 
 
