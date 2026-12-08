@@ -36,7 +36,6 @@ assign is yours (back: key = _aif["key"]).
   camera(loc, target, lens=35)   scene camera, looks at target; frame() moves it to fit all
   key(ob, frame, location=(0,0,2), rot_z=90, interp="LINEAR")   set values, keyframe them
   render_setup(width, height, samples=32, engine="AUTO")   AUTO: EEVEE on a GPU, else CYCLES
-`check` prints problems only: fix every E, W is a hint.
 ## session: the Blender, your code, files
   help [TOPIC|NAME ...]   the core; a topic; the entry of a helper or command
   run [FILE|-c CODE] [--timeout S] [--full] [--atomic] [--quiet]   your Python code in
@@ -286,8 +285,11 @@ Example: n = Noise(Scale=4); r = ColorRamp(n.Fac, stops=[(0.4, "#222"), (0.6, "#
       until the objects (names too) just fit; None: all but big planes; frames="all": fit
       them at every frame, for what moves
   aim(ob, target)   turn a camera, light or object to look at a point or object
-  focus(cam=None, target=None, fstop=2.8)   depth of field, sharp at target (object or
-      meters, None: the subjects); smaller fstop, more blur; fstop=None: off
+  focus(cam=None, target=None, fstop=2.8, blur=0.01)   depth of field, sharp at target
+      (object or meters, None: the subjects); smaller fstop, more blur; None: off; "auto":
+      what stands behind blurs by blur, a share of the picture's width
+  lens_for(target=None, fill=0.6, cam=None)   set the focal length at which target (None:
+      the subjects) fills that share of the picture, the camera not moved; returns it
   turntable(objects=None, turns=1, cam=None, height=0.3, lens=50)   the camera circles the
       objects over the frame range, even speed, a clean loop
   follow(ob, path, frames=None, turn=True)   ob moves along the curve path from start to end
@@ -325,6 +327,17 @@ Moves go on top of the motion the camera has and add up; one aimed at a target s
       motion (handheld camera, rumble); strength in meters, degrees for rotation_euler
   track NAME [--start N] [--end N] [--step N]   where objects are frame by frame: x y z, the
       lowest point, speed per second; motion checked by numbers
+## motion: ready-made motion of objects
+  ease(ob, style="in-out", path=None)   how every key of ob (path: those) goes to the next:
+      linear in out in-out smooth back bounce elastic constant
+  bounce(ob, height=2.0, bounces=3, frames=None, squash=0.2)   falls from height onto where
+      it is and bounces, each half as high, squashed as it lands; frames None: as fast as
+      things fall, from the start; returns the frames it lands at
+  pop(ob, frame=1, frames=8, overshoot=0.15, out=False)   grows from nothing to its size, a
+      little past it first; out: shrinks away
+  fade(ob, frame=1, frames=12, out=False)   fades in (out: away), its materials mixed with
+      transparent by its color's alpha: others with them stay; not in Workbench
+Again: replaced. They key location z, scale or color: move it sideways with key().
 ## rigging: armatures, bones, weights, poses
   rig(ob, bones, name=None, weights="AUTO")   armature for the mesh ob: bones [(name, head,
       tail), (name, head, tail, parent), ...] in world coordinates; ob bound with AUTO
@@ -5799,28 +5812,156 @@ def light_link(light, objects, mode="only", shadows=False):
     return group
 
 
-def focus(cam=None, target=None, fstop=2.8):
+def _lens_points(ob):
+    """World points (n x 3) of an evaluated object: its vertices, else the corners of its box."""
+    import numpy as np
+    if ob.type == 'MESH' and len(ob.data.vertices):
+        local = np.empty(len(ob.data.vertices) * 3, dtype=np.float64)
+        ob.data.vertices.foreach_get("co", local)
+        local = local.reshape(-1, 3)
+    else:
+        local = np.array([tuple(corner) for corner in ob.bound_box], dtype=np.float64)
+    matrix = np.array(ob.matrix_world)
+    return local @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def _lens_frame(cam, scene):
+    """(width, height) of the camera's picture: in meters for an orthographic one, else as the
+    tangent of the half angle, twice (meters per meter of depth)."""
+    corners = cam.data.view_frame(scene=scene)
+    width = max(c.x for c in corners) - min(c.x for c in corners)
+    height = max(c.y for c in corners) - min(c.y for c in corners)
+    if cam.data.type == 'ORTHO':
+        return width, height
+    depth = -corners[0].z
+    return width / depth, height / depth
+
+
+def lens_for(target=None, fill=0.6, cam=None):
+    """Set the focal length at which target (an object, names, None: the subjects frame() takes)
+    fills that share of the picture: of its height, or of its width where that is the tighter
+    side; 1 fills it, more is a close-up past the edges. The camera is not moved nor turned:
+    aim() or compose() first. An orthographic camera gets its scale. Returns the value set."""
+    import numpy as np
+    cam = _move_cam(cam)
+    if isinstance(fill, bool) or not isinstance(fill, (int, float)) or not 0 < fill <= 4:
+        raise ValueError("lens_for: fill is the share of the picture the target fills, over 0 "
+                         "and at most 4, not {!r}".format(fill))
+    data = cam.data
+    if data.type not in {'PERSP', 'ORTHO'}:
+        raise ValueError("lens_for: {:s} is panoramic, it has no lens to set".format(cam.name))
+    scene = bpy.context.scene
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if target is None:
+        objects = _subjects(scene, depsgraph)
+    else:
+        objects = [target] if isinstance(target, (str, bpy.types.Object)) else list(target)
+        objects = [_object_of(ob, "target") for ob in objects]
+    if not objects:
+        raise ValueError("lens_for: nothing to fill the picture with: add objects first")
+    points = np.concatenate([_lens_points(ob.evaluated_get(depsgraph)) for ob in objects])
+    to_camera = np.array(cam.evaluated_get(depsgraph).matrix_world.normalized().inverted())
+    local = points @ to_camera[:3, :3].T + to_camera[:3, 3]
+    width, height = _lens_frame(cam, scene)
+    if data.type == 'PERSP':
+        depth = -local[:, 2]
+        if (depth <= data.clip_start).any():
+            raise ValueError("lens_for: {:s} reaches behind the camera or around it, no lens "
+                             "frames that: move the camera back".format(
+                                 ", ".join(ob.name for ob in objects[:3])))
+        x, y = local[:, 0] / depth, local[:, 1] / depth
+    else:
+        x, y = local[:, 0], local[:, 1]
+    share = max((x.max() - x.min()) / width, (y.max() - y.min()) / height)
+    if share <= 1e-9:
+        raise ValueError("lens_for: the target has no size on the picture")
+    # Seen through a lens twice as long, all is twice as big: one step is exact.
+    if data.type == 'ORTHO':
+        data.ortho_scale = max(1e-3, data.ortho_scale * share / fill)
+        return round(data.ortho_scale, 4)
+    data.lens = max(1.0, min(5000.0, data.lens * fill / share))
+    return round(data.lens, 2)
+
+
+def _focus_depth(cam, point):
+    """How far in front of the camera a world point is, along its view: what the depth of field
+    measures."""
+    return -(cam.matrix_world.inverted() @ Vector(point)).z
+
+
+def _focus_fstop(cam, distance, near, blur):
+    """The f-stop at which what stands behind the focus distance blurs by `blur` of the
+    picture's width: the nearest object whose middle is clearly farther (a fifth) and on the
+    picture, not those in `near`; nothing behind: the far distance. A point at depth d, sharp at
+    s, blurs on the sensor to a disk f * f / N * (d - s) / (d * (s - f)) wide."""
+    scene = bpy.context.scene
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    width, height = _lens_frame(cam, scene)
+    focal = cam.data.lens / 1000.0
+    if distance <= focal * 1.01:
+        raise ValueError("focus: the focus distance {:.3g} m is inside the lens".format(distance))
+    to_camera = cam.matrix_world.inverted()
+    behind = []
+    for ob in scene.objects:
+        if ob in near or ob.hide_render or not _has_surface(ob):
+            continue
+        evaluated = ob.evaluated_get(depsgraph)
+        corners = [to_camera @ (evaluated.matrix_world @ Vector(c)) for c in evaluated.bound_box]
+        middle = sum(corners, Vector()) / 8.0
+        depth = -middle.z
+        if depth > 1.2 * distance and abs(middle.x / depth) < 0.6 * width and \
+                abs(middle.y / depth) < 0.6 * height:
+            behind.append(depth)
+    spread = 1.0 if not behind else (min(behind) - distance) / min(behind)
+    # The sensor's width is the picture's width in tangent units times the focal length.
+    fstop = focal * spread / ((distance - focal) * blur * width)
+    return max(0.1, min(128.0, float("{:.2g}".format(fstop))))
+
+
+def focus(cam=None, target=None, fstop=2.8, blur=0.01):
     """Depth of field: cam (the scene camera by default) is sharp at target, an object or a
     distance in meters, and blurs what is nearer or farther; smaller fstop, more blur.
-    fstop=None turns it off. Returns the camera."""
+    fstop=None turns it off. fstop="auto": the f-stop at which what stands behind target (the
+    nearest object clearly farther, else the far distance) blurs by blur, a share of the
+    picture's width (0.01 is soft, 0.03 strong); cam.data.dof.aperture_fstop has it.
+    Returns the camera."""
     cam = cam or bpy.context.scene.camera
+    if isinstance(cam, str):
+        cam = _object_of(cam, "camera")
     if cam is None or cam.type != 'CAMERA':
         raise RuntimeError("no camera: make one with camera(...)")
     dof = cam.data.dof
     if fstop is None:
         dof.use_dof = False
         return cam
-    dof.use_dof = True
-    dof.aperture_fstop = fstop
+    auto = isinstance(fstop, str)
+    if auto and fstop != "auto":
+        raise ValueError("focus: fstop is a number, \"auto\" or None, not {!r}".format(fstop))
+    if auto and (isinstance(blur, bool) or not isinstance(blur, (int, float)) or
+                 not 0 < blur < 1):
+        raise ValueError("focus: blur is a share of the picture's width, over 0 and under 1 "
+                         "(0.01 soft, 0.03 strong), not {!r}".format(blur))
+    if auto and cam.data.type != 'PERSP':
+        raise ValueError("focus: fstop=\"auto\" needs a perspective camera, {:s} is {:s}".format(
+            cam.name, cam.data.type))
+    near = []
     if isinstance(target, (bpy.types.Object, str)):
-        dof.focus_object = bpy.data.objects[target] if isinstance(target, str) else target
+        dof.focus_object = _object_of(target, "target") if isinstance(target, str) else target
+        near = [dof.focus_object]
+        bpy.context.view_layer.update()
+        distance = _focus_depth(cam, dof.focus_object.matrix_world.translation)
     else:
         dof.focus_object = None
         if target is None:
             center, _radius = _cam_bounds(None)
             target = (center - cam.matrix_world.translation).length
+            near = _subjects(bpy.context.scene, bpy.context.evaluated_depsgraph_get())
         dof.focus_distance = float(target)
+        distance = float(target)
+    dof.use_dof = True
+    dof.aperture_fstop = _focus_fstop(cam, distance, near, blur) if auto else fstop
     return cam
+
 
 
 def turntable(objects=None, turns=1, cam=None, height=0.3, lens=50):
@@ -6321,6 +6462,230 @@ def keys(ob, path=None):
     frames = {round(point.co.x, 3) for curve in fcurves(ob, path)
               for point in curve.keyframe_points}
     return sorted(int(f) if f == int(f) else f for f in frames)
+
+
+# -----------------------------------------------------------------------------
+# Wave 32, motion: easing presets, a ball that bounces, a pop in and a fade. By hand each is
+# a dozen keys with interpolation and easing set on each, and a fade a shader to rewire.
+
+# ease(): the styles, as Blender's interpolation and easing from a key to the next.
+_EASE_STYLES = {"linear": ('LINEAR', 'AUTO'), "constant": ('CONSTANT', 'AUTO'),
+                "smooth": ('BEZIER', 'AUTO'), "in": ('CUBIC', 'EASE_IN'),
+                "out": ('CUBIC', 'EASE_OUT'), "in-out": ('CUBIC', 'EASE_IN_OUT'),
+                "back": ('BACK', 'EASE_OUT'), "bounce": ('BOUNCE', 'EASE_OUT'),
+                "elastic": ('ELASTIC', 'EASE_OUT')}
+
+
+def ease(ob, style="in-out", path=None):
+    """How every key of ob (path: only those, "location", "data.energy" ...) goes on to the
+    next: linear; in (starts slow), out (ends slow), in-out; smooth (through the keys without
+    stopping); back (a little past the mark and back), bounce, elastic; constant (jumps).
+    Returns the curves."""
+    ob = _object_of(ob)
+    if style not in _EASE_STYLES:
+        raise ValueError("ease: style is {:s}, not {!r}".format(" ".join(_EASE_STYLES), style))
+    curves = _anim_curves(ob, path)
+    kind, easing = _EASE_STYLES[style]
+    for curve in curves:
+        for point in curve.keyframe_points:
+            point.interpolation = kind
+            point.easing = easing
+            if kind == 'BEZIER':
+                point.handle_left_type = point.handle_right_type = 'AUTO_CLAMPED'
+        curve.update()
+    return curves
+
+
+def _unkey(ob, path, first, last, index=None):
+    """Remove the keys of ob's path (one index of it) from frame first to last."""
+    for curve in fcurves(ob, path):
+        if index is not None and curve.array_index != index:
+            continue
+        for point in reversed(list(curve.keyframe_points)):
+            if first - 0.01 <= point.co.x <= last + 0.01:
+                curve.keyframe_points.remove(point)
+
+
+def _key_set(ob, path, frame, value, kind, easing='AUTO', index=None):
+    """Set ob's path (one index of it) to value and key it at frame, with that interpolation to
+    the next key."""
+    if index is None:
+        setattr(ob, path, value)
+    else:
+        getattr(ob, path)[index] = value
+    ob.keyframe_insert(path, index=-1 if index is None else index, frame=frame)
+    for curve in fcurves(ob, path):
+        if index is not None and curve.array_index != index:
+            continue
+        for point in curve.keyframe_points:
+            if abs(point.co.x - frame) < 0.01:
+                point.interpolation = kind
+                point.easing = easing
+                if kind == 'BEZIER':
+                    point.handle_left_type = point.handle_right_type = 'AUTO_CLAMPED'
+
+
+def _rest_of(ob, name, now):
+    """What ob was before a helper of this wave keyed it, kept in ob[name]; now the first time."""
+    if name in ob and fcurves(ob, "scale" if name == "aif_size" else None):
+        return tuple(ob[name])
+    ob[name] = tuple(now)
+    return tuple(now)
+
+
+def bounce(ob, height=2.0, bounces=3, frames=None, squash=0.2):
+    """ob falls from height meters above where it is (its first time) onto that place and
+    bounces, each bounce half as high, squashed by squash (a share of its height) where it
+    lands. frames None: from the scene's start, as fast as things fall; (start, end): the fall
+    and the bounces fit in. Keys location z and scale; again: replaced; move it sideways
+    yourself. Returns the frames it lands at, the last where it rests."""
+    ob = _object_of(ob)
+    if isinstance(height, bool) or not isinstance(height, (int, float)) or height <= 0:
+        raise ValueError("bounce: height is in meters, over 0, not {!r}".format(height))
+    if not isinstance(bounces, int) or isinstance(bounces, bool) or not 0 <= bounces <= 20:
+        raise ValueError("bounce: bounces is a whole number, 0 to 20, not {!r}".format(bounces))
+    if not 0 <= squash < 0.9:
+        raise ValueError("bounce: squash is a share of the height, 0 to 0.9, not {!r}".format(
+            squash))
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    rest = _rest_of(ob, "aif_bounce", (ob.location.z, *ob.scale))
+    ground, size = rest[0], Vector(rest[1:])
+    # How far its origin is above its lowest point: squashed, it must still touch the ground.
+    bpy.context.view_layer.update()
+    corners = [ob.matrix_world @ Vector(corner) for corner in ob.bound_box]
+    lift = max(0.0, ob.matrix_world.translation.z - min(c.z for c in corners)) * \
+        (size.z / ob.scale.z if ob.scale.z else 1.0)
+    # The times of falling and of each bounce, as with gravity: t = sqrt(2 h / g).
+    tops = [height * 0.5 ** k for k in range(bounces + 1)]
+    times = [math.sqrt(2.0 * tops[0] / 9.81)]
+    for top in tops[1:]:
+        times += [math.sqrt(2.0 * top / 9.81)] * 2
+    if frames is None:
+        start, scale = scene.frame_start, fps
+    else:
+        start, end = _move_frames(frames)
+        scale = (end - start) / sum(times)
+    events, t = [start], 0.0
+    for span in times:
+        t += span
+        events.append(start + round(t * scale))
+    # Bounces too short to see (under a frame up or down) are left out: it rests there.
+    for i in range(1, len(events)):
+        if events[i] <= events[i - 1]:
+            if i == 1:
+                raise ValueError("bounce: the fall is shorter than a frame: more height or "
+                                 "more frames")
+            # A landing too soon: it rests at the one before; a top too soon: at its landing.
+            events = events[:i - 1 if i % 2 else i]
+            break
+    landings = events[1::2]
+    last = events[-1] + 3
+    # Keys of an earlier run go, from its first to its last.
+    before = tuple(ob.get("aif_bounce_frames", (start, last)))
+    _unkey(ob, "location", min(start, before[0]), max(last, before[1]), index=2)
+    _unkey(ob, "scale", min(start, before[0]), max(last, before[1]))
+    ob["aif_bounce_frames"] = (start, last)
+    for i, frame in enumerate(events):
+        if i % 2 == 0:
+            # A top: from here it falls faster and faster.
+            _key_set(ob, "location", frame, ground + tops[i // 2], 'QUAD', 'EASE_IN', index=2)
+            _key_set(ob, "scale", frame, size, 'LINEAR')
+            continue
+        # A landing: squashed as hard as it hits, then up, slower and slower.
+        hit = squash * math.sqrt(tops[i // 2] / tops[0])
+        gap = min(frame - events[i - 1], events[i + 1] - frame if i + 1 < len(events) else 9)
+        if hit < 0.01 or gap < 4:
+            hit = 0.0
+        _key_set(ob, "location", frame, ground - lift * hit, 'QUAD', 'EASE_OUT', index=2)
+        if hit:
+            wide = 1.0 / math.sqrt(1.0 - hit)
+            if frame - 1 > events[i - 1]:
+                _key_set(ob, "scale", frame - 1, size, 'LINEAR')
+            _key_set(ob, "scale", frame, Vector((size.x * wide, size.y * wide,
+                                                 size.z * (1.0 - hit))), 'LINEAR')
+            _key_set(ob, "scale", frame + 2, size, 'LINEAR')
+            if i == len(events) - 1:
+                _key_set(ob, "location", frame + 2, ground, 'LINEAR', index=2)
+    ob.location.z, ob.scale = ground, size
+    scene.frame_set(scene.frame_current)
+    return landings
+
+
+def pop(ob, frame=1, frames=8, overshoot=0.15, out=False):
+    """ob grows from nothing to its size (its first time) from frame on, over frames, a little
+    past it first (overshoot, a share); out=True: it swells a little and shrinks away to
+    nothing. Keys scale; again at that frame: replaced. Returns ob."""
+    ob = _object_of(ob)
+    if not isinstance(frames, int) or isinstance(frames, bool) or frames < 2:
+        raise ValueError("pop: frames is a whole number, 2 or more, not {!r}".format(frames))
+    if not 0 <= overshoot <= 1:
+        raise ValueError("pop: overshoot is a share of the size, 0 to 1, not {!r}".format(
+            overshoot))
+    size = Vector(_rest_of(ob, "aif_size", ob.scale))
+    if min(abs(v) for v in size) < 1e-6:
+        raise ValueError("pop: {:s} has no size, scale it first".format(ob.name))
+    # Not 0: a matrix without an inverse breaks what measures the object.
+    gone = size * 1e-3
+    _unkey(ob, "scale", frame, frame + frames)
+    over = size * (1.0 + overshoot)
+    if out:
+        steps = [(frame, size), (frame + round(0.4 * frames), over), (frame + frames, gone)]
+    else:
+        steps = [(frame, gone), (frame + round(0.6 * frames), over), (frame + frames, size)]
+    if not overshoot:
+        steps = [steps[0], steps[2]]
+    for number, value in steps:
+        _key_set(ob, "scale", number, value, 'BEZIER')
+    bpy.context.scene.frame_set(bpy.context.scene.frame_current)
+    return ob
+
+
+def _fade_material(mat):
+    """Put a mix with transparent, by the alpha of the object's color, before every Material
+    Output of mat; once."""
+    tree = mat.node_tree
+    if tree is None:
+        raise ValueError("fade: the material {:s} has no nodes".format(mat.name))
+    for output in [node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL']:
+        surface = output.inputs["Surface"]
+        if not surface.is_linked or surface.links[0].from_node.name.startswith("aif_fade"):
+            continue
+        source = surface.links[0].from_socket
+        info = tree.nodes.new("ShaderNodeObjectInfo")
+        clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+        mix = tree.nodes.new("ShaderNodeMixShader")
+        mix.name = "aif_fade"
+        x, y = output.location
+        info.location, clear.location, mix.location = (x - 400, y + 150), (x - 400, y), (x - 200, y)
+        tree.links.new(info.outputs["Alpha"], mix.inputs[0])
+        tree.links.new(clear.outputs[0], mix.inputs[1])
+        tree.links.new(source, mix.inputs[2])
+        tree.links.new(mix.outputs[0], surface)
+    # EEVEE: its shadow fades too.
+    if hasattr(mat, "use_transparent_shadow"):
+        mat.use_transparent_shadow = True
+
+
+def fade(ob, frame=1, frames=12, out=False):
+    """ob fades in from frame on, over frames (out=True: away): its materials mix to transparent
+    by the alpha of its object color (ob.color), keyed, so other objects with the same
+    materials stay as they are. EEVEE and Cycles; Workbench (look --fast) shows it whole.
+    Returns ob."""
+    ob = _object_of(ob)
+    if not isinstance(frames, int) or isinstance(frames, bool) or frames < 1:
+        raise ValueError("fade: frames is a whole number, 1 or more, not {!r}".format(frames))
+    materials = {slot.material for slot in ob.material_slots if slot.material}
+    if not materials:
+        raise ValueError("fade: {:s} has no material to fade, give it one first".format(ob.name))
+    for mat in materials:
+        _fade_material(mat)
+    _unkey(ob, "color", frame, frame + frames, index=3)
+    ends = (1.0, 0.0) if out else (0.0, 1.0)
+    _key_set(ob, "color", frame, ends[0], 'LINEAR', index=3)
+    _key_set(ob, "color", frame + frames, ends[1], 'LINEAR', index=3)
+    bpy.context.scene.frame_set(bpy.context.scene.frame_current)
+    return ob
 
 
 # -----------------------------------------------------------------------------

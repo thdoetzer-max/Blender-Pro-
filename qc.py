@@ -1029,6 +1029,289 @@ def _qc31_no_shadow(scene, standing):
     return found
 
 
+
+# Shots: under half a second on screen is a flash; two cameras less than 30 degrees apart
+# around the subject, the subject about as big, make a jump cut.
+_SHOT_MIN = 0.5
+_JUMP = (30.0, 1.25)
+# The horizon: a tilt under half a degree is not seen, one over 10 is a Dutch angle on purpose.
+_TILT = (0.5, 10.0)
+# A moving camera is checked on every 2nd frame, at most this many frames.
+_THROUGH_FRAMES = 120
+
+
+def _qc32_shots(scene):
+    """(camera, first frame, last frame) of each shot in the frame range: markers bound to
+    cameras cut (cut() of kit.py), before the first marker its camera is used."""
+    marks = sorted(((m.frame, m.camera) for m in scene.timeline_markers if m.camera),
+                   key=lambda mark: mark[0])
+    if not marks:
+        return [(scene.camera, scene.frame_start, scene.frame_end)] if scene.camera else []
+    start, end = scene.frame_start, scene.frame_end
+    earlier = [cam for frame, cam in marks if frame <= start]
+    shots = [[start, earlier[-1] if earlier else marks[0][1]]]
+    for frame, cam in marks:
+        if start < frame <= end and cam != shots[-1][1]:
+            shots.append([frame, cam])
+    return [(cam, first, shots[i + 1][0] - 1 if i + 1 < len(shots) else end)
+            for i, (first, cam) in enumerate(shots)]
+
+
+def _qc32_roll(matrix):
+    """How far the horizon tilts on the picture of a camera at this matrix, in degrees; 0 for
+    one that looks nearly straight down or up, which shows no horizon."""
+    axes = matrix.to_3x3()
+    right, up, back = axes.col[0], axes.col[1], axes.col[2]
+    if abs(back.normalized().z) > 0.95:
+        return 0.0
+    return math.degrees(math.atan2(right.z, up.z))
+
+
+def _qc32_noisy(cam):
+    """True when a NOISE modifier shakes the camera's rotation (handheld()): its tilt sways."""
+    return any(mod.type == 'NOISE' for curve in _fcurves(cam)  # noqa: F821, from kit.py
+               if curve.data_path.startswith("rotation") for mod in curve.modifiers)
+
+
+def _qc32_width(scene, cam, matrix, center):
+    """How wide the picture of the camera at this matrix is where the point center is: meters."""
+    corners = cam.data.view_frame(scene=scene)
+    width = max(c.x for c in corners) - min(c.x for c in corners)
+    if cam.data.type == 'ORTHO':
+        return width
+    depth = -(matrix.inverted() @ center).z
+    return width / -corners[0].z * depth if depth > 0 else None
+
+
+def _qc32_jump(scene, before, after):
+    """(camera before, camera after, frame, degrees) when the cut from shot `before` to shot
+    `after` is a jump cut: the subject seen from nearly the same side at about the same size."""
+    cam_a, _first, last = before
+    cam_b, first, _last = after
+    if cam_a.data.type != cam_b.data.type or cam_a.data.type not in {'PERSP', 'ORTHO'}:
+        return None
+    scene.frame_set(last)
+    a = cam_a.matrix_world.copy()
+    scene.frame_set(first)
+    b = cam_b.matrix_world.copy()
+    try:
+        center, _radius = _cam_bounds(None)  # noqa: F821, from kit.py
+    except ValueError:
+        return None
+    to_a, to_b = a.translation - center, b.translation - center
+    if to_a.length < 1e-6 or to_b.length < 1e-6:
+        return None
+    angle = math.degrees(to_a.angle(to_b))
+    width_a, width_b = _qc32_width(scene, cam_a, a, center), _qc32_width(scene, cam_b, b, center)
+    if not width_a or not width_b:
+        return None
+    if angle < _JUMP[0] and max(width_a, width_b) / min(width_a, width_b) < _JUMP[1]:
+        return cam_a.name, cam_b.name, first, angle
+    return None
+
+
+def _qc32_closed(ob):
+    """True when every edge of the mesh borders two faces or more: it has an inside."""
+    import numpy as np
+    mesh = ob.data
+    if not len(mesh.edges) or not len(mesh.polygons):
+        return False
+    edges = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("edge_index", edges)
+    return bool((np.bincount(edges, minlength=len(mesh.edges)) >= 2).all())
+
+
+def _qc32_through_at(cam, meshes, depsgraph, closed, rooms):
+    """Names of the meshes the camera is inside of (closed ones, not rooms) or nearer to than
+    its clip_start, now."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    eye = cam.evaluated_get(depsgraph).matrix_world.translation
+    clip = cam.data.clip_start
+    hits = []
+    for ob in meshes:
+        evaluated = ob.evaluated_get(depsgraph)
+        corners = [evaluated.matrix_world @ Vector(c) for c in evaluated.bound_box]
+        if any(eye[i] < min(c[i] for c in corners) - clip or eye[i] > max(c[i] for c in corners)
+               + clip for i in range(3)):
+            continue
+        if len(evaluated.data.polygons) > _FACES_MAX:
+            continue
+        tree = BVHTree.FromObject(evaluated, depsgraph)
+        to_local = evaluated.matrix_world.inverted_safe()
+        nearest = tree.find_nearest(to_local @ eye)
+        if nearest[0] is not None and (evaluated.matrix_world @ nearest[0] - eye).length < clip:
+            hits.append(ob.name)
+            continue
+        if ob.name not in rooms:
+            if ob.name not in closed:
+                closed[ob.name] = _qc32_closed(evaluated)
+            if closed[ob.name] and _qc15_inside(eye, evaluated, depsgraph):
+                hits.append(ob.name)
+    return hits
+
+
+def _qc32_title_safe(scene, objects, frames):
+    """Names of the texts that reach outside the title-safe area in every checked frame that
+    shows them (at least half of them on the picture)."""
+    texts = [ob for ob in objects if ob.type == 'FONT']
+    if not texts:
+        return []
+    margin_x, margin_y = scene.safe_areas.title[0] / 2, scene.safe_areas.title[1] / 2
+    shown, unsafe = {}, {}
+    for frame in frames:
+        scene.frame_set(frame)
+        if scene.camera is None:
+            continue
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        camera = scene.camera.evaluated_get(depsgraph)
+        for ob in texts:
+            box = _qc32_span(scene, camera, _world_points(ob.evaluated_get(depsgraph)))
+            if box is None:
+                continue
+            left, right, bottom, top = box
+            area = (right - left) * (top - bottom)
+            seen = max(0.0, min(right, 1.0) - max(left, 0.0)) * \
+                max(0.0, min(top, 1.0) - max(bottom, 0.0))
+            if area <= 0 or seen < 0.5 * area:
+                continue
+            shown[ob.name] = shown.get(ob.name, 0) + 1
+            if left < margin_x or right > 1 - margin_x or bottom < margin_y or \
+                    top > 1 - margin_y:
+                unsafe[ob.name] = unsafe.get(ob.name, 0) + 1
+    return sorted(name for name, count in shown.items() if unsafe.get(name) == count)
+
+
+def _qc32_span(scene, camera, points):
+    """(left, right, bottom, top) of the box around the points (world) on the picture of the
+    camera, in picture widths and heights, not cut to the picture; None when a point is behind
+    the camera."""
+    import numpy as np
+    data = camera.data
+    if data.type not in {'PERSP', 'ORTHO'}:
+        return None
+    to_camera = np.array(camera.matrix_world.normalized().inverted())
+    points = points @ to_camera[:3, :3].T + to_camera[:3, 3]
+    frame = data.view_frame(scene=scene)
+    left, right = min(v.x for v in frame), max(v.x for v in frame)
+    bottom, top = min(v.y for v in frame), max(v.y for v in frame)
+    x, y = points[:, 0], points[:, 1]
+    if data.type == 'PERSP':
+        if (points[:, 2] > -data.clip_start).any():
+            return None
+        x, y = x * -frame[0].z / -points[:, 2], y * -frame[0].z / -points[:, 2]
+    return ((x.min() - left) / (right - left), (x.max() - left) / (right - left),
+            (y.min() - bottom) / (top - bottom), (y.max() - bottom) / (top - bottom))
+
+
+def _qc32_rooms(meshes, objects):
+    """Names of the meshes that hold another object whole, inside their box: rooms, where the
+    camera belongs inside."""
+    from mathutils import Vector
+    rooms = set()
+    for ob in meshes:
+        to_local = ob.matrix_world.inverted_safe()
+        low = [min(c[i] for c in ob.bound_box) for i in range(3)]
+        high = [max(c[i] for c in ob.bound_box) for i in range(3)]
+        margin = [1e-3 * max(1e-6, high[i] - low[i]) for i in range(3)]
+        for other in objects:
+            if other is ob:
+                continue
+            corners = [to_local @ (other.matrix_world @ Vector(c)) for c in other.bound_box]
+            if all(low[i] + margin[i] < c[i] < high[i] - margin[i]
+                   for c in corners for i in range(3)):
+                rooms.add(ob.name)
+                break
+    return rooms
+
+
+def _qc32_spans(frames, step):
+    """[40, 42, 44, 60] checked every 2nd frame -> "40-44, 60"."""
+    parts, first, previous = [], None, None
+    for frame in sorted(frames) + [None]:
+        if first is None:
+            first = previous = frame
+        elif frame is not None and frame - previous <= step:
+            previous = frame
+        else:
+            parts.append(str(first) if first == previous else "{:d}-{:d}".format(first, previous))
+            first = previous = frame
+    return ", ".join(parts[:4]) + (" ..." if len(parts) > 4 else "")
+
+
+def _qc32_camera(scene, objects, inside, checked):
+    """What the shots and their cameras do wrong: W short-shot, cut-jump, tilted,
+    camera-through, title-safe."""
+    found = []
+    shots = _qc32_shots(scene)
+    if not shots:
+        return found
+    fps = scene.render.fps / scene.render.fps_base
+    now = scene.frame_current
+    jumps, rolls, through, step = [], {}, {}, 2
+    try:
+        # Only between two cuts: a film may start or end on a short shot of a title.
+        short = ["{:s} {:d}-{:d}".format(cam.name, first, last)
+                 for cam, first, last in shots[1:-1] if last - first + 1 < _SHOT_MIN * fps]
+        if short:
+            found.append(["W", "short-shot", "on screen under half a second between cuts, a "
+                          "flash: " + _names(short) + "; cut() later or leave it out"])
+        meshes = [ob for ob in objects if ob.type == 'MESH']
+        rooms = _qc32_rooms(meshes, objects)
+        closed = {}
+        total = sum(last - first + 1 for _cam, first, last in shots)
+        step = max(2, math.ceil(total / _THROUGH_FRAMES))
+        for index, (cam, first, last) in enumerate(shots):
+            eyes = []
+            for frame in sorted({first, (first + last) // 2, last}):
+                scene.frame_set(frame)
+                eyes.append(cam.matrix_world.translation.copy())
+                rolls.setdefault(cam.name, []).append(_qc32_roll(cam.matrix_world))
+            if max((eye - eyes[0]).length for eye in eyes) > 1e-4:
+                for frame in range(first, last + 1, step):
+                    scene.frame_set(frame)
+                    for name in _qc32_through_at(cam, meshes, bpy.context.evaluated_depsgraph_get(),
+                                                 closed, rooms):
+                        through.setdefault(name, []).append(frame)
+            if index:
+                jump = _qc32_jump(scene, shots[index - 1], shots[index])
+                if jump:
+                    jumps.append(jump)
+        unsafe = _qc32_title_safe(scene, objects, checked)
+    finally:
+        scene.frame_set(now)
+    if jumps:
+        found.append(["W", "cut-jump", "a cut between cameras that see the subject from nearly "
+                      "the same side at the same size, a jump: " + _names(
+                          "{:s} to {:s} at {:d} ({:.0f}° apart)".format(*jump)
+                          for jump in jumps) + "; move one 30° or more around, or change the "
+                      "size of the shot"])
+    cameras = {cam.name: cam for cam, _first, _last in shots}
+    tilted = ["{:s} {:+.1f}°".format(name, sum(values) / len(values))
+              for name, values in sorted(rolls.items())
+              if not _qc32_noisy(cameras[name]) and
+              all(_TILT[0] <= abs(v) <= _TILT[1] for v in values) and
+              len({v > 0 for v in values}) == 1 and max(values) - min(values) < 1.0]
+    if tilted:
+        found.append(["W", "tilted", "the horizon tilts a little, it looks like a mistake: " +
+                      _names(tilted) + "; level it with aim(cam, target), or tilt it over "
+                      "10° on purpose"])
+    through = {name: frames for name, frames in through.items() if name not in inside}
+    if through:
+        found.append(["W", "camera-through", "the moving camera goes through an object (inside "
+                      "it or nearer than its clip_start): " + _names(
+                          "{:s} ({:s})".format(name, _qc32_spans(frames, step))
+                          for name, frames in sorted(through.items())) +
+                      "; move the camera's path"])
+    if unsafe:
+        found.append(["W", "title-safe", "text reaches outside the title-safe area, {:g} % in "
+                      "from left and right, {:g} % from top and bottom (scene.safe_areas.title): "
+                      "{:s}; move it in or make it smaller".format(
+                          round(50 * scene.safe_areas.title[0], 1),
+                          round(50 * scene.safe_areas.title[1], 1), _names(unsafe))])
+    return found
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -1121,6 +1404,9 @@ def qc_scene():
     if inside:
         found.append(["W", "camera-inside", "the camera is inside, the view is blocked: " +
                       _names(inside)])
+    if scene.camera is not None:
+        found += _qc32_camera(scene, objects, inside, sorted({
+            scene.frame_start, (scene.frame_start + scene.frame_end) // 2, scene.frame_end}))
     tiny = seen - sized
     if tiny:
         found.append(["W", "zero-size", "zero size in every checked frame, invisible: " +
