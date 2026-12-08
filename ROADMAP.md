@@ -19,6 +19,7 @@ Wave 22 measured with real agents (`tests/agent_bench.py`, Claude Code `claude -
 what they delivered): Haiku 10 of 10 runs of five briefs (median 19k fresh tokens, 0.09 USD
 all), Sonnet 8 of 8 briefs, three of them without a recipe (median 15k fresh, 1.00 USD all).
 Still open: items 136 to 210 of the list of ideas (11 to 18 are wave 24, 19 to 28 wave 25, 29 to 35 wave 26, 36 to 45 wave 27, 46 to 55 wave 28, 56 to 65 wave 29, 66 to 75 wave 30, 76 to 85 wave 31, 86 to 95 wave 32, 96 to 105 wave 33, 106 to 115 wave 34, 116 to 125 wave 35, 126 to 135 wave 36: script to scene came in after a look at how people hand Claude a script: shot lists and acceptance criteria).
+All 210 ideas by number, with their wave and state: [IDEAS.md](IDEAS.md).
 
 | Wave | Area | Items (each with a failing-without check) | Files |
 |---|---|---|---|

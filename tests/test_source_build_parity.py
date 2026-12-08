@@ -26,6 +26,8 @@ SERVER = "server.py"
 BL_AI = "source-build/blender/scripts/modules/bl_ai/"
 
 SAME = {
+    "listen_backlog": "the listen backlog is socket.SOMAXCONN",
+    "bom": "a byte order mark before the request is stripped",
     "ping": "both answer a ping",
     "request_max": "the largest request in bytes (16 MiB)",
     "too_large_text": 'a larger one is refused with "The request is too large"',
@@ -78,11 +80,7 @@ DIFFERENT = {
         "bl_ai serves one connection at a time, later ones wait in the listen backlog."),
 }
 
-PENDING = {
-    "listen_backlog": (
-        ["8", "socket.SOMAXCONN"], "PR 13 (fuzz test) sets server.py to socket.SOMAXCONN"),
-    "bom": ([False, True], "PR 13 (fuzz test) strips a byte order mark in server.py"),
-}
+PENDING = {}
 
 
 def parse(path):

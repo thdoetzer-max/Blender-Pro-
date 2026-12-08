@@ -62,6 +62,8 @@ Environment variables:
 
 - ``BLENDER_AI_FIRST_DIR``: directory for the session files (``~/.blender-ai-first``).
 - ``BLENDER_AI_FIRST_PORT``: port of the channel (9977, any free port if it is in use).
+- ``BLENDER_AI_FIRST_TIMER=thread``: for tests, behave like Blender 4.x on Windows: the channel's
+  threads sleep while a step runs and the thread of `_Timer` stops it, not SIGALRM.
 """
 
 import atexit as _atexit
@@ -93,6 +95,9 @@ import bpy  # noqa: E402
 
 PORT_DEFAULT = 9977
 REQUEST_SIZE_MAX = 16 * 1024 * 1024
+# Bytes from which glibc maps memory of its own for a block, given back when it is freed
+# (`_memory_return`).
+MMAP_FROM = 4 * 1024 * 1024
 # Characters of JSON. A longer result would flood the context of the agent, it is left out.
 RESULT_SIZE_MAX = 100000
 # The file name of the agent's code in tracebacks and warnings, client.py looks for it.
@@ -118,6 +123,10 @@ CONNECTION_THREADS = 4
 # Connections open at once. One more is answered "Too many connections" and closed: a program
 # that opens them without end does not take Blender's memory and threads.
 CONNECTION_MAX = 32
+# Connections past CONNECTION_MAX that wait for their refusal (`_refuse`); more are closed at once.
+REFUSE_QUEUE = 64
+# Seconds a refused connection may take to send its request before it is closed.
+REFUSE_WAIT = 2.0
 # Seconds before the answer to a wrong token: guessing it costs time (a token has 256 bits).
 WRONG_TOKEN_DELAY = 0.25
 # Wrong tokens within a minute that Blender's output tells of, once a minute.
@@ -184,8 +193,9 @@ class _State:
         self.started = time.monotonic()
         self.token = ""
         # When requests with a wrong token came, by time.monotonic(), of the last minute; and
-        # when Blender's output last told of them.
-        self.wrong = [[], 0.0]
+        # when Blender's output last told of them. Never yet: not 0.0, time.monotonic() counts
+        # from the start of the machine, less than a minute on a fresh CI runner.
+        self.wrong = [[], float("-inf")]
 
 
 _state = None
@@ -312,11 +322,15 @@ def _memory_note():
 
 
 # What start --sandbox stops in the agent's code (audit events, PEP 578): other programs, the
-# network, signals to other processes; and every event of ctypes, which could undo all of it.
+# network (names too), signals; and every event of ctypes, which could undo all of it. The
+# names of _posixsubprocess and _signal have no event of their own: _sandbox gives them one.
 SANDBOX_EVENTS = frozenset((
     "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
     "os.forkpty", "os.startfile", "os.kill", "os.killpg", "socket.connect", "socket.bind",
-    "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "urllib.Request",
+    "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
+    "socket.gethostbyaddr", "socket.getnameinfo", "urllib.Request", "_winapi.CreateProcess",
+    "_posixsubprocess.fork_exec", "signal.pthread_kill", "signal.signal", "signal.alarm",
+    "signal.setitimer", "signal.siginterrupt", "signal.raise_signal",
 ))
 
 
@@ -329,31 +343,117 @@ def _sandbox_on():
 def _sandbox():
     """
     start --sandbox: an audit hook that refuses SANDBOX_EVENTS to the agent's code. Code is the
-    agent's when a frame of CODE_NAME (or a function it defined, called later by a timer or a
-    handler) is on the stack below the event, with no frame of this file in between: so the
-    channel itself, its time limit (ctypes) and its memory reading stay as they are. A hook
+    agent's when a frame of CODE_NAME, or of code the agent's code compiled (exec, compile,
+    bpy.utils.execfile, an import of its own file; not a file of Python or Blender), is on the
+    stack below the event with no frame of this file in between, or when it runs in a thread
+    the agent started: so a handler or thread of the agent is refused later too, the channel
+    itself, its time limit (ctypes, signals) and its memory reading stay as they are. A hook
     cannot be removed again. A guard against code that should not do so, no security boundary:
-    the channel runs any code of whoever has the token.
+    the channel runs any code of whoever has the token, and ctypes objects loaded before (no
+    event) can still write any memory.
     """
+    import os
     import sys
+    import threading
+    import weakref
+
+    import bpy
 
     own = _sandbox.__code__.co_filename
+    agent_files = {CODE_NAME}
+    agent_threads = weakref.WeakSet()
+    wrappers = set()
+    roots = [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix]
+    for kind in ("LOCAL", "SYSTEM"):
+        try:
+            roots.append(bpy.utils.resource_path(kind))
+        except Exception:
+            pass
+    roots = tuple(os.path.join(os.path.normcase(os.path.abspath(root)), "")
+                  for root in roots if root)
 
-    def hook(event, _args):
-        if event not in SANDBOX_EVENTS and not event.startswith("ctypes."):
-            return
-        frame = sys._getframe(1)
+    def python_or_blender(name):
+        return os.path.isabs(name) and os.path.normcase(os.path.abspath(name)).startswith(roots)
+
+    def agents(frame):
+        """True: the agent's code is below, False: this file is first, None: neither."""
         while frame is not None:
             name = frame.f_code.co_filename
-            if name == own:
-                return
-            if name == CODE_NAME:
-                raise PermissionError(
-                    "{:s}: not in this Blender, it runs in a sandbox (start --sandbox): no "
-                    "other programs, network or ctypes".format(event))
+            if name == own and frame.f_code not in wrappers:
+                return False
+            if name in agent_files:
+                return True
             frame = frame.f_back
+        return None
+
+    def refuse(event):
+        raise PermissionError(
+            "{:s}: not in this Blender, it runs in a sandbox (start --sandbox): no other "
+            "programs, network, signals or ctypes".format(event))
+
+    def hook(event, args):
+        if event in ("compile", "exec", "code.__new__", "_thread.start_new_thread",
+                     "_thread.start_joinable_thread"):
+            if not agents(sys._getframe(1)):
+                return
+            if event.startswith("_thread."):
+                thread = getattr(args[0], "__self__", None)
+                if not isinstance(thread, threading.Thread):
+                    refuse(event)
+                agent_threads.add(thread)
+                return
+            name = getattr(args[0], "co_filename", None) if event == "exec" else args[1]
+            if name == own:
+                refuse(event + " under the name of the channel")
+            if isinstance(name, str) and not python_or_blender(name):
+                agent_files.add(name)
+            return
+        if event not in SANDBOX_EVENTS and not event.startswith("ctypes."):
+            return
+        try:
+            frame = sys._getframe(1)
+        except ValueError:
+            # Called from C with no Python below: a builtin the agent handed to a callback.
+            refuse(event)
+        found = agents(frame)
+        if found or (found is None and threading.current_thread() in agent_threads):
+            refuse(event)
+
+    def audited(module, name, event):
+        original = getattr(module, name, None)
+        if original is None:
+            return
+
+        def wrapper(*args, **kwargs):
+            sys.audit(event, *args)
+            return original(*args, **kwargs)
+
+        wrapper.__name__ = wrapper.__qualname__ = name
+        wrapper.__doc__ = original.__doc__
+        wrappers.add(wrapper.__code__)
+        setattr(module, name, wrapper)
+        return original, wrapper
 
     sys.addaudithook(hook)
+    import signal
+    import _signal
+    for name in ("signal", "alarm", "setitimer", "siginterrupt", "raise_signal"):
+        done = audited(_signal, name, "signal." + name)
+        if done and getattr(signal, name, None) is done[0]:
+            setattr(signal, name, done[1])
+    if os.name != "nt":
+        import subprocess
+        import _posixsubprocess
+        done = audited(_posixsubprocess, "fork_exec", "_posixsubprocess.fork_exec")
+        if done and getattr(subprocess, "_fork_exec", None) is done[0]:
+            subprocess._fork_exec = done[1]
+    if sys.version_info < (3, 12):
+        # Python 3.11 (Blender 4.x) has no event for a new thread.
+        import _thread
+        for name in ("start_new_thread", "start_new"):
+            done = audited(_thread, name, "_thread.start_new_thread")
+            if done and getattr(threading, "_start_new_thread", None) is done[0]:
+                threading._start_new_thread = done[1]
 
 
 def _status():
@@ -439,9 +539,11 @@ class _Watchdog:
         self.due = None
         if 0.0 < seconds < threading.TIMEOUT_MAX:
             self.due = time.monotonic() + seconds
-            if _quiet and hasattr(signal, "setitimer"):
+            if _alarm:
                 # The tick of `_tick` comes when the time is up, if that is before the next one.
                 signal.setitimer(signal.ITIMER_REAL, min(TICK, seconds), TICK)
+            elif _timer is not None:
+                _timer.arm(self)
 
     def fire(self, exception):
         """
@@ -464,6 +566,8 @@ class _Watchdog:
                 # Sent but maybe not raised yet, the code ended in between.
                 # Take it back, it must not hit Blender's own code later.
                 self.set_async_exc(self.ident, None)
+        if _timer is not None and self.due is not None:
+            _timer.disarm(self)
 
 
 class _Done:
@@ -533,6 +637,74 @@ def _due(job):
 # `_quiet_install`). Its connection threads sleep until the step is done, the time limit comes
 # by SIGALRM. False for Blender 5.
 _quiet = False
+# Before Blender 5 where SIGALRM is: `_tick` runs on it.
+_alarm = False
+# Before Blender 5 without SIGALRM (Windows), or with BLENDER_AI_FIRST_TIMER=thread: the `_Timer`
+# that stops a step at its time limit. None otherwise.
+_timer = None
+
+
+class _Timer:
+    """
+    The time limit of a step before Blender 5 where there is no SIGALRM (Windows): one thread,
+    started before any step, sleeps in ``Condition.wait`` (a point of `_PARKED`) until the time of
+    the step that runs is up, then fires `_Timeout` into it. It runs Python only then, and when
+    `arm` and `disarm` wake it, which wait until it sleeps again (`_until_parked`), before
+    the code of the step begins and after it ended. Unlike SIGALRM it can not end a call into C
+    (``time.sleep``, a render) early, and it does not notice a client that hung up.
+    """
+    __slots__ = (
+        "armed",
+        "condition",
+    )
+
+    def __init__(self):
+        import threading
+
+        self.condition = threading.Condition()
+        # The `_Watchdog` of the step that runs, while its time is not up.
+        self.armed = None
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), name="ai_first_timer",
+                         daemon=True).start()
+        ready.wait()
+        _until_parked()
+
+    def arm(self, watchdog):
+        """Stop the code of ``watchdog`` once its time is up (its thread, before the code)."""
+        with self.condition:
+            self.armed = watchdog
+            self.condition.notify_all()
+        _until_parked()
+
+    def disarm(self, watchdog):
+        """The code of ``watchdog`` ended."""
+        with self.condition:
+            if self.armed is not watchdog:
+                return
+            self.armed = None
+            self.condition.notify_all()
+        _until_parked()
+
+    def _run(self, ready):
+        import time
+
+        ready.set()
+        while True:
+            with self.condition:
+                watchdog = self.armed
+                if watchdog is None:
+                    self.condition.wait()
+                    continue
+                left = watchdog.due - time.monotonic()
+                if left > 0.0:
+                    self.condition.wait(left)
+                    continue
+                self.armed = None
+            try:
+                watchdog.fire(_Timeout)
+            except Exception as ex:
+                print("AI-first: the timer failed:", repr(ex), flush=True)
 
 
 def _quiet_install():
@@ -543,19 +715,24 @@ def _quiet_install():
     there: the connection threads are started before any step and sleep while one runs, and a
     SIGALRM looks after the job instead (time limit, client gone, progress), which Python
     handles on the main thread: `_tick` does there what the connection thread does in 5.x.
-    Where there is none (Windows), a step has no time limit and is not stopped when its client
-    left.
+    Where there is none (Windows), `_Timer` keeps the time limit; a step is not stopped there
+    when its client left. BLENDER_AI_FIRST_TIMER=thread does that also in 5.x and with SIGALRM.
     """
-    global _quiet
+    global _alarm, _quiet, _timer
+    import os
     import signal
 
-    if bpy.app.version >= (5, 0, 0):
+    forced = os.environ.get("BLENDER_AI_FIRST_TIMER", "").strip().lower() == "thread"
+    if bpy.app.version >= (5, 0, 0) and not forced:
         return
     _quiet = True
-    if hasattr(signal, "setitimer"):
-        signal.signal(signal.SIGALRM, _tick)
-        # System calls that the tick interrupts in Blender's code go on.
-        signal.siginterrupt(signal.SIGALRM, False)
+    if forced or not hasattr(signal, "setitimer"):
+        _timer = _Timer()
+        return
+    _alarm = True
+    signal.signal(signal.SIGALRM, _tick)
+    # System calls that the tick interrupts in Blender's code go on.
+    signal.siginterrupt(signal.SIGALRM, False)
 
 
 def _asleep_on(lock):
@@ -680,7 +857,7 @@ def _ticking(on):
     """Start `_tick` for the job that begins, or stop it after (Blender before 5.0)."""
     import signal
 
-    if _quiet and hasattr(signal, "setitimer"):
+    if _alarm:
         signal.setitimer(signal.ITIMER_REAL, TICK if on else 0.0, TICK if on else 0.0)
 
 
@@ -768,6 +945,8 @@ def _compile(code):
     """
     Code that is a single expression is compiled to give its value, all other code gives None.
     """
+    # A file saved with a byte order mark (Notepad): Python reads it, compile() of a str not.
+    code = code.removeprefix("\ufeff")
     try:
         return compile(code, CODE_NAME, "eval")
     except SyntaxError:
@@ -2357,6 +2536,52 @@ def _hung_up(connection):
         return True
 
 
+def _memory_return():
+    """
+    Have glibc give large blocks back to the system when they are freed. By default it raises
+    its threshold for that to the largest block freed (up to 32 MB): after a request of 16 MB,
+    each connection thread kept 16 to 32 MB in its arena, Blender grew by 65 MB for good.
+    A fixed threshold turns that off. Nothing where the C library is not glibc.
+    """
+    import ctypes
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        # M_MMAP_THRESHOLD of malloc.h.
+        ctypes.CDLL(None).mallopt(-3, MMAP_FROM)
+    except (OSError, AttributeError):
+        # Not glibc (musl).
+        pass
+
+
+def _close_after_answer(connection, wait=1.0):
+    """
+    End a connection that was refused, once its answer is sent: say no more (FIN), read what the
+    client still sends until it closes or `wait` s passed, then close. A socket closed with
+    unread data sends a reset, and on Windows a reset throws away the answer the client has not
+    read yet (ConnectionAbortedError 10053 instead of "Too many connections").
+    """
+    import socket
+    import time
+
+    try:
+        connection.shutdown(socket.SHUT_WR)
+        end = time.monotonic() + wait
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            connection.settimeout(left)
+            if not connection.recv(65536):
+                break
+    except OSError:
+        pass
+    finally:
+        connection.close()
+
+
 def _wrong_token(state):
     """
     A request with a wrong token: wait before the answer; tell Blender's output when many came.
@@ -2366,7 +2591,10 @@ def _wrong_token(state):
     now = time.monotonic()
     with state.lock:
         times = state.wrong[0] = [t for t in state.wrong[0] if now - t < 60.0] + [now]
-        tell = len(times) >= WRONG_TOKEN_TOLD and now - state.wrong[1] >= 60.0
+        # None: never told. Not 0.0: time.monotonic() counts from the boot of the machine, a
+        # CI runner may be younger than a minute.
+        tell = len(times) >= WRONG_TOKEN_TOLD and (
+            state.wrong[1] is None or now - state.wrong[1] >= 60.0)
         if tell:
             state.wrong[1] = now
     if tell:
@@ -2395,6 +2623,9 @@ def _connection_handle(state, connection):
             request = None
             if len(line) > REQUEST_SIZE_MAX:
                 response = {"ok": False, "error": "The request is too large"}
+            elif not line.endswith(b"\n"):
+                # The client hung up in the middle of its request: not run, not answered.
+                return
             else:
                 try:
                     request = json.loads(line)
@@ -2407,7 +2638,10 @@ def _connection_handle(state, connection):
                 token = request.get("token")
                 if not (
                         isinstance(token, str) and
-                        hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8"))
+                        # surrogatepass: a token of lone surrogates ("\\ud800") is wrong too,
+                        # it must not end the connection without an answer and the delay.
+                        hmac.compare_digest(token.encode("utf-8", "surrogatepass"),
+                                            state.token.encode("utf-8"))
                 ):
                     response = {"ok": False, "error": "Invalid token"}
                     _wrong_token(state)
@@ -2491,6 +2725,7 @@ def _connection_handle(state, connection):
                 if job is not None:
                     job["sent"].set()
             if close:
+                _close_after_answer(connection)
                 return
 
 
@@ -2528,6 +2763,9 @@ def _server_run(state, sock):
 
     for _ in range(CONNECTION_THREADS):
         worker()
+    refused = queue.Queue(REFUSE_QUEUE)
+    threading.Thread(target=_refuse, args=(refused,), name="ai_first_refuse",
+                     daemon=True).start()
     idle[0] = CONNECTION_THREADS
     threads = [CONNECTION_THREADS]
     while True:
@@ -2543,15 +2781,46 @@ def _server_run(state, sock):
                 idle[0] -= 1
         if busy >= CONNECTION_MAX:
             try:
-                connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
-            except OSError:
-                pass
-            connection.close()
+                refused.put_nowait(connection)
+            except queue.Full:
+                connection.close()
             continue
         if not spare:
             threads[0] += 1
             worker()
         waiting.put(connection)
+
+
+def _refuse(refused):
+    """
+    Answer connections past CONNECTION_MAX "Too many connections", one after the other. Their
+    request is read first: closed with it unread, Windows resets the connection, and the client
+    loses the answer it had not read yet.
+    """
+    import socket
+
+    while True:
+        connection = refused.get()
+        try:
+            connection.settimeout(REFUSE_WAIT)
+            data = b""
+            try:
+                while b"\n" not in data and len(data) < 65536:
+                    part = connection.recv(65536)
+                    if not part:
+                        break
+                    data += part
+            except OSError:
+                pass
+            connection.sendall(b'{"ok": false, "error": "Too many connections"}\n')
+            connection.shutdown(socket.SHUT_WR)
+            # Until the client closed its end, which it does once it read the answer; at most
+            # REFUSE_WAIT, a client that keeps sending does not hold the others back.
+            connection.recv(65536)
+        except OSError:
+            pass
+        finally:
+            connection.close()
 
 
 def _directory_private(directory):
@@ -2616,6 +2885,8 @@ def _server_start(state):
     import threading
     import time
 
+    _memory_return()
+
     # Absolute: code of the agent changes the working directory.
     directory = os.path.abspath(os.environ.get("BLENDER_AI_FIRST_DIR") or os.path.join(
         os.path.expanduser("~"), ".blender-ai-first",
@@ -2647,7 +2918,9 @@ def _server_start(state):
                 # In use, for example by another Blender. Use any free port.
                 sock.bind(("127.0.0.1", 0))
             state.port = sock.getsockname()[1]
-        sock.listen(8)
+        # A long queue: a full one refuses a client of a Unix socket at once (EAGAIN), not after
+        # a wait as TCP does. CONNECTION_MAX limits the connections that are taken.
+        sock.listen(socket.SOMAXCONN)
 
         state.token = secrets.token_urlsafe(32)
         state.session_path = os.path.join(directory, "session-{:d}.json".format(pid))
@@ -2761,9 +3034,10 @@ WARM_IDLE = 0.1
 def _warm_wanted():
     """Whether to draw a first picture after the start: not with BLENDER_AI_FIRST_WARM=0, not
     in a Blender that must not draw (BLENDER_AI_FIRST_GPU=off), not on Windows unless
-    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README). Never
-    before Blender 5: the agent's first request, coming in while it renders, runs Python on a
-    connection thread meanwhile, which 4.x does not survive every time (`_quiet_install`)."""
+    BLENDER_AI_FIRST_WARM=1: Mesa's llvmpipe ends Blender there when it draws (README), not on
+    Linux without libEGL (`_egl_loadable`). Never before Blender 5: the agent's first request,
+    coming in while it renders, runs Python on a connection thread meanwhile, which 4.x does
+    not survive every time (`_quiet_install`)."""
     import os
     import sys
 
@@ -2775,7 +3049,24 @@ def _warm_wanted():
     if setting("BLENDER_AI_FIRST_WARM") in ("0", "off", "no") or \
             setting("BLENDER_AI_FIRST_GPU") in ("off", "0", "no"):
         return False
+    if sys.platform.startswith("linux") and not _egl_loadable():
+        return False
     return sys.platform != "win32" or setting("BLENDER_AI_FIRST_WARM") in ("1", "on", "yes")
+
+
+def _egl_loadable():
+    """Whether libEGL loads. Blender opens its GPU context through it on Linux: without it the
+    first picture aborts Blender in gpu.init, no exception to catch (no libegl1 installed).
+    Asked before the sandbox, which takes ctypes away."""
+    import ctypes
+
+    for name in ("libEGL.so.1", "libEGL.so"):
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            pass
+    return False
 
 
 def _warm_up():
@@ -2862,6 +3153,8 @@ def serve():
         state.socket_path or "127.0.0.1:{:d}".format(state.port), state.session_path,
         ", sandbox" if _sandbox_on() else "",
     ), flush=True)
+    # Before the sandbox: it needs ctypes.
+    warm = _warm_wanted()
     if _sandbox_on():
         _sandbox()
     _undo_watch()
@@ -2869,7 +3162,6 @@ def serve():
     _quiet_install()
     job = None
     why = None
-    warm = _warm_wanted()
     try:
         while not state.quit:
             try:
