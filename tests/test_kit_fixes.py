@@ -39,8 +39,18 @@ bpy.data.movieclips.remove(clip)
 # The output format of the scene, which look changes for a while.
 FORMAT = '''
 image = bpy.context.scene.render.image_settings
-result = [image.media_type, image.file_format, bpy.context.scene.render.filepath]
+result = [getattr(image, "media_type", "IMAGE"), image.file_format,
+          bpy.context.scene.render.filepath]
 '''
+
+# The scene writes a video: Blender 5 has a media type for it, 4.x the file format only.
+TO_VIDEO = '''if hasattr(image, "media_type"):
+    image.media_type = "VIDEO"
+else:
+    image.file_format = "FFMPEG"'''
+TO_PNG = '''if hasattr(image, "media_type"):
+    image.media_type = "IMAGE"
+image.file_format = "PNG"'''
 
 # A Blender whose list of engines names another EEVEE than the one it takes, as the list of a
 # headless Blender 5 names one engine only, whatever there is.
@@ -52,12 +62,14 @@ class Wrap:
         self.inner, self.names = inner, names
     def __getattr__(self, name):
         return self.names[name] if name in self.names else getattr(self.inner, name)
-listed = types.SimpleNamespace(identifier="BLENDER_EEVEE_NEXT", name="EEVEE")
+# Another name than that of this Blender: 5 takes BLENDER_EEVEE, 4.x BLENDER_EEVEE_NEXT.
+other = "BLENDER_EEVEE_NEXT" if real.app.version >= (5, 0, 0) else "BLENDER_EEVEE"
+listed = types.SimpleNamespace(identifier=other, name="EEVEE")
 engine = types.SimpleNamespace(enum_items=[listed])
 settings = types.SimpleNamespace(bl_rna=types.SimpleNamespace(properties={"engine": engine}))
 _aif["bpy"] = Wrap(real, types=Wrap(real.types, RenderSettings=settings))
 try:
-    result = [render_setup(320, 180, engine="WORKBENCH"), render_setup(320, 180)]
+    result = [render_setup(320, 180, engine="WORKBENCH"), render_setup(320, 180, engine="EEVEE")]
 finally:
     _aif["bpy"] = real
 '''
@@ -99,17 +111,16 @@ def video(path):
 def test_look_formats():
     """B2: look renders a PNG of its own whatever the scene writes, and puts the format back."""
     new_scene()
-    for setting in ("image.file_format = 'JPEG'", "image.file_format = 'OPEN_EXR'",
-                    "image.media_type = 'VIDEO'"):
+    for kind, setting in (("JPEG", "image.file_format = 'JPEG'"),
+                          ("OPEN_EXR", "image.file_format = 'OPEN_EXR'"), ("VIDEO", TO_VIDEO)):
         before = get("image = bpy.context.scene.render.image_settings\n" + setting + "\n" +
                      FORMAT)
         code, text = cli("look", "format.jpg", "--fast", "--width", "160")
         after = get(FORMAT)
-        check("look works when the scene writes {:s} and puts that back".format(
-            setting.split("= ")[1].strip("'")), code == 0 and text == "format.jpg 160x90\n" and
-              after == before, "%s; %s -> %s" % (short(text), before, after))
-        get("image = bpy.context.scene.render.image_settings\nimage.media_type = 'IMAGE'\n"
-            "image.file_format = 'PNG'")
+        check("look works when the scene writes {:s} and puts that back".format(kind),
+              code == 0 and text == "format.jpg 160x90\n" and after == before,
+              "%s; %s -> %s" % (short(text), before, after))
+        get("image = bpy.context.scene.render.image_settings\n" + TO_PNG)
 
 
 def test_video_size():
@@ -208,8 +219,10 @@ def test_engines():
     """B10: the engine is chosen by trying it, not from the list of the property."""
     new_scene()
     engines = get(FAKE_ENGINES)
+    eevee = get("result = 'BLENDER_EEVEE' if bpy.app.version >= (5, 0, 0) else "
+                "'BLENDER_EEVEE_NEXT'")
     check("render_setup sets EEVEE and WORKBENCH whatever the engine list says",
-          engines == ["BLENDER_WORKBENCH", "BLENDER_EEVEE"], str(engines))
+          engines == ["BLENDER_WORKBENCH", eevee], str(engines))
 
 
 def test_key_paths():
@@ -317,9 +330,9 @@ def test_unusual_input():
                 'render = bpy.context.scene.render\n'
                 'result = [render.resolution_x, render.resolution_y]')
     check("render_setup takes sizes that came out as floats", state == [320, 180], str(state))
-    state = get('image = bpy.context.scene.render.image_settings\nimage.media_type = "VIDEO"\n'
+    state = get('image = bpy.context.scene.render.image_settings\n' + TO_VIDEO + '\n'
                 'render_setup(320, 180, engine="WORKBENCH")\n'
-                'result = [image.media_type, image.file_format]')
+                'result = [getattr(image, "media_type", "IMAGE"), image.file_format]')
     check("render_setup after the scene was set to write a video: PNG frames",
           state == ["IMAGE", "PNG"], str(state))
     state = get('mat = gradient("Fade", [(1, "#ffffff"), (0, (0, 0, 0)), (0, "#ff0000")], '

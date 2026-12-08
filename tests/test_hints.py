@@ -30,6 +30,8 @@ NEW_SCENE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 SETUP = """\
 ob = bpy.data.objects['Cube']
 m = bpy.data.materials.new('M')
+if m.node_tree is None:
+    m.use_nodes = True  # Blender 4.x
 p = m.node_tree.nodes['Principled BSDF']
 tree = bpy.data.node_groups.new('Comp', 'CompositorNodeTree')
 """
@@ -263,6 +265,10 @@ def fresh():
 
 def test_fixes(seen):
     run(NEW_SCENE)
+    if run("result = bpy.app.version >= (5, 0, 0)").strip() != "true":
+        # The hints translate code of 4.x into 5.x; in Blender 4.x most of that code just runs.
+        print("test_fixes: Blender before 5, the hints for code of 4.x are not checked")
+        return
     run(SETUP)
     effects = run("result = 'compositor_effects' in bpy.types.Scene.bl_rna.properties").strip()
     for what, code, hint, fix, shown in FIXES:
@@ -290,13 +296,24 @@ def test_close(seen):
         check("did you mean, " + what, exit_code == 1 and end in text, short(text))
     exit_code, text = cli("run", "--quiet", "-c", "ob.locaton = (0, 0, 1)")
     seen.append(text)
-    check("a typo Python finds itself: its 'Did you mean', nothing added",
-          exit_code == 1 and text == "line 1 of your code\nAttributeError: 'Object' object has no "
-          "attribute 'locaton'. Did you mean: 'location'?\n", short(text))
+    start = "line 1 of your code\nAttributeError: 'Object' object has no attribute 'locaton'"
+    if run("import sys\nresult = sys.version_info >= (3, 12)").strip() == "true":
+        check("a typo Python finds itself: its 'Did you mean', nothing added",
+              exit_code == 1 and text == start + ". Did you mean: 'location'?\n", short(text))
+    else:
+        # Python 3.11 (Blender 4.x) names no attribute of Blender itself: the channel does.
+        check("a typo Python 3.11 finds nothing for: the close names, location first",
+              exit_code == 1 and text.startswith(start + "\nclose: location"), short(text))
 
 
 def test_polls(seen):
+    five = run("result = bpy.app.version >= (5, 0, 0)").strip() == "true"
     for what, code, hint, fix, shown in POLLS:
+        if not five and "window=None" in code:
+            # Blender 4.x crashes in the poll of transform.* in such an override, even without
+            # the channel; there the operator runs without it.
+            print("test_polls: Blender before 5, not checked: " + what)
+            continue
         fresh()
         exit_code, text = cli("run", "--quiet", "-c", code)
         seen.append(text)

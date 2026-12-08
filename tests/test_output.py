@@ -114,8 +114,13 @@ def test_video():
     check("--quality lossless makes a bigger file than low", 0 < sizes[0] < sizes[1], str(sizes))
     code, text = cli("video", "out/frames", "out/sound.mp4", "--audio", "tone.wav")
     info = probe("out/sound.mp4")
-    check("--audio FILE: the video has a sound track",
-          code == 0 and (info is None or info[1]), "{} {}".format(text.strip(), info))
+    if get("result = bpy.app.build_options.audaspace"):
+        check("--audio FILE: the video has a sound track",
+              code == 0 and (info is None or info[1]), "{} {}".format(text.strip(), info))
+    else:
+        check("--audio in a Blender without sound (bpy 4.2): one line with the way out",
+              code == 1 and "this Blender has no sound" in text and "ffmpeg" in text,
+              text.strip()[-200:])
     code, text = cli("video", "out/frames", "out/none.mp4", "--audio", "nothing.wav")
     check("a sound file that is not there: one line", code == 1 and "no sound file" in text,
           text.strip()[-80:])

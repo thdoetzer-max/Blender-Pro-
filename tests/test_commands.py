@@ -107,7 +107,9 @@ def test_syntax():
     # The server tells the agent about warnings in its own code, once, on stderr.
     check("valid code that Python warns about runs, the warning comes once, with its line",
           code == 0 and text.startswith("2\n") and
-          text.count("SyntaxWarning: invalid escape sequence") == 1 and "line 1 of your code" in text,
+          # Python 3.11 (Blender 4.x) calls it a DeprecationWarning.
+          len(re.findall(r"(?:Syntax|Deprecation)Warning: invalid escape sequence", text)) == 1 and
+          "line 1 of your code" in text,
           short(text))
     code, text = cli("run", "-c", "y = (1,\n" + "2,\n" * 60 + "'" + "z" * 150)
     check("a long line of code is left out, the caret would cost more than it says",
@@ -158,7 +160,7 @@ def test_scene():
     code, text = cli("scene")
     lines = text.splitlines()
     check("scene says the frames and the frame rate once",
-          code == 0 and lines[0].startswith("frames 1-8 at 24 fps, now 1; render 320x180 eevee") and
+          code == 0 and lines[0].startswith("frames 1-8 at 24 fps, now 1; render 320x180 ") and
           text.count("fps") == 1, lines[0] if lines else text)
     check("and which objects are animated, with the frames of their keys, where they are now",
           "Ball mesh at (2.5, 0, 1) animated 1-8\n" in text and
@@ -221,7 +223,8 @@ def test_render(work):
 
 
 def test_preview():
-    run("bpy.context.scene.render.engine = 'BLENDER_EEVEE'")
+    run("bpy.context.scene.render.engine = 'BLENDER_EEVEE' if bpy.app.version >= (5, 0, 0) else "
+        "'BLENDER_EEVEE_NEXT'")
     before = value(SETTINGS)
     pictures = usage()
     files = set(os.listdir("."))

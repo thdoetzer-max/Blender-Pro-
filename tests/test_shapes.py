@@ -260,8 +260,46 @@ def test_curve():
               "Fence", "Path"], str(first)[:300])
 
 
+def test_essentials_4():
+    """Blender 4.x ships the hair groups and Smooth by Angle only."""
+    before = get('result = [len(bpy.data.node_groups), len(bpy.data.libraries)]')
+    code, text = cli("run", "--quiet", "-c", "essentials()")
+    after = get('result = [len(bpy.data.node_groups), len(bpy.data.libraries)]')
+    check("essentials() in Blender 4.x: the groups it ships in a few lines, adds nothing",
+          code == 0 and all(name in text for name in ("Smooth by Angle", "Curl Hair Curves")) and
+          len(text) < 2000 and before == after, "{:d} characters, {} -> {}: {:s}".format(
+              len(text), before, after, text[:120]))
+    found = get('box = add("cube", None, "Box")\n'
+                'mod = essentials("Smooth by Angle", box, angle=0.5)\n'
+                'names = {i.name: i.identifier for i in mod.node_group.interface.items_tree}\n'
+                'again = essentials("smooth by angle", "Box", angle=0.25)\n'
+                'result = [mod.type, mod.name, round(mod[names["Angle"]], 3), again == mod, '
+                'len(box.modifiers)]')
+    check("essentials('Smooth by Angle', object, angle=) in Blender 4.x: a modifier, the input "
+          "set, once", found == ["NODES", "Smooth by Angle", 0.25, True, 1], str(found))
+    code, text = error('essentials("Smooth by Angel", "Box")')
+    check("and a misspelled group: the close names", code == 1 and text.splitlines()[-1].startswith(
+        "ValueError: no node group Smooth by Angel in Blender's essentials, close: Smooth by "
+        "Angle"), oneline(text))
+    loaded = get('found, wrong = 0, []\n'
+                 'for file, names in _aif["_SHAPE_ASSETS"].items():\n'
+                 '    for name in names:\n'
+                 '        group = _aif["_shape_load"](file, name)\n'
+                 '        found += 1\n'
+                 '        if not (group.name.startswith(name) and '
+                 'group.bl_idname == _aif["_shape_kind"](file)):\n'
+                 '            wrong.append(name)\n'
+                 'result = [found, wrong]')
+    check("every node group essentials() lists loads in Blender 4.x, of the kind of its file",
+          isinstance(loaded, list) and loaded[0] >= 20 and loaded[1] == [], str(loaded)[:300])
+    left = get('clear(1)\nresult = [g.name for g in bpy.data.node_groups]')
+    check("what essentials loaded goes with clear(): no node group left", left == [], str(left))
+
+
 def test_essentials():
     new_scene()
+    if get("result = bpy.app.version >= (5, 0, 0)") is not True:
+        return test_essentials_4()
     before = get('result = [len(bpy.data.node_groups), len(bpy.data.libraries)]')
     code, text = cli("run", "--quiet", "-c", "essentials()")
     after = get('result = [len(bpy.data.node_groups), len(bpy.data.libraries)]')
@@ -313,6 +351,16 @@ def test_essentials():
     check("essentials('Vignette'): the compositor group; on a compositor tree a group node with "
           "the inputs, once", vignette == ["CompositorNodeTree", "CompositorNodeGroup", 0.5, 1],
           str(vignette))
+    code, text = error('bpy.context.scene.render.use_compositing = False\npost()\n'
+                       'essentials("Vignette", bpy.context.scene)')
+    check("on a scene without compositor nodes: says so", code == 1 and
+          "the scene has no compositor nodes yet" in text, oneline(text))
+    found = get('post(vignette=0.4)\nnode = essentials("Vignette", bpy.context.scene, '
+                'factor=0.3)\nresult = [node.bl_idname, node.id_data.bl_idname, '
+                'round(node.inputs["Factor"].default_value, 2)]')
+    check("on the scene: a node in the compositor post() made (Blender 5.3: in its effect)",
+          found == ["CompositorNodeGroup", "CompositorNodeTree", 0.3], str(found))
+    get("post()")
     loaded = get('found, wrong = 0, []\n'
                  'for file, names in _aif["_SHAPE_ASSETS"].items():\n'
                  '    for name in names:\n'

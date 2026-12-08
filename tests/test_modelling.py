@@ -730,7 +730,7 @@ def main():
                   short(next((text for text in outputs if "poll() failed" in text), "")))
         finally:
             os.chdir(here)
-            if process.poll() is None and not harness.stop(process):
+            if not harness.stop(process):
                 check("Blender quits", False)
     return finish()
 

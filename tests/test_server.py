@@ -28,6 +28,7 @@ from harness import (  # noqa: E402
     blender_path, check, environment, finish, headless_command, spawn, start,
 )
 import client  # noqa: E402
+import harness  # noqa: E402
 
 STOPPED = "TimeoutError: stopped after {:s} s; give it more with --timeout S\n"
 PROBE = '''\
@@ -82,6 +83,42 @@ def raw(session, **request):
         sock.sendall(json.dumps(request).encode("utf-8") + b"\n")
         line = sock.makefile("rb").readline()
     return json.loads(line), len(line)
+
+
+def test_limits(session, process):
+    """A wrong token waits and is told of, a request too large is refused, and so is one
+    connection more than Blender takes at once; afterwards the channel works as before."""
+    began = time.monotonic()
+    answer, _length = raw(session, token="wrong", type="ping")
+    took = time.monotonic() - began
+    check("a wrong token: Invalid token, after a quarter of a second",
+          answer == {"ok": False, "error": "Invalid token"} and took >= 0.2, "%.2f s" % took)
+    for _ in range(9):
+        raw(session, token="wrong", type="ping")
+    time.sleep(0.2)
+    told = harness.output(process).count("requests with a wrong token in a minute")
+    check("10 in a minute: Blender's output tells of them, once", told == 1, str(told))
+    with socket.create_connection(("127.0.0.1", session["port"]), timeout=60) as sock:
+        sock.sendall(b"x" * (16 * 1024 * 1024 + 10) + b"\n")
+        line = sock.makefile("rb").readline()
+    check("a request of more than 16 MB: refused", json.loads(line) == {
+        "ok": False, "error": "The request is too large"}, line[:100])
+    idle = [socket.create_connection(("127.0.0.1", session["port"]), timeout=30)
+            for _ in range(32)]
+    try:
+        time.sleep(0.3)
+        with socket.create_connection(("127.0.0.1", session["port"]), timeout=30) as sock:
+            sock.sendall(json.dumps({"token": session["token"], "type": "ping"}).encode() + b"\n")
+            line = sock.makefile("rb").readline()
+        check("one connection more than 32 open: Too many connections",
+              json.loads(line) == {"ok": False, "error": "Too many connections"}, line[:100])
+    finally:
+        for sock in idle:
+            sock.close()
+    time.sleep(0.3)
+    answer, _length = raw(session, type="ping")
+    check("once they are closed, the channel answers again", answer.get("ok") is True,
+          str(answer)[:100])
 
 
 def hang_up(session, code, read=0):
@@ -223,9 +260,12 @@ def test_stderr(blender):
     check("a warning in a loop comes once", result == (
         0, "", "line 3 of your code: DeprecationWarning: again\n"), show(result))
     result = cli("run", "-c", "path = 'C:\\d'")
-    check("a warning of the compiler too",
-          result == (0, "", "line 1 of your code: SyntaxWarning: invalid escape sequence '\\d'\n"),
-          show(result))
+    # Python 3.12 made it a SyntaxWarning, Blender 4.x has Python 3.11.
+    kind = "SyntaxWarning" if value("import sys\nresult = sys.version_info >= (3, 12)") else \
+        "DeprecationWarning"
+    check("a warning of the compiler too", result == (
+        0, "", "line 1 of your code: {:s}: invalid escape sequence '\\d'\n".format(kind)),
+        show(result))
     cli("run", "-c", NOISY_HELPER)
     result = cli("run", "-c", "_aif['noisy']()")
     check("a warning from inside a helper is not the agent's: it is not shown",
@@ -253,8 +293,11 @@ def test_directory(session, directory, work):
           not os.path.exists(os.path.join(directory, "rel.txt")),
           show(result) + " " + " ".join(os.listdir(work)))
     answer, _size = raw(session, code="import os\nresult = os.getcwd()")
+    where = answer.get("result")
+    # samefile: Windows may give the short name of a folder (RUNNER~1) for the long one.
     check("a request without a directory runs where Blender started",
-          answer.get("result") == os.path.realpath(directory), answer)
+          isinstance(where, str) and os.path.isdir(where) and os.path.samefile(where, directory),
+          answer)
     missing = os.path.join(work, "gone")
     answer, _size = raw(session, code="x = 1", cwd=missing)
     check("a directory that Blender can not enter: one line that names it",
@@ -341,7 +384,7 @@ def test_kit_missing(session):
     answer, _size = raw(session, type="pong")
     check("an unknown request type: the answer names the known ones",
           answer == {"ok": False, "error": "Unknown request type 'pong', known: exec ping "
-                                           "reset quit"}, answer)
+                                           "reset quit alive"}, answer)
 
 
 def test_latency(session):
@@ -384,6 +427,10 @@ def test_quit(process, directory):
 
 
 def test_terminate(blender, base, started):
+    if os.name == "nt":
+        # os.kill with SIGTERM terminates the process there, no handler runs.
+        print("test_terminate: Windows has no SIGTERM a process can handle, not checked")
+        return
     directory = os.path.join(base, "terminate")
     os.makedirs(directory, mode=0o700)
     process, session = start(blender, directory)
@@ -407,6 +454,9 @@ def test_terminate(blender, base, started):
 
 def test_sigpipe(blender, base, started):
     """Python ignores SIGPIPE, Blender may not. A Python with bpy is made to behave like that."""
+    if not hasattr(signal, "SIGPIPE"):
+        print("test_sigpipe: no SIGPIPE here (Windows), not checked")
+        return
     directory = os.path.join(base, "sigpipe")
     os.makedirs(directory, mode=0o700)
     command = headless_command(blender)
@@ -426,6 +476,10 @@ def test_sigpipe(blender, base, started):
 
 
 def test_private_directory(blender, base, started):
+    if os.name == "nt":
+        # The rights of a folder there are an access list of the user's profile, not a mode.
+        print("test_private_directory: Windows has no mode bits for folders, not checked")
+        return
     directory = os.path.join(base, "open")
     os.makedirs(directory)
     os.chmod(directory, 0o755)
@@ -449,6 +503,9 @@ def test_private_directory(blender, base, started):
 def test_relative_directory(blender, base, started):
     """Session directory given relative to a start directory that is removed while Blender
     runs: the session file must still go away at the end."""
+    if os.name == "nt":
+        print("test_relative_directory: Windows removes no folder a process works in, not checked")
+        return
     home = os.path.join(base, "home")
     sessions = os.path.join(base, "sessions")
     os.makedirs(home)
@@ -484,6 +541,7 @@ def main():
         tests = ((test_results,), (test_big_result, session), (test_expression,),
                  (test_stderr, blender), (test_directory, session, directory, work),
                  (test_reset,), (test_ping,), (test_hang_up, session),
+                 (test_limits, session, process),
                  (test_two_clients, session), (test_kit_missing, session),
                  (test_latency, session), (test_quit, process, directory),
                  (test_terminate, blender, base, started), (test_sigpipe, blender, base, started),

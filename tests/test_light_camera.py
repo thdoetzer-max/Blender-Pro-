@@ -195,8 +195,9 @@ def test_help():
           code == 0 and all("\n  {:s}(".format(n) in text for n in (
               "aim", "focus", "turntable", "follow")) and 'frames=None' in text, text[:200])
     code, text = cli("help", "light")
-    check("help light: lights() and exposure()",
-          code == 0 and "\n  lights(" in text and "\n  exposure(" in text, text[:200])
+    check("help light: lights()", code == 0 and "\n  lights(" in text, text[:200])
+    code, text = cli("help", "shots")
+    check("help shots: exposure()", code == 0 and "\n  exposure(" in text, text[:200])
 
 
 def main():

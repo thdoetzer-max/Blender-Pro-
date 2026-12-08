@@ -4,15 +4,17 @@
 
 Every step is `python3 client.py ...` as a process of its own, the way an agent types it in a
 shell. This test never imports client.py. The commands run in a work folder of their own, so
-`out/` lands there; the session lives in another temporary directory (BLENDER_AI_FIRST_DIR) and
-the port is chosen freely (BLENDER_AI_FIRST_PORT=0): a Blender that runs for real, or one of
-another test, is never touched. --keep leaves the work folder there and prints its path.
+`out/` lands there; the session lives in another temporary directory (BLENDER_AI_FIRST_DIR), and
+so does the channel: a Unix socket in it as an agent gets it on Linux and macOS (a free port on
+Windows). A Blender that runs for real, or one of another test, is never touched. --keep leaves
+the work folder there and prints its path.
 
-The film: 8 frames, a red ball rolls towards a blue box on a green ground, lit by a sun. Built
-with the helpers of `help` only. Rendered with CYCLES at 8 samples: the toon and pbr materials and
-the sun are rendered for real, at about 0.1 s a frame of 320x180 here. WORKBENCH shows display
-colors only, so `look` would be the picture of `look --fast` and a broken material or light would
-go unnoticed; EEVEE costs 3 to 25 s a frame on the machines this runs on.
+The film: 8 frames, a red ball rolls towards a blue box on a green ground, lit by a sun. Built with
+the helpers of `help` only. Rendered with CYCLES at 8 samples: the flat and pbr materials and the
+sun are rendered for real, at about 0.1 s a frame of 320x180 here (toon needs EEVEE: check says
+so). WORKBENCH shows display colors only, so `look` would be the picture of `look --fast` and a
+broken material or light would go unnoticed; EEVEE costs 3 to 25 s a frame on the machines this
+runs on.
 
 `stats` has to agree with what the agent really wrote and read, and stay under limits: a change
 that makes the agent read or look at more fails here. The limits are explained where they are set.
@@ -22,8 +24,8 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import struct
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,7 +34,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from harness import ROOT, blender_path, check, finish  # noqa: E402
+from harness import KILL, ROOT, blender_path, check, finish, pid_alive  # noqa: E402
 
 CLIENT = os.path.join(ROOT, "client.py")
 # What the agent types in front of every command; `stats` counts it as written.
@@ -69,7 +71,7 @@ NEW_SCENE = "bpy.ops.wm.read_homefile(use_factory_startup=True)"
 SETUP = "render_setup({:d}, {:d}, samples=8, engine='CYCLES')\nworld('#1d2b3a')".format(
     WIDTH, HEIGHT)
 STEP = '''\
-ground = add("plane", toon("Grass", "#6abe5a", "#3f7a3a"), "Ground", size=30)
+ground = add("plane", flat("Grass", "#6abe5a"), "Ground", size=30)
 ball = add("sphere", pbr("Red", "#e8463a", roughness=0.4), "Ball", loc=(-3, 0, 1), smooth=True)
 box = add("cube", flat("Blue", "#3a6ee8"), "Box", loc=(2.5, 0, 0.75), scale=(0.75, 0.75, 0.75))
 key(ball, 1, location=(-3, 0, 1))
@@ -242,15 +244,6 @@ def red_center(path):
     return (sum(xs) / len(xs) if xs else None), len(xs)
 
 
-def pid_alive(pid):
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, OverflowError):
-        return False
-    except PermissionError:
-        return True
     # An ended process whose parent has not waited for it yet is gone as well.
     try:
         with open("/proc/{:d}/stat".format(pid), encoding="utf-8") as fh:
@@ -324,6 +317,20 @@ def begin(agent, blender):
     running = processes_of(agent.env["BLENDER_AI_FIRST_DIR"])
     check("one process runs for this session, the Blender that start reported",
           running is None or running == [pid], "{} for {:d}".format(running, pid))
+    if os.name != "nt" and pid:
+        directory = agent.env["BLENDER_AI_FIRST_DIR"]
+        try:
+            with open(os.path.join(directory, "session-{:d}.json".format(pid)),
+                      encoding="utf-8") as fh:
+                session = json.load(fh)
+        except (OSError, ValueError):
+            session = {}
+        path = session.get("socket", "")
+        mode = stat.S_IMODE(os.stat(path).st_mode) if path and os.path.exists(path) else None
+        check("its channel: a Unix socket in the session directory, only for this user, no port",
+              path == os.path.join(directory, "channel-{:d}.sock".format(pid)) and
+              mode == 0o600 and "port" not in session, "{} {}".format(session.get("socket"),
+                                                                       oct(mode or 0)))
     return pid if agent.up else 0
 
 
@@ -351,7 +358,7 @@ def build(agent):
     with open(os.path.join(agent.work, "out", "step.py"), "w", encoding="utf-8") as fh:
         fh.write(STEP)
     answer = agent("run", "out/step.py")
-    check("build step 2 from a file, run out/step.py: toon, pbr, flat, add, key, camera, exit 0, "
+    check("build step 2 from a file, run out/step.py: pbr, flat, add, key, camera, exit 0, "
           "one line on what it added", answer.code == 0 and not answer.out and answer.err ==
           "+ Ball, Box, Camera, Camera Target +1 more; + material Blue, Grass, Red\n",
           answer.short())
@@ -458,8 +465,10 @@ def render(agent):
     names = sorted(os.listdir(frames)) if os.path.isdir(frames) else []
     expected = ["{:04d}.png".format(frame) for frame in range(1, FRAMES + 1)]
     sizes = {picture_size(os.path.join(frames, name)) for name in names}
-    check("render out/frames: one line, 8 PNG frames of 320x180",
-          answer.code == 0 and one_line(answer.text) and names == expected and
+    # A render longer than 5 s also says how far it is ("... 7/8 frames after 5 s").
+    said = "".join(line for line in answer.text.splitlines(True) if not line.startswith("... "))
+    check("render out/frames: one line (and the progress), 8 PNG frames of 320x180",
+          answer.code == 0 and one_line(said) and names == expected and
           sizes == {(WIDTH, HEIGHT)},
           "{:s}; {:d} files of {}".format(answer.short(), len(names), sorted(sizes)))
     try:
@@ -560,9 +569,10 @@ def stats(agent):
             ("pixels", PIXEL_LIMIT, "about 1275 tokens for 4 pictures")):
         check("cost: {:s} at most {:d} ({:s})".format(key, limit, why), got[key] <= limit,
               str(got[key]))
-    # A command is one request; the helpers are sent once per Blender.
-    check("cost: one request to Blender per command, and one to load the helpers",
-          got["requests"] <= got["commands"] + 1,
+    # A command is one request; the helpers are loaded once per Blender: from the compiled ones
+    # kept (wave 26), else sent, compiled and kept, one request more.
+    check("cost: one request to Blender per command, and two to load the helpers",
+          got["requests"] <= got["commands"] + 2,
           "{:d} requests for {:d} commands".format(got["requests"], got["commands"]))
     return got
 
@@ -595,7 +605,10 @@ def end(agent, pid):
     check("the Blender process is gone", not pid_alive(pid), str(pid))
     running = processes_of(session)
     check("nothing of this session is left running", not running, str(running))
-    left = sorted(os.listdir(session)) if os.path.isdir(session) else []
+    # The compiled helpers stay for the next Blender (wave 26).
+    # Kept on purpose: the compiled helpers and what renders took (render --estimate learns).
+    left = sorted(set(os.listdir(session)) - {"kit-cache", "renders.jsonl"}) \
+        if os.path.isdir(session) else []
     check("no session, output, checkpoint or usage file is left behind", not left, " ".join(left))
     answer = agent("ping")
     check("ping after stop: no Blender, exit 2, one line",
@@ -624,8 +637,14 @@ def main():
     work = tempfile.mkdtemp(prefix="aif-e2e-work-")
     session = tempfile.mkdtemp(prefix="aif-e2e-session-")
     os.chmod(session, 0o700)
-    env = dict(os.environ, BLENDER_AI_FIRST_DIR=session, BLENDER_AI_FIRST_PORT="0")
+    env = dict(os.environ, BLENDER_AI_FIRST_DIR=session)
     env.pop("BLENDER_AI_FIRST_BLENDER", None)
+    # The channel as an agent gets it: a Unix socket in the session directory, where there is
+    # one; Windows has none, 0 takes any free port there, not the one of another Blender.
+    if os.name == "nt":
+        env["BLENDER_AI_FIRST_PORT"] = "0"
+    else:
+        env.pop("BLENDER_AI_FIRST_PORT", None)
     agent = Agent(work, env)
     pid, got = 0, {}
     try:
@@ -646,7 +665,7 @@ def main():
         for number in [pid] + (processes_of(session) or []):
             if pid_alive(number):
                 try:
-                    os.kill(number, signal.SIGKILL)
+                    os.kill(number, KILL)
                 except OSError:
                     pass
         if keep:

@@ -1,0 +1,135 @@
+# Every test against Blender's daily builds: the next version (alpha) and the newest stable
+# branch, as the Blender program rather than the bpy module; and on ARM: Windows on ARM with the
+# bpy module (macOS on ARM runs with every push). Blender has no build for Linux on ARM: there
+# the tests that need no Blender run, the client is plain Python. What the next Blender changes
+# shows here first. Not on every push: a daily build changes every day, red here means Blender
+# moved, not that a commit broke something. tests/daily_build.py takes the build.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main, "ccr-*", "claude/**"]
+    paths: [".github/workflows/nightly.yml", "tests/daily_build.py"]
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  daily:
+    name: daily ${{ matrix.cycle }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, arch: x86_64, cycle: any}
+          - {os: ubuntu-latest, arch: x86_64, cycle: stable}
+          - {os: ubuntu-24.04-arm, arch: arm64, cycle: any}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Libraries Blender loads
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libx11-6 libxrender1 libxxf86vm1 \
+            libxfixes3 libxi6 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libglx-mesa0 \
+            libgl1-mesa-dri libgomp1
+      - name: The newest daily build
+        id: build
+        run: python tests/daily_build.py --arch ${{ matrix.arch }} --cycle ${{ matrix.cycle }} --dir "$RUNNER_TEMP/blender" >> "$GITHUB_OUTPUT"
+      - name: doctor
+        if: steps.build.outputs.blender != ''
+        continue-on-error: true
+        run: python client.py doctor --blender "${{ steps.build.outputs.blender }}"
+      - name: tests (Blender ${{ steps.build.outputs.version }})
+        if: steps.build.outputs.blender != ''
+        run: python -u tests/run_all.py "${{ steps.build.outputs.blender }}"
+        env:
+          PYTHONIOENCODING: utf-8
+          AIF_TEST_TIMEOUT: "900"
+      - name: the client without a Blender (none for this platform)
+        if: steps.build.outputs.blender == ''
+        run: |
+          echo "::notice::No Blender for Linux ${{ matrix.arch }}: only the tests that need none"
+          python -u tests/test_static.py
+      - name: Pictures of failed visual tests
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: failed-daily-${{ matrix.cycle }}-${{ matrix.arch }}
+          path: tests/refs/failed/
+
+  windows-arm:
+    name: Windows on ARM, bpy 5.3
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: "3.13"
+          architecture: arm64
+      - name: bpy 5.3
+        run: python -m pip install -q "bpy==5.3.*"
+      # As on Windows x64 (tests.yml): Mesa's OpenGL on Direct3D 12 WARP, here an ARM64 build.
+      # mesa-dist-win has none (its archives hold x64 and x86); mmozeiko/build-mesa has. Each
+      # archive is searched for an opengl32.dll whose PE header says ARM64 (0xAA64), a d3d12
+      # build first; Direct3D 12 compiles shaders with dxil.dll, from the Windows SDK. doctor
+      # then says whether Blender draws: if not with d3d12, llvmpipe; if not at all, Cycles
+      # stands in (BLENDER_AI_FIRST_GPU=off).
+      - name: OpenGL on the CPU, Mesa for ARM64
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          function Machine($path) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            return [BitConverter]::ToUInt16($bytes, $pe + 4)
+          }
+          gh release download -R mmozeiko/build-mesa -p "*arm64*" -D mesa-arm64
+          $found = $null
+          $archives = Get-ChildItem mesa-arm64 -File | Sort-Object { -not ($_.Name -match "d3d12") }
+          foreach ($archive in $archives) {
+            $dir = "mesa-arm64\" + $archive.BaseName
+            7z x $archive.FullName "-o$dir" -y | Out-Null
+            foreach ($dll in Get-ChildItem $dir -Recurse -Filter opengl32.dll) {
+              "{0}: machine 0x{1:X4}" -f $dll.FullName, (Machine $dll.FullName)
+              if (-not $found -and (Machine $dll.FullName) -eq 0xAA64) { $found = $dll.Directory }
+            }
+          }
+          $python = Split-Path "${{ steps.python.outputs.python-path }}"
+          if (-not $found) {
+            "::warning::No Mesa for ARM64: Blender cannot draw, Cycles stands in"
+            "BLENDER_AI_FIRST_GPU=off" >> $env:GITHUB_ENV
+            exit 0
+          }
+          "Mesa for ARM64: $($found.FullName)"
+          Get-ChildItem $found.FullName -Filter *.dll | Copy-Item -Destination $python
+          $dxil = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Redist" -Recurse -Filter dxil.dll -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "arm64" } | Select-Object -First 1
+          if ($dxil) { "dxil.dll: $($dxil.FullName)"; Copy-Item $dxil.FullName $python } else { "no dxil.dll for ARM64" }
+          foreach ($driver in "d3d12", "llvmpipe") {
+            $env:GALLIUM_DRIVER = $driver
+            $text = python client.py doctor --blender "${{ steps.python.outputs.python-path }}" 2>&1 | Out-String
+            ($text -split "`n") | Where-Object { $_ -match "^(ok|W|E) gpu" }
+            if ($text -notmatch "(?m)^E gpu") { "GALLIUM_DRIVER=$driver" >> $env:GITHUB_ENV; exit 0 }
+          }
+          "::warning::Mesa for ARM64 does not let Blender draw: Cycles stands in"
+          "BLENDER_AI_FIRST_GPU=off" >> $env:GITHUB_ENV
+      - name: doctor
+        continue-on-error: true
+        run: python client.py doctor --blender "${{ steps.python.outputs.python-path }}"
+      - name: tests
+        run: python -u tests/run_all.py "${{ steps.python.outputs.python-path }}"
+        env:
+          PYTHONIOENCODING: utf-8
+          AIF_TEST_TIMEOUT: "900"

@@ -1,0 +1,8 @@
+.git
+.claude/worktrees
+**/__pycache__
+out
+tests
+*.blend
+build
+*.egg-info

@@ -57,11 +57,13 @@ def test_do():
     code, text = cli("do", "stop; scene")
     check("start, stop, stats and do are no part of do: one line", code == 1 and
           "do runs commands on the Blender that runs, not stop" in text, text.strip())
-    alone = sum(process(*argv)[2] for argv in (["scene"], ["inspect", "Ball"], ["check"],
-                                              ["inspect", "Box"]))
-    code, _text, together = process("do", "scene; inspect Ball; check; inspect Box")
+    # The best of three of each: a CI runner that shares its cores takes 50 ms now and then.
+    alone = min(sum(process(*argv)[2] for argv in (["scene"], ["inspect", "Ball"], ["check"],
+                                                  ["inspect", "Box"])) for _ in range(3))
+    runs = [process("do", "scene; inspect Ball; check; inspect Box") for _ in range(3)]
+    together = min(seconds for _code, _text, seconds in runs)
     check("one do of four commands takes less time than the four calls",
-          code == 0 and together < 0.8 * alone, "{:.2f} s vs {:.2f} s".format(together, alone))
+          all(code == 0 for code, _text, _seconds in runs) and together < 0.8 * alone, "{:.2f} s vs {:.2f} s".format(together, alone))
 
 
 def test_stats():
