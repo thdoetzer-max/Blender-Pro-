@@ -123,6 +123,19 @@ def test_dangling(agent):
     check("their ID removed, in the step or before; data removed from an object that stays: "
           "checkpoint, undo, restore work, Blender stays", found == [0, 0, 0] and code == 0 and
           json.loads(out)["pid"] == pid, "{} {}".format(found, out + err))
+    # Data inside data that goes while its ID stays: the inputs of a node removed from its tree,
+    # the settings of a modifier removed from its object.
+    code, out, err = agent("run", "-c", "tree = bpy.data.node_groups.new('T', 'GeometryNodeTree')"
+                           "\nnode = tree.nodes.new('GeometryNodeSetPosition')\nins = node.inputs"
+                           "\nkept = add('cube', flat('K', '#808080'), 'Kept')\n"
+                           "cloth = kept.modifiers.new('C', 'CLOTH')\nsettings = cloth.settings\n"
+                           "tree.nodes.remove(node)\nkept.modifiers.remove(cloth)\n"
+                           "paths = _aif['_safe_paths'](globals())\n"
+                           "result = [paths['ins'], paths['settings'], paths['tree']]\n"
+                           "del paths")
+    check("data inside data removed from an ID that stays (a node's inputs, a modifier's "
+          "settings): not read, its ID still is", code == 0 and
+          out.strip() == '["","","bpy.data.node_groups[\'T\']"]', out + err)
     agent("run", "-c", "objects = bpy.data.objects\nrender = bpy.context.scene.render")
     agent("checkpoint", "M")
     agent("run", "-c", "add('cube', flat('More', '#808080'), 'More')")

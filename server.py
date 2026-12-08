@@ -1368,6 +1368,61 @@ def _reloaded(ids):
 LIVE_MAX = 20000
 
 
+# Data looked at, at most, to find whether data is still part of its ID (_reachable); and how
+# deep, in pointers and collections, from the ID.
+REACH_MAX = 20000
+REACH_DEPTH = 6
+
+
+def _reachable(root, address):
+    """
+    Whether the data at `address` is still part of the ID `root`: True once it is found among
+    the data reached from the ID by its pointers and collections (not into other IDs); False
+    when it is not there; None when that cannot be known (REACH_MAX, REACH_DEPTH, a collection
+    longer than LIVE_MAX or one that could not be read on the way). Data inside an ID can
+    go while the ID stays (a modifier's inputs when its node group changes, a node removed):
+    its Python object then points to freed memory, so only data found here is read.
+    """
+    from collections import deque
+
+    todo, seen, partial = deque([(root, 0)]), set(), False
+    while todo:
+        struct, depth = todo.popleft()
+        try:
+            pointer = struct.as_pointer()
+        except ReferenceError:
+            continue
+        if pointer == address:
+            return True
+        if pointer in seen:
+            continue
+        if depth >= REACH_DEPTH:
+            partial = True
+            continue
+        seen.add(pointer)
+        if len(seen) > REACH_MAX:
+            return None
+        for prop in struct.bl_rna.properties:
+            if prop.type not in ('POINTER', 'COLLECTION') or prop.identifier == "rna_type" or \
+                    getattr(prop, "is_deprecated", False):
+                continue
+            try:
+                item = getattr(struct, prop.identifier)
+                if prop.type == 'POINTER':
+                    items = () if item is None or isinstance(item, bpy.types.ID) else (item,)
+                elif len(item) > LIVE_MAX:
+                    items, partial = (), True
+                else:
+                    items = item
+                for each in items:
+                    if isinstance(each, bpy.types.bpy_struct) and \
+                            not isinstance(each, bpy.types.ID):
+                        todo.append((each, depth + 1))
+            except Exception:
+                partial = True
+    return None if partial else False
+
+
 def _id_collections(found=[]):
     """The names of the collections of bpy.data that hold IDs."""
     if not found:
@@ -1603,13 +1658,17 @@ def _safe_texts(values):
                 # Its ID went, another may be at its address now.
                 text = ""
             elif owner is not None:
-                if owner in ids:
+                # Its ID is there, but the data itself may have gone (_reachable): its address
+                # must still be reached from the ID. A collection's is that of what holds it.
+                reached = owner in ids and (owner == inside or (
+                    inside is not None and _reachable(ids[owner], inside)))
+                if reached:
                     try:
                         text = repr(value)
                     except ReferenceError:
                         text = ""
                 else:
-                    text = ""
+                    text = None if reached is None else ""
         texts.append(text)
     return texts
 

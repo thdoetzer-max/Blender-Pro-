@@ -62,7 +62,8 @@ Warnings about your code come on stderr: fix them, they mean deprecated or wrong
       or degrees, sharper edges stay (cylinder, cone: 30); ink_width: an outline;
       shadow=False: casts none; **op goes to the mesh operator (size=, radius=, depth=, ...)
   text(body, mat, name=None, loc=(0,0,0), rot=(90,0,0), size=1, extrude=0.05,
-      align="CENTER")   3D text centered on loc, read from -Y
+      align="CENTER", bevel=0, font=None, mesh=False)   3D text centered on loc, read from
+      -Y; bevel: round edges; font: a .ttf/.otf file; mesh: a mesh object (for modifiers)
   finish(mat, smooth=True, name=None)   give the object a bpy.ops ..._add() just made the
       material, smoothing (as in add) and name; returns it
   parent(child, parent)   child keeps its place in the world; parent None: unparent
@@ -90,7 +91,8 @@ Helpers that make something return it. scatter and ring run again replace their 
   place_on(ob, target=None, gap=0.0)   move ob up or down until its lowest point rests on the
       target (first over its middle if not over it), else on what is below it, else z=0;
       a sphere added at z=0 is half sunk
-Mesh data, bmesh, UV, origin, bpy.ops without a context error: help mesh.
+Mesh data, bmesh, UV, origin, bpy.ops without a context error: help mesh. Round edges,
+subdivide, thickness, fewer faces: help detail. Rooms, stairs, terrain, rocks: help parts.
 ## mesh: mesh data, bmesh, UV, origin; bpy.ops without "poll() failed, context is incorrect"
   mesh(name, verts, faces=(), edges=(), mat=None, loc=(0,0,0))   object from vertices and
       faces (lists of vertex indices), checked; closed shapes get outward normals
@@ -129,6 +131,33 @@ The data API needs no context: prefer it where there is one (ob.location, modifi
   mirror(ob, axis="X", bisect=False)   Mirror modifier at the origin, axis "X", "XY" ...;
       bisect: cut at the plane first
 Run again, each changes what has its name: no copies.
+## detail: round edges, subdivide, thickness, fewer faces, remesh
+  bevel(ob, width=None, segments=3, angle=30)   round the edges sharper than angle (degrees);
+      width in meters, None: 5 % of the thinnest side; smooth, flat sides stay flat
+  subdivide(ob, levels=2, simple=False, render=None)   smoother, each level 4 times the
+      faces; render: the levels in renders (None: the same); simple: the shape kept
+  solidify(ob, thickness=0.02, offset=-1, even=True)   a surface made thick (meters); offset
+      -1 behind the normals, 1 in front, 0 both ways
+  decimate(ob, ratio=None, faces=None)   fewer faces, the shape kept: ratio of the triangles
+      kept, or about faces triangles; the modifier's face_count says how many
+  remesh(ob, voxel=None, smooth=True)   one closed surface of even faces, voxel meters (None:
+      1/64 of the longest side): overlapping parts become one
+Each is a modifier, returned and set again when run again. Sizes are meters in the world (an
+uneven scale goes into the mesh first); past 2 million faces an error says what fits.
+## parts: rooms, stairs, terrain, rocks
+  room(width=4, depth=4, height=2.6, wall=0.15, doors=(), windows=(), mat=None, floor=True,
+      ceiling=False, name="Room", loc=(0,0,0))   walls round width x depth inside, on loc;
+      doors [(side, along, w, h)], windows [(side, along, w, h, sill=0.9)]; side N S E W
+      (+y -y +x -x), along: from the wall's middle (x on N S, y on E W); floor, ceiling:
+      True, False or a material; returns the walls, floor and ceiling their children
+  stairs(steps=10, width=1, rise=0.18, run=0.28, mat=None, name="Stairs", loc=(0,0,0),
+      rot_z=0)   solid stairs up along +y from loc, centered on x; the top at steps * rise
+  terrain(size=20, height=2, seed=0, detail=64, roughness=0.5, mat=None, name="Terrain",
+      loc=(0,0,0))   hills: size x size meters, detail squares a side, z 0 to height;
+      roughness 0 smooth to 1 rugged; UVs
+  rock(size=1, seed=0, detail=3, roughness=0.4, mat=None, name="Rock", loc=(0,0,0))   a
+      stone size long, flat base resting on loc; detail 1 to 5
+The same seed makes the same shape, another seed another one. Run again: replaced.
 ## materials: colors and materials
   col(color)   linear (r, g, b) for bpy, from "#rrggbb", "#rgb" or sRGB (r, g, b) 0-1
   flat(name, color, strength=1)   material with one unlit color
@@ -623,15 +652,23 @@ def add(kind, mat, name=None, loc=(0, 0, 0), rot=(0, 0, 0), scale=None, smooth=N
 
 
 def text(body, mat, name=None, loc=(0, 0, 0), rot=(90, 0, 0), size=1.0, extrude=0.05,
-         align="CENTER"):
-    """3D text. Standing up by default, so that a camera on the -Y side can read it."""
+         align="CENTER", bevel=0.0, font=None, mesh=False):
+    """3D text. Standing up by default, so that a camera on the -Y side can read it. bevel:
+    rounded edges that deep; font: a .ttf or .otf file; mesh: a mesh object instead of a text
+    object, for modifiers, booleans and bmesh (the letters can no longer be edited)."""
     mat = _mat(mat)
+    if font is not None and not os.path.isfile(font):
+        raise ValueError("text: no font file {:s} (.ttf, .otf)".format(os.path.abspath(font)))
     data = bpy.data.curves.new(name or "Text", 'FONT')
     data.body = body
     data.size = size
     data.extrude = extrude
+    data.bevel_depth = bevel
+    data.bevel_resolution = 2 if bevel else 0
     data.align_x = align.upper()
     data.align_y = 'CENTER'
+    if font is not None:
+        data.font = bpy.data.fonts.load(os.path.abspath(font), check_existing=True)
     if mat is not None:
         data.materials.append(mat)
     ob = bpy.data.objects.new(name or "Text", data)
@@ -640,7 +677,24 @@ def text(body, mat, name=None, loc=(0, 0, 0), rot=(90, 0, 0), size=1.0, extrude=
         _replace(name, ob)
     ob.location = loc
     ob.rotation_euler = _radians(rot)
-    return ob
+    return _as_mesh(ob) if mesh else ob
+
+
+def _as_mesh(ob):
+    """A mesh object in place of a curve or text object: its shape as it shows, the same name,
+    place and materials; the old object and its data go."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    data = bpy.data.meshes.new_from_object(ob.evaluated_get(depsgraph),
+                                           preserve_all_data_layers=True, depsgraph=depsgraph)
+    new = bpy.data.objects.new(ob.name, data)
+    for collection in ob.users_collection:
+        collection.objects.link(new)
+    new.matrix_world = ob.matrix_world.copy()
+    name = ob.name
+    _remove([ob])
+    new.name = name
+    _name_data(new)
+    return new
 
 
 def _strips(editor):
@@ -2270,6 +2324,366 @@ def mirror(ob, axis="X", bisect=False):
                     use_bisect_axis=flags if bisect else (False, False, False))
 
 
+# -----------------------------------------------------------------------------
+# Detail: the modifiers an agent reaches for most, with sizes in meters in the world
+
+# Faces a modifier may make at most: more stalls every look and render of the scene.
+FACES_MAX = 2000000
+
+
+def _modifier_mesh(ob, what):
+    """The mesh object of an object or a name; else one line on how it becomes one."""
+    ob = _object_of(ob)
+    if ob.type != 'MESH':
+        raise ValueError("{:s}: {:s} is a {:s}, not a mesh: op('object.convert', {!r}, "
+                         "target='MESH') makes it one".format(what, ob.name, ob.type, ob.name))
+    return ob
+
+
+def _uneven(values):
+    sizes = [abs(value) for value in values]
+    return max(sizes) - min(sizes) > 1e-6 * max(sizes)
+
+
+def _world_scale(ob, what):
+    """The one factor from the object's own units to meters in the world. A scale that differs
+    by axis is applied to its mesh first where that changes nothing else (its own mesh, no
+    children, no animation): a width in the modifier would else differ by axis."""
+    if _uneven(ob.matrix_world.to_scale()) and _uneven(ob.scale):
+        keys = ob.animation_data is not None and ob.animation_data.action is not None
+        if ob.data.users == 1 and not ob.children and not keys:
+            ob.data.transform(Matrix.Diagonal([abs(c) for c in ob.scale]).to_4x4(),
+                              shape_keys=True)
+            ob.scale = [math.copysign(1.0, c) for c in ob.scale]
+            bpy.context.view_layer.update()
+    scale = ob.matrix_world.to_scale()
+    if _uneven(scale):
+        raise ValueError("{:s}: {:s} is scaled unevenly ({:s}), the {:s} would differ by axis: "
+                         "apply(ob) first".format(what, ob.name, ", ".join(
+                             "{:.3g}".format(c) for c in scale), what))
+    return abs(scale[0])
+
+
+def _shown_without(ob, kind):
+    """(faces, triangles, area in its own units) of the mesh the object shows without the
+    modifier of `kind` that modifier() names and sets again."""
+    mod = ob.modifiers.get(bpy.types.Modifier.bl_rna.properties["type"].enum_items[kind].name)
+    shown = mod.show_viewport if mod is not None else None
+    if mod is not None:
+        mod.show_viewport = False
+    try:
+        evaluated = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        polygons = evaluated.data.polygons
+        return (len(polygons), sum(len(p.vertices) - 2 for p in polygons),
+                sum(p.area for p in polygons))
+    finally:
+        if mod is not None:
+            mod.show_viewport = shown
+
+
+def bevel(ob, width=None, segments=3, angle=30):
+    """Round the edges sharper than `angle` degrees: a Bevel modifier. width in meters in the
+    world, None: 5 % of the thinnest side of the object. Smooth shading with hardened normals:
+    the bevels look round, the flat sides stay flat. Returns the modifier."""
+    ob = _modifier_mesh(ob, "bevel")
+    if not isinstance(segments, int) or segments < 1:
+        raise ValueError("bevel: segments is a whole number of 1 or more, not {!r}".format(
+            segments))
+    if not 0 < angle <= 180:
+        raise ValueError("bevel: angle is in degrees, over 0 up to 180, not {!r}".format(angle))
+    scale = _world_scale(ob, "bevel")
+    if width is None:
+        sides = [side for side in ob.dimensions if side > 1e-6]
+        if not sides:
+            raise ValueError("bevel: {:s} has no size, give the width".format(ob.name))
+        width = 0.05 * min(sides)
+    if width <= 0:
+        raise ValueError("bevel: width is in meters, over 0, not {!r}".format(width))
+    ob.data.shade_smooth()
+    return modifier(ob, "BEVEL", width=width / scale, segments=segments, limit_method='ANGLE',
+                    angle_limit=math.radians(angle), harden_normals=True)
+
+
+def solidify(ob, thickness=0.02, offset=-1, even=True):
+    """Give a surface a thickness in meters: a Solidify modifier. offset -1: it grows behind the
+    normals (inward on a closed shape), 1 in front, 0 both ways. even: the same thickness at
+    corners. Returns the modifier."""
+    ob = _modifier_mesh(ob, "solidify")
+    if not thickness:
+        raise ValueError("solidify: thickness 0 adds nothing")
+    if not -1 <= offset <= 1:
+        raise ValueError("solidify: offset is -1 to 1, not {!r}".format(offset))
+    scale = _world_scale(ob, "solidify")
+    return modifier(ob, "SOLIDIFY", thickness=thickness / scale, offset=offset,
+                    use_even_offset=even, use_quality_normals=True)
+
+
+def subdivide(ob, levels=2, simple=False, render=None):
+    """Smoother: a Subdivision Surface modifier, `levels` in the viewport and `render` (None: the
+    same) in renders, each level four times the faces. simple: the faces split, the shape kept.
+    Smooth shading unless simple. Past FACES_MAX: an error that names the level that fits.
+    Returns the modifier."""
+    ob = _modifier_mesh(ob, "subdivide")
+    render = levels if render is None else render
+    for value in (levels, render):
+        if not isinstance(value, int) or not 0 <= value <= 6:
+            raise ValueError("subdivide: levels are 0 to 6, not {!r}".format(value))
+    faces = max(1, _shown_without(ob, "SUBSURF")[0])
+    top = max(levels, render)
+    if faces * 4 ** top > FACES_MAX:
+        fits = max(0, int(math.floor(math.log(FACES_MAX / faces, 4))))
+        raise ValueError("subdivide: {:d} faces at level {:d} make {:d}, over {:d}: level {:d} "
+                         "fits".format(faces, top, faces * 4 ** top, FACES_MAX, fits))
+    if not simple:
+        ob.data.shade_smooth()
+    return modifier(ob, "SUBSURF", levels=levels, render_levels=render,
+                    subdivision_type='SIMPLE' if simple else 'CATMULL_CLARK')
+
+
+def decimate(ob, ratio=None, faces=None):
+    """Fewer faces, the shape kept as far as it goes: a Decimate modifier (collapse). ratio: the
+    share of the triangles kept (0.1: a tenth), or faces: about that many triangles. Returns the
+    modifier; its face_count says how many faces it shows."""
+    ob = _modifier_mesh(ob, "decimate")
+    if (ratio is None) == (faces is None):
+        raise ValueError("decimate: give ratio (0.1 keeps a tenth) or faces (about so many), "
+                         "one of them")
+    if faces is not None:
+        if faces < 4:
+            raise ValueError("decimate: faces is 4 or more, not {!r}".format(faces))
+        ratio = min(1.0, faces / max(1, _shown_without(ob, "DECIMATE")[1]))
+    if not 0 < ratio <= 1:
+        raise ValueError("decimate: ratio is over 0 and up to 1, not {!r}".format(ratio))
+    mod = modifier(ob, "DECIMATE", decimate_type='COLLAPSE', ratio=ratio)
+    # Its face_count is set when the object is evaluated.
+    bpy.context.evaluated_depsgraph_get()
+    return mod
+
+
+def remesh(ob, voxel=None, smooth=True):
+    """One closed surface of even faces: a Remesh modifier (voxels). Joins overlapping parts into
+    one shell, gives a shape faces to sculpt or decimate. voxel: the size of the faces in meters,
+    None: 1/64 of the longest side. Past FACES_MAX: an error that names a voxel that fits.
+    Returns the modifier."""
+    ob = _modifier_mesh(ob, "remesh")
+    scale = _world_scale(ob, "remesh")
+    if voxel is None:
+        voxel = max(ob.dimensions) / 64.0
+    if voxel <= 0:
+        raise ValueError("remesh: voxel is in meters, over 0, not {!r}".format(voxel))
+    area = _shown_without(ob, "REMESH")[2] * scale * scale
+    estimate = area / (voxel * voxel)
+    if estimate > FACES_MAX:
+        raise ValueError("remesh: voxel {:.3g} m makes about {:d} faces, over {:d}: voxel={:.3g} "
+                         "fits".format(voxel, int(estimate), FACES_MAX,
+                                       1.05 * math.sqrt(area / FACES_MAX)))
+    return modifier(ob, "REMESH", mode='VOXEL', voxel_size=voxel / scale, adaptivity=0.0,
+                    use_smooth_shade=smooth)
+
+
+# -----------------------------------------------------------------------------
+# Parts: things built of a few numbers that scenes need again and again
+
+# The walls of room(): the axis along the wall, the side of the room it is on.
+_ROOM_SIDES = {"N": (0, 1), "S": (0, -1), "E": (1, 1), "W": (1, -1)}
+
+
+def _box_mesh(name, low, high):
+    """A closed box mesh from corner low to corner high, normals out."""
+    (x0, y0, z0), (x1, y1, z1) = low, high
+    verts = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+             (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+    faces = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    data = bpy.data.meshes.new(name)
+    data.from_pydata(verts, [], faces)
+    data.update()
+    return data
+
+
+def _room_openings(kind, openings, width, depth, height, wall):
+    """[(low, high)] of the boxes that cut the openings, in the room's own space, checked."""
+    boxes = []
+    for number, opening in enumerate(openings, 1):
+        try:
+            side, along, wide, high, *rest = opening
+        except (TypeError, ValueError):
+            raise ValueError("room: {:s} {:d} is (side, along, width, height{:s}), not {!r}"
+                             .format(kind, number, ", sill" if kind == "window" else "",
+                                     opening)) from None
+        side = str(side).upper()
+        if side not in _ROOM_SIDES:
+            raise ValueError("room: {:s} {:d}: side is N, S, E or W (+y, -y, +x, -x), not {!r}"
+                             .format(kind, number, opening[0]))
+        sill = (rest[0] if rest else 0.9) if kind == "window" else 0.0
+        axis, sign = _ROOM_SIDES[side]
+        length = depth if axis else width
+        if wide <= 0 or high <= 0 or abs(along) + wide / 2 > length / 2 - 0.01:
+            raise ValueError("room: {:s} {:d} on {:s}: {:g} m wide at {:g} from the middle does "
+                             "not fit the wall, {:g} m long inside".format(
+                                 kind, number, side, wide, along, length))
+        if sill < 0 or sill + high > height - 0.01:
+            raise ValueError("room: {:s} {:d} on {:s}: {:g} m up to {:g} m reaches the top of the "
+                             "wall, {:g} m".format(kind, number, side, sill, sill + high, height))
+        middle = (depth if axis == 0 else width) / 2 + wall / 2
+        lo, hi = [0.0, 0.0, sill - (0.1 if sill == 0 else 0.0)], [0.0, 0.0, sill + high]
+        across = 1 - axis
+        lo[axis], hi[axis] = along - wide / 2, along + wide / 2
+        lo[across], hi[across] = sign * middle - wall, sign * middle + wall
+        boxes.append((tuple(lo), tuple(hi)))
+    return boxes
+
+
+def room(width=4.0, depth=4.0, height=2.6, wall=0.15, doors=(), windows=(), mat=None,
+         floor=True, ceiling=False, name="Room", loc=(0, 0, 0)):
+    """Four walls round a space width (x) by depth (y) meters inside, height high and wall thick,
+    standing on loc (the floor's top). doors [(side, along, width, height)], windows [(side,
+    along, width, height, sill)] (sill 0.9 left out) are cut through: side N S E W is the wall
+    at +y -y +x -x, along the place from the middle of that wall (x on N and S, y on E and W).
+    floor and ceiling: True, False or a material of their own. Returns the walls; the floor and
+    ceiling are their children."""
+    if min(width, depth, height, wall) <= 0:
+        raise ValueError("room: width, depth, height and wall are meters over 0")
+    cuts = (_room_openings("door", doors, width, depth, height, wall) +
+            _room_openings("window", windows, width, depth, height, wall))
+    w, d = width / 2, depth / 2
+    outer = [(-w - wall, -d - wall), (w + wall, -d - wall), (w + wall, d + wall),
+             (-w - wall, d + wall)]
+    walls = extrude(name, [outer, [(-w, -d), (w, -d), (w, d), (-w, d)]], height, mat)
+    for number, (low, high) in enumerate(cuts):
+        cutter = bpy.data.objects.new("{:s} Cut {:d}".format(name, number),
+                                      _box_mesh("{:s} Cut {:d}".format(name, number), low, high))
+        bpy.context.collection.objects.link(cutter)
+        boolean(walls, cutter, apply=True)
+    walls.location = loc
+    for part, given, z in (("Floor", floor, (-0.05, 0.0)), ("Ceiling", ceiling,
+                                                            (height, height + 0.05))):
+        old = bpy.data.objects.get("{:s} {:s}".format(name, part))
+        if not given:
+            if old is not None:
+                _remove([old])
+            continue
+        slab = extrude("{:s} {:s}".format(name, part), outer, z[1] - z[0],
+                       mat if given is True else given, loc=(loc[0], loc[1], loc[2] + z[0]))
+        parent(slab, walls)
+    return walls
+
+
+def stairs(steps=10, width=1.0, rise=0.18, run=0.28, mat=None, name="Stairs", loc=(0, 0, 0),
+           rot_z=0):
+    """A solid flight of stairs up along +y from loc, width wide (x, centered): steps steps,
+    each rise high and run deep; the top at steps * rise, steps * run long. rot_z turns it
+    (degrees). Returns it."""
+    if not isinstance(steps, int) or steps < 1:
+        raise ValueError("stairs: steps is a whole number of 1 or more, not {!r}".format(steps))
+    if min(width, rise, run) <= 0:
+        raise ValueError("stairs: width, rise and run are meters over 0")
+    profile = [(0.0, 0.0)]
+    for step in range(steps):
+        profile += [(step * run, (step + 1) * rise), ((step + 1) * run, (step + 1) * rise)]
+    profile.append((steps * run, 0.0))
+    # The side view in x, y pushed along z, then turned: x the width, y forward, z up.
+    ob = extrude(name, profile, width, mat, loc=loc, rot=(0, 0, rot_z))
+    ob.data.transform(Matrix(((0, 0, 1, -width / 2), (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1))))
+    ob.data.update()
+    return ob
+
+
+def _noise_at(point, offset, octaves, roughness):
+    """Fractal noise -1 to 1 at a point: octaves of Perlin noise, each twice as fine and
+    `roughness` as strong as the one before."""
+    from mathutils import noise
+    value = total = 0.0
+    amplitude = 1.0
+    for octave in range(octaves):
+        value += amplitude * noise.noise(point * (2.0 ** octave) + offset)
+        total += amplitude
+        amplitude *= roughness
+    return value / total
+
+
+def terrain(size=20.0, height=2.0, seed=0, detail=64, roughness=0.5, mat=None, name="Terrain",
+            loc=(0, 0, 0)):
+    """Rolling ground: a grid size by size meters of detail by detail squares, centered on loc,
+    raised by fractal noise from 0 to height. seed: another landscape; roughness 0 to 1: smooth
+    hills to rugged ones. UVs, smooth shading. Returns it."""
+    if not isinstance(detail, int) or not 1 <= detail <= 512:
+        raise ValueError("terrain: detail is 1 to 512 squares a side, not {!r}".format(detail))
+    if not 0 <= roughness <= 1:
+        raise ValueError("terrain: roughness is 0 to 1, not {!r}".format(roughness))
+    if size <= 0 or height < 0:
+        raise ValueError("terrain: size over 0, height 0 or more")
+    rng = random.Random(seed)
+    offset = Vector([rng.uniform(-500.0, 500.0) for _axis in range(3)])
+    count = detail + 1
+    # About four hills across, whatever the size.
+    points = [(size * (i / detail - 0.5), size * (j / detail - 0.5))
+              for j in range(count) for i in range(count)]
+    values = [_noise_at(Vector((x, y, 0.0)) * (4.0 / size), offset, 6, roughness)
+              for x, y in points]
+    low, high = min(values), max(values)
+    span = (high - low) or 1.0
+    verts = [(x, y, height * (value - low) / span) for (x, y), value in zip(points, values)]
+    faces = [(j * count + i, j * count + i + 1, (j + 1) * count + i + 1, (j + 1) * count + i)
+             for j in range(detail) for i in range(detail)]
+    data = bpy.data.meshes.new(name)
+    data.from_pydata(verts, [], faces)
+    layer = data.uv_layers.new(name="UVMap")
+    corners = [0] * len(data.loops)
+    data.loops.foreach_get("vertex_index", corners)
+    layer.data.foreach_set("uv", [c for index in corners for c in (
+        (index % count) / detail, (index // count) / detail)])
+    data.update()
+    data.shade_smooth()
+    return _shape_object(name, data, mat, loc)
+
+
+def rock(size=1.0, seed=0, detail=3, roughness=0.4, mat=None, name="Rock", loc=(0, 0, 0)):
+    """A stone: a sphere of `detail` (1 to 5) subdivisions dented by noise (roughness 0 to 1),
+    squashed, with a flat base; size meters at its longest side, its lowest point at loc so it
+    lies on the ground there. seed: another stone. Returns it."""
+    import bmesh
+    if not isinstance(detail, int) or not 1 <= detail <= 5:
+        raise ValueError("rock: detail is 1 to 5, not {!r}".format(detail))
+    if not 0 <= roughness <= 1:
+        raise ValueError("rock: roughness is 0 to 1, not {!r}".format(roughness))
+    if size <= 0:
+        raise ValueError("rock: size is meters over 0, not {!r}".format(size))
+    rng = random.Random(seed)
+    offset = Vector([rng.uniform(-500.0, 500.0) for _axis in range(3)])
+    stretch = Vector((1.0, rng.uniform(0.7, 1.0), rng.uniform(0.5, 0.8)))
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=detail, radius=1.0)
+    for vert in bm.verts:
+        normal = vert.co.normalized()
+        dent = _noise_at(normal * 1.5, offset, 4, 0.5)
+        vert.co = normal * (1.0 + 0.9 * roughness * dent)
+        vert.co = Vector([c * s for c, s in zip(vert.co, stretch)])
+    # Chipped: a few flat faces where planes cut it off, the base one of them.
+    cuts = [(Vector((0.0, 0.0, -1.0)), 0.7)] + [
+        (Vector([rng.gauss(0.0, 1.0) for _axis in range(3)]).normalized(),
+         rng.uniform(0.75, 0.92)) for _cut in range(3 + detail)]
+    for normal, keep in cuts:
+        reach = max(vert.co.dot(normal) for vert in bm.verts)
+        plane = keep * reach
+        for vert in bm.verts:
+            over = vert.co.dot(normal) - plane
+            if over > 0:
+                vert.co -= normal * over
+    low = Vector([min(vert.co[i] for vert in bm.verts) for i in range(3)])
+    high = Vector([max(vert.co[i] for vert in bm.verts) for i in range(3)])
+    factor = size / max(high - low)
+    middle = (low + high) / 2
+    for vert in bm.verts:
+        vert.co = Vector(((vert.co.x - middle.x) * factor, (vert.co.y - middle.y) * factor,
+                          (vert.co.z - low.z) * factor))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    data = bpy.data.meshes.new(name)
+    bm.to_mesh(data)
+    bm.free()
+    _smooth(data, 40)
+    return _shape_object(name, data, mat, loc)
+
+
 # The node groups Blender ships with its data files (datafiles/assets), by file: {path: names}.
 # Read once, when they are asked for.
 _SHAPE_ASSETS = {}
@@ -2396,7 +2810,14 @@ def _shape_tree(target):
     if isinstance(target, (bpy.types.Material, bpy.types.World)):
         return _nodes(target)
     if isinstance(target, bpy.types.Scene):
-        tree = getattr(target, "compositing_node_group", None) or getattr(target, "node_tree", None)
+        effects = getattr(target, "compositor_effects", None)
+        if effects is not None:
+            # Blender 5.3: the compositor is a list of effects, each a node group of its own.
+            active = effects.active or (effects[0] if len(effects) else None)
+            tree = active.node_group if active is not None else None
+        else:
+            tree = getattr(target, "compositing_node_group", None) or \
+                getattr(target, "node_tree", None)
         if tree is None:
             raise ValueError("the scene has no compositor nodes yet")
         return tree

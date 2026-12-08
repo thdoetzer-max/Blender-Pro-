@@ -351,6 +351,16 @@ def test_essentials():
     check("essentials('Vignette'): the compositor group; on a compositor tree a group node with "
           "the inputs, once", vignette == ["CompositorNodeTree", "CompositorNodeGroup", 0.5, 1],
           str(vignette))
+    code, text = error('bpy.context.scene.render.use_compositing = False\npost()\n'
+                       'essentials("Vignette", bpy.context.scene)')
+    check("on a scene without compositor nodes: says so", code == 1 and
+          "the scene has no compositor nodes yet" in text, oneline(text))
+    found = get('post(vignette=0.4)\nnode = essentials("Vignette", bpy.context.scene, '
+                'factor=0.3)\nresult = [node.bl_idname, node.id_data.bl_idname, '
+                'round(node.inputs["Factor"].default_value, 2)]')
+    check("on the scene: a node in the compositor post() made (Blender 5.3: in its effect)",
+          found == ["CompositorNodeGroup", "CompositorNodeTree", 0.3], str(found))
+    get("post()")
     loaded = get('found, wrong = 0, []\n'
                  'for file, names in _aif["_SHAPE_ASSETS"].items():\n'
                  '    for name in names:\n'
