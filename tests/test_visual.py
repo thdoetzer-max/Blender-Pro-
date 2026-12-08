@@ -34,7 +34,9 @@ SHARE = 0.005
 # (MEAN, SHARE) of a scene that differs more between machines: the cloth is simulated, its folds
 # come out a little other on another CPU (0.006 and 1.3 % on a GitHub runner). The bloom of 4.4
 # and 4.5 differs by 0.007 all over the picture, no pixel by 0.1; a bloom of 1.0 for 1.2 by 0.009.
-TOLERANCE = {"cloth": (0.012, 0.03), "post": (0.008, SHARE), "night": (0.008, SHARE)}
+# The boxes of drop tumble in a rigid body simulation: they land a little other on Windows (0.0074
+# and 2.4 % on a GitHub runner, 0.0004 between Linux machines).
+TOLERANCE = {"cloth": (0.012, 0.03), "drop": (0.012, 0.03), "post": (0.008, SHARE), "night": (0.008, SHARE)}
 WIDTH = 192
 
 # The same render everywhere: Cycles on the CPU, few samples, denoised, a fixed seed, WIDTH

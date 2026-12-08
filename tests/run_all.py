@@ -36,7 +36,9 @@ TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py
          "test_recipes.py", "test_rigging.py", "test_roadmap.py", "test_shapes.py",
          "test_speed.py", "test_textures.py", "test_tokens.py", "test_undo.py", "test_verify.py",
          "test_visual.py", "test_watch.py", "test_history.py",
-         "test_sandbox.py", "test_perf.py", "test_e2e.py", "test_run_all.py"]
+         "test_sandbox.py", "test_sandbox_escape.py", "test_perf.py", "test_e2e.py",
+         "test_unused.py", "test_longrun.py",
+         "test_run_all.py"]
 
 
 def annotate(name, lines):
