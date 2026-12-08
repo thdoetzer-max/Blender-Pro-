@@ -26,7 +26,7 @@ TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py
          "test_compositing.py", "test_critique.py", "test_doctor.py", "test_gpu.py",
          "test_headless.py", "test_help.py", "test_helpers.py", "test_hints.py", "test_jobs.py",
          "test_kit.py", "test_kit_fixes.py", "test_light_camera.py", "test_modelling.py",
-         "test_nogpu.py", "test_output.py", "test_package.py", "test_parallel.py", "test_parts.py", "test_arrange.py", "test_surfaces.py",
+         "test_nogpu.py", "test_output.py", "test_package.py", "test_parallel.py", "test_parts.py", "test_arrange.py", "test_surfaces.py", "test_lookdev.py",
          "test_physics.py", "test_qc.py", "test_qc_fixes.py", "test_qc_more.py",
          "test_recipes.py", "test_rigging.py", "test_roadmap.py", "test_shapes.py",
          "test_speed.py", "test_textures.py", "test_tokens.py", "test_undo.py", "test_verify.py",
@@ -112,6 +112,19 @@ def main():
             continue
         start = time.monotonic()
         code, out, late = run_test(path, args, timeout)
+        # Blender 4.x crashes now and then inside its own code (a signal: code -11): a file that
+        # failed with such a crash runs once more, the crash shown. A crash in every run still
+        # fails; a test that crashes Blender on purpose and passes runs once.
+        crashed = re.search(r"Blender ended with code (-\d+)", out)
+        passed_first = code == 0 and "all passed" in out and not re.search(r"^FAIL  ", out, re.M)
+        if crashed and not late and not passed_first and \
+                os.environ.get("AIF_TEST_RETRY", "1") != "0":
+            print(failure_text(out))
+            print("{:s}: Blender crashed (code {:s}), the file runs once more".format(
+                name, crashed.group(1)), flush=True)
+            code, out, late = run_test(path, args, timeout)
+        else:
+            crashed = None
         seconds = time.monotonic() - start
         passed = len(re.findall(r"^ok    ", out, re.M))
         fails = re.findall(r"^FAIL  (.*)$", out, re.M)
@@ -128,7 +141,8 @@ def main():
         elif skipped:
             status = "skipped (" + skipped.group(1) + ")"
         elif code == 0 and not fails and "all passed" in out:
-            status = "all passed"
+            status = "all passed" + (" on a second run, the first crashed (code {:s})".format(
+                crashed.group(1)) if crashed else "")
         else:
             failed = True
             status = "FAILED, exit {:d}".format(code)

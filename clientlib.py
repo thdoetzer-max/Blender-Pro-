@@ -440,7 +440,7 @@ render_setup(640, 360, samples=32, engine="AUTO")
 hdri("night", 0.4)
 add("plane", pbr("Asphalt", "#2a2a2e", roughness=0.8), "Ground", size=30)
 tube("Pole", [(0, 0, 0), (0, 0, 3.2), (0.5, 0, 3.6)], 0.06,
-     pbr("Iron", "#30343a", metallic=1, roughness=0.4))
+     pbr("Iron", "#202226", roughness=0.4))
 add("sphere", pbr("Glow", "#ffe2a8", emission="#ffe2a8", strength=25), "Lamp",
     loc=(0.5, 0, 3.45), radius=0.18)
 light("POINT", "Bulb", 300, loc=(0.5, 0, 3.2))

@@ -62,7 +62,8 @@ def _ranges(numbers):
 # The scene
 
 def _renders(ob):
-    if ob.hide_render or ob.type not in _GEOMETRY:
+    # A fog or smoke box is no object anybody sees.
+    if ob.hide_render or ob.type not in _GEOMETRY or _volume_only(ob):  # noqa: F821, kit.py
         return False
     return ob.type != 'MESH' or len(ob.data.polygons) > 0
 
@@ -821,6 +822,173 @@ def _qc21_picture_box(scene, camera, points):
     return box if box[1] > box[0] and box[3] > box[2] else None
 
 
+# Wave 30: surfaces. Base colors nothing real has (linear luminance): fresh snow reflects about
+# 0.85 of the light, charcoal 0.03; a white of 1.0 burns out once lit, a black of 0 is a hole
+# without shading. Metals reflect half the light and more.
+_ALBEDO = (0.012, 0.92)
+_METAL_ALBEDO = 0.3
+# A texture stretched more than this, one way against the other, and on more than this share of
+# the surface of a mesh.
+_UV_STRETCH = (2.1, 0.25)
+# Emission over this (strength times its brightest channel) shines brighter than white.
+_GLOW = 2.0
+
+
+def _qc30_albedo(material):
+    """The lit shaders of the material whose base color nothing real has: ["0.98", ...]."""
+    tree = material.node_tree
+    if tree is None or any(n.bl_idname == "ShaderNodeShaderToRGB" for n in tree.nodes):
+        return []
+    odd = []
+    for node in tree.nodes:
+        if node.bl_idname == "ShaderNodeBsdfPrincipled":
+            color, metal = node.inputs["Base Color"], node.inputs["Metallic"]
+            clear = node.inputs.get("Transmission Weight") or node.inputs.get("Transmission")
+            if metal.is_linked or (clear is not None and (clear.is_linked or
+                                                          clear.default_value > 0.5)):
+                continue
+            is_metal = metal.default_value >= 0.5
+        elif node.bl_idname == "ShaderNodeBsdfDiffuse":
+            color, is_metal = node.inputs["Color"], False
+        else:
+            continue
+        if color.is_linked or not node.outputs[0].is_linked:
+            continue
+        r, g, b = color.default_value[:3]
+        value = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if is_metal and value < _METAL_ALBEDO:
+            odd.append("{:.2f} metal".format(value))
+        elif not is_metal and not _ALBEDO[0] <= value <= _ALBEDO[1]:
+            odd.append("{:.3f}".format(value) if value < 0.1 else "{:.2f}".format(value))
+    return odd
+
+
+def _qc30_uv_images(material):
+    """How wide each image that a UV map places is per height, times the scale of a Mapping
+    node in front of it: what one unit of the UV map is on the picture."""
+    tree = material.node_tree
+    aspects = []
+    if tree is None or not _qc7_reads_uv(material):
+        return aspects
+    for node in tree.nodes:
+        if node.type != 'TEX_IMAGE' or node.image is None or node.projection != 'FLAT':
+            continue
+        width, height = node.image.size
+        aspect = width / height if width and height else 1.0
+        vector = node.inputs["Vector"]
+        if vector.is_linked and vector.links[0].from_node.type == 'MAPPING':
+            scale = vector.links[0].from_node.inputs["Scale"]
+            if not scale.is_linked and scale.default_value[1]:
+                aspect *= scale.default_value[0] / scale.default_value[1]
+        aspects.append(aspect)
+    return aspects
+
+
+def _qc30_uv_stretch(ob, aspect):
+    """Share of the surface of the mesh (its size in the world) where the image is stretched
+    over 2:1 or the UV map has no room."""
+    import numpy as np
+    mesh = ob.data
+    layer = mesh.uv_layers.active
+    if layer is None or not len(mesh.polygons):
+        return 0.0
+    mesh.calc_loop_triangles()
+    count = len(mesh.loop_triangles)
+    if not count:
+        return 0.0
+    co = np.empty(len(mesh.vertices) * 3, np.float64)
+    mesh.vertices.foreach_get("co", co)
+    matrix = np.array(ob.matrix_world, np.float64)
+    co = co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+    corners = np.empty(count * 3, np.int64)
+    mesh.loop_triangles.foreach_get("vertices", corners)
+    loops = np.empty(count * 3, np.int64)
+    mesh.loop_triangles.foreach_get("loops", loops)
+    uv = np.empty(len(mesh.loops) * 2, np.float64)
+    layer.data.foreach_get("uv", uv)
+    p = co[corners.reshape(-1, 3)]
+    q = uv.reshape(-1, 2)[loops.reshape(-1, 3)]
+    q[:, :, 0] *= aspect
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    q1, q2 = q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]
+    length = np.linalg.norm(e1, axis=1)
+    normal = np.cross(e1, e2)
+    area = np.linalg.norm(normal, axis=1) / 2
+    keep = (area > 1e-12) & (length > 1e-9)
+    if not keep.any():
+        return 0.0
+    e1, e2, q1, q2, length, normal, area = (a[keep] for a in (e1, e2, q1, q2, length, normal,
+                                                              area))
+    u = e1 / length[:, None]
+    v = np.cross(normal, e1)
+    v /= np.linalg.norm(v, axis=1)[:, None]
+    # The triangle in its own plane: (length, 0) and (x2, y2).
+    x2, y2 = (e2 * u).sum(axis=1), (e2 * v).sum(axis=1)
+    # J maps the plane onto the image: J @ [[length, x2], [0, y2]] = [q1 q2].
+    a = q1[:, 0] / length
+    c = q1[:, 1] / length
+    b = (q2[:, 0] - a * x2) / y2
+    d = (q2[:, 1] - c * x2) / y2
+    e, f, g, h = (a + d) / 2, (a - d) / 2, (c + b) / 2, (c - b) / 2
+    first, second = np.hypot(e, h), np.hypot(f, g)
+    big, small = first + second, np.abs(first - second)
+    bad = (big < 1e-9) | (big > _UV_STRETCH[0] * np.maximum(small, 1e-12))
+    return float(area[bad].sum() / area.sum())
+
+
+def _qc30_glow(material):
+    """How bright the material shines by itself: the largest emission strength times its
+    brightest channel, 0 for none."""
+    tree = material.node_tree
+    best = 0.0
+    if tree is None:
+        return best
+    for node in tree.nodes:
+        if node.bl_idname == "ShaderNodeEmission":
+            color, strength = node.inputs["Color"], node.inputs["Strength"]
+        elif node.bl_idname == "ShaderNodeBsdfPrincipled":
+            color = node.inputs.get("Emission Color") or node.inputs.get("Emission")
+            strength = node.inputs.get("Emission Strength")
+        else:
+            continue
+        if color is None or strength is None or strength.is_linked or \
+                not node.outputs[0].is_linked:
+            continue
+        bright = 1.0 if color.is_linked else max(color.default_value[:3])
+        best = max(best, strength.default_value * bright)
+    return best
+
+
+def _qc30_glares(tree, seen=None):
+    """True when a compositor node tree has a glare or bloom, in a group too."""
+    seen = seen if seen is not None else set()
+    if tree is None or tree.name in seen:
+        return False
+    seen.add(tree.name)
+    for node in tree.nodes:
+        if node.bl_idname == "CompositorNodeGlare" or (
+                node.type == 'GROUP' and node.node_tree is not None and (
+                    node.node_tree.name.startswith("Bloom") or
+                    _qc30_glares(node.node_tree, seen))):
+            return True
+    return False
+
+
+def _qc30_bloom(scene):
+    """True when the rendered picture gets a bloom: a glare in the compositor. Read as post()
+    of kit.py writes it: effects (5.3), the compositing node group (5.0 to 5.2), the scene's
+    own node tree (4.x); each of the others is deprecated where it is not used."""
+    if not scene.render.use_compositing:
+        return False
+    effects = getattr(scene, "compositor_effects", None)
+    if effects is not None:
+        return any(getattr(effect, "enable_for_render", True) and
+                   _qc30_glares(effect.node_group) for effect in effects)
+    if hasattr(scene, "compositing_node_group"):
+        return _qc30_glares(scene.compositing_node_group)
+    return bool(scene.use_nodes) and _qc30_glares(scene.node_tree)
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -964,6 +1132,20 @@ def qc_scene():
     if flat:
         found.append(["W", "no-uv", "an image texture reads a UV map the mesh does not have "
                       "(one flat color): " + _names(flat) + "; uv(ob) or projection='BOX'"])
+    stretched = {}
+    for ob in objects:
+        if ob.name in seen and ob.type == 'MESH' and ob.data.uv_layers:
+            aspects = [aspect for slot in ob.material_slots if slot.material
+                       for aspect in _qc30_uv_images(slot.material)]
+            share = _qc30_uv_stretch(ob, aspects[0]) if aspects else 0.0
+            if share > _UV_STRETCH[1]:
+                stretched[ob.name] = share
+    if stretched:
+        found.append(["W", "uv-stretch", "the image is stretched over 2:1 (or squeezed to a "
+                      "point) on a share of the surface: " + _names(
+                          "{:s} {:.0f}%".format(name, 100 * share)
+                          for name, share in sorted(stretched.items())) +
+                      "; uv(ob, 'smart') on the mesh as scaled, or projection='BOX'"])
 
     # Workbench renders with its own light and without the material nodes.
     if scene.render.engine != 'BLENDER_WORKBENCH':
@@ -980,6 +1162,19 @@ def qc_scene():
         if lit and not lights and _world_light(scene.world) < 0.02:
             found.append(["W", "no-light", "lit materials but no light, renders dark: " +
                           _names(lit)])
+        odd = ["{:s} {:s}".format(mat.name, ", ".join(values)) for mat in sorted(
+            materials, key=lambda m: m.name) for values in [_qc30_albedo(mat)] if values]
+        if odd:
+            found.append(["W", "albedo", "base colors no real surface has (the share of light "
+                          "it gives back): " + _names(odd) + "; lit colors between #1e1e1e "
+                          "and #f0f0f0 (charcoal to snow), metals over #969696"])
+        glowing = {mat.name: value for mat in materials for value in [_qc30_glow(mat)]
+                   if value > _GLOW}
+        if glowing and not _qc30_bloom(scene):
+            found.append(["W", "no-bloom", "glows brighter than white but nothing glows around "
+                          "it: " + _names("{:s} ({:g})".format(name, round(value, 1))
+                                          for name, value in sorted(glowing.items())) +
+                          "; post(bloom=1)"])
 
     lost = [image for image in bpy.data.images
             if image.source in {'FILE', 'SEQUENCE', 'MOVIE'} and image.users and

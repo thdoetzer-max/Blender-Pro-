@@ -63,7 +63,8 @@ def test_colors():
           close(colors[3], colors[4], 0.01), str(colors))
     code, text = error('flat("Bad", "nope")')
     check("a bad color is one short error line that names the value",
-          code == 1 and text.splitlines()[-1] == "ValueError: bad color 'nope', use '#rrggbb'",
+          code == 1 and text.splitlines()[-1] ==
+          "ValueError: bad color 'nope', use '#rrggbb' or '3200K'",
           text.strip().replace("\n", " | "))
     code, text = error('col((255, 128, 0))')
     check("so is a color from 0 to 255", code == 1 and
