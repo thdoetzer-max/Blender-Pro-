@@ -1,5 +1,7 @@
 # blender-ai-first
 
+[English](README.en.md) · Deutsch
+
 Blender nur für KI. Ein headless Blender öffnet einen Befehlskanal, eine KI steuert es mit
 `python3 client.py`. Kein Fenster, keine Oberfläche, kein Mensch an Tastatur und Maus.
 
@@ -63,6 +65,7 @@ Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
 | `kit.py` | Hilfsfunktionen, die der Client einmal in Blender lädt |
 | `qc.py` | Qualitätsprüfung für Szene, Bilder und Video |
 | `ROADMAP.md` | was in welcher Welle dazukam |
+| `CHANGELOG.md`, `CONTRIBUTING.md` | Änderungen je Welle; wie man an diesem Ordner mitarbeitet |
 | `pyproject.toml`, `Dockerfile` | Paket und Container |
 | `CLAUDE.md`, `.claude/settings.json` | Anweisungen und Rechte für Claude Code |
 | `tests/` | alle Tests, headless |
