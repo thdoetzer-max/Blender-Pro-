@@ -436,10 +436,16 @@ def test_terminate(blender, base, started):
     process, session = start(blender, directory)
     started.append(process)
     answers = []
-    asking = threading.Thread(target=lambda: answers.append(
-        raw(session, code="while True:\n    pass")[0]))
+    # The code marks that it runs: SIGTERM before that (Blender still busy with its warm-up
+    # picture, slow on the macOS runner) would test something else.
+    marker = os.path.join(base, "terminate-running")
+    asking = threading.Thread(target=lambda: answers.append(raw(
+        session, code="open({!r}, 'w').close()\nwhile True:\n    pass".format(marker))[0]))
     asking.start()
-    time.sleep(0.5)
+    waited = time.monotonic() + 30.0
+    while not os.path.exists(marker) and time.monotonic() < waited:
+        time.sleep(0.05)
+    time.sleep(0.1)
     os.kill(process.pid, signal.SIGTERM)
     code = ended(process, 5.0)
     asking.join(10)
