@@ -1,8 +1,12 @@
 """Runs every test that works without a person, one after the other, and sums them up.
 
-    python3 tests/run_all.py [BLENDER]      # BLENDER as for the single tests, or $AIF_BLENDER
+    python3 tests/run_all.py [BLENDER] [--times FILE]   # BLENDER: as for the single tests
+
+BLENDER may also come from $AIF_BLENDER.
 
 A test file is one line in the summary: its checks, how many failed, how long it took.
+With $GITHUB_STEP_SUMMARY set (GitHub Actions) the same numbers go there as a table, slowest
+file first, the sum below: which file eats the minutes. `--times FILE` writes them as JSON.
 The exit code is 1 when anything failed. In GitHub Actions a failed file is an annotation of the
 run too, with its failed checks or the end of its output: readable without the log.
 
@@ -10,6 +14,7 @@ A test file that runs longer than $AIF_TEST_TIMEOUT seconds (20 minutes) is inte
 Ctrl-C, so that it ends its Blenders, and fails with what it printed so far: the last check
 before the one that hung. Without that a hang ended the CI job with no word of where.
 """
+import json
 import os
 import re
 import signal
@@ -31,7 +36,7 @@ TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py
          "test_recipes.py", "test_rigging.py", "test_roadmap.py", "test_shapes.py",
          "test_speed.py", "test_textures.py", "test_tokens.py", "test_undo.py", "test_verify.py",
          "test_visual.py", "test_watch.py", "test_history.py",
-         "test_sandbox.py", "test_perf.py", "test_e2e.py"]
+         "test_sandbox.py", "test_perf.py", "test_e2e.py", "test_run_all.py"]
 
 
 def annotate(name, lines):
@@ -98,8 +103,49 @@ def failure_text(out):
     return "\n".join(parts)
 
 
-def main():
-    args = sys.argv[1:]
+def times_table(rows):
+    """Markdown table of the files, slowest first, the sum in the last line."""
+    lines = ["| File | Checks | Failed | Seconds |", "|---|---:|---:|---:|"]
+    for name, passed, fails, seconds, _status in sorted(rows, key=lambda row: -row[3]):
+        lines.append("| {:s} | {:d} | {:d} | {:.1f} |".format(name, passed, fails, seconds))
+    lines.append("| **sum of {:d} files** | **{:d}** | **{:d}** | **{:.1f}** |".format(
+        len(rows), sum(row[1] for row in rows), sum(row[2] for row in rows),
+        sum(row[3] for row in rows)))
+    return "\n".join(lines) + "\n"
+
+
+def write_times(rows, times_file):
+    """The table to $GITHUB_STEP_SUMMARY (added to what is there), the JSON to times_file. A file
+    that cannot be written is a line of output, not a failed run."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    targets = []
+    if summary:
+        targets.append((summary, "a", "### Time per test file\n\n" + times_table(rows) + "\n"))
+    if times_file:
+        files = [dict(file=name, checks=passed, failed=fails, seconds=round(seconds, 2),
+                      status=status) for name, passed, fails, seconds, status in rows]
+        targets.append((times_file, "w", json.dumps(dict(
+            files=sorted(files, key=lambda item: -item["seconds"]),
+            checks=sum(row[1] for row in rows), failed=sum(row[2] for row in rows),
+            seconds=round(sum(row[3] for row in rows), 2)), indent=1) + "\n"))
+    for path, mode, text in targets:
+        try:
+            with open(path, mode, encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError as ex:
+            print("could not write the times to {:s}: {:s}".format(path, str(ex)))
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    times_file = None
+    if "--times" in args:
+        at = args.index("--times")
+        if at + 1 >= len(args):
+            print("--times needs a FILE")
+            return 2
+        times_file = args[at + 1]
+        del args[at:at + 2]
     try:
         timeout = float(os.environ.get("AIF_TEST_TIMEOUT", TEST_TIMEOUT))
     except ValueError:
@@ -153,6 +199,7 @@ def main():
         print("{:<18s} {:3d} ok {:2d} failed {:6.1f} s  {:s}".format(
             name, passed, len(fails), seconds, status), flush=True)
     total = sum(row[1] for row in rows)
+    write_times(rows, times_file)
     print("{:d} checks passed in {:d} files, {:s}".format(
         total, len(rows), "something FAILED" if failed else "nothing failed"))
     return 1 if failed else 0
