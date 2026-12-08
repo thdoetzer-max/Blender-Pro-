@@ -26,6 +26,8 @@ else uses it. You see the scene only through the commands below.
    of view: `frame()`. `critique` judges the composition by rules of thumb.
 4. `check` before rendering. Then `render out/frames`, `video out/frames out/film.mp4`,
    `check out/frames --video out/film.mp4`. Fix every `E`, read every `W` and decide.
+   The motion first, cheaply: `render out/draft --draft` (half size). After a fix:
+   `render out/frames --changed` renders only the frames that changed.
 5. `sheet out/frames out/sheet.jpg` and read it: the check finds broken output, not ugly
    output. Judge the motion from the sheet.
 6. `save out/NAME.blend`.

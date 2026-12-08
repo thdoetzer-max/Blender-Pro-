@@ -37,6 +37,21 @@ Im Container rendert Cycles auf der CPU, Bilder, Video und `.blend` landen im ei
 Ordner (dem Benutzer root gehörend). `--build-arg BASE=...` baut auf einem anderen Debian- oder
 Ubuntu-Image mit Python 3.13 auf, etwa einem mit dem Zertifikat einer Firma.
 
+## Tempo
+
+- `kit.py` und `qc.py` werden je Version einmal übersetzt und in `kit-cache/` im
+  Sitzungsordner aufbewahrt; Blender und Render-Jobs laden sie von dort.
+- Nach dem Start rendert der Kanal in der ersten Pause ein winziges Bild, damit das erste
+  `look` schnell ist (`BLENDER_AI_FIRST_WARM=0` schaltet das ab, unter Windows nur mit `1`).
+- `render DIR --draft` rendert halb so groß mit weniger Samples, `render DIR --changed` nur
+  die Bilder, deren Szene sich geändert hat; `render --estimate` lernt aus früheren Renders
+  (`renders.jsonl` im Sitzungsordner).
+- `render DIR --detach A,B` rendert auf anderen Rechnern: Szene, Job und Hilfsdateien gehen
+  per `scp` hin, Blender läuft dort per `ssh`, die Bilder kommen zurück; `here` ist dieser
+  Rechner. Dort braucht es eine POSIX-Shell mit `mktemp` und Blender im `PATH`, hier ein
+  `ssh` ohne Passwortfrage (Schlüssel). Anders einstellbar mit `BLENDER_AI_FIRST_SSH`,
+  `BLENDER_AI_FIRST_SCP` (Programm mit Optionen) und `BLENDER_AI_FIRST_REMOTE_BLENDER`.
+
 ## Dateien
 
 | Datei | Wofür |
