@@ -93,6 +93,9 @@ import bpy  # noqa: E402
 
 PORT_DEFAULT = 9977
 REQUEST_SIZE_MAX = 16 * 1024 * 1024
+# Bytes from which glibc maps memory of its own for a block, given back when it is freed
+# (`_memory_return`).
+MMAP_FROM = 4 * 1024 * 1024
 # Characters of JSON. A longer result would flood the context of the agent, it is left out.
 RESULT_SIZE_MAX = 100000
 # The file name of the agent's code in tracebacks and warnings, client.py looks for it.
@@ -768,6 +771,8 @@ def _compile(code):
     """
     Code that is a single expression is compiled to give its value, all other code gives None.
     """
+    # A file saved with a byte order mark (Notepad): Python reads it, compile() of a str not.
+    code = code.removeprefix("\ufeff")
     try:
         return compile(code, CODE_NAME, "eval")
     except SyntaxError:
@@ -2357,6 +2362,26 @@ def _hung_up(connection):
         return True
 
 
+def _memory_return():
+    """
+    Have glibc give large blocks back to the system when they are freed. By default it raises
+    its threshold for that to the largest block freed (up to 32 MB): after a request of 16 MB,
+    each connection thread kept 16 to 32 MB in its arena, Blender grew by 65 MB for good.
+    A fixed threshold turns that off. Nothing where the C library is not glibc.
+    """
+    import ctypes
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        # M_MMAP_THRESHOLD of malloc.h.
+        ctypes.CDLL(None).mallopt(-3, MMAP_FROM)
+    except (OSError, AttributeError):
+        # Not glibc (musl).
+        pass
+
+
 def _wrong_token(state):
     """
     A request with a wrong token: wait before the answer; tell Blender's output when many came.
@@ -2395,6 +2420,9 @@ def _connection_handle(state, connection):
             request = None
             if len(line) > REQUEST_SIZE_MAX:
                 response = {"ok": False, "error": "The request is too large"}
+            elif not line.endswith(b"\n"):
+                # The client hung up in the middle of its request: not run, not answered.
+                return
             else:
                 try:
                     request = json.loads(line)
@@ -2407,7 +2435,10 @@ def _connection_handle(state, connection):
                 token = request.get("token")
                 if not (
                         isinstance(token, str) and
-                        hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8"))
+                        # surrogatepass: a token of lone surrogates ("\\ud800") is wrong too,
+                        # it must not end the connection without an answer and the delay.
+                        hmac.compare_digest(token.encode("utf-8", "surrogatepass"),
+                                            state.token.encode("utf-8"))
                 ):
                     response = {"ok": False, "error": "Invalid token"}
                     _wrong_token(state)
@@ -2616,6 +2647,8 @@ def _server_start(state):
     import threading
     import time
 
+    _memory_return()
+
     # Absolute: code of the agent changes the working directory.
     directory = os.path.abspath(os.environ.get("BLENDER_AI_FIRST_DIR") or os.path.join(
         os.path.expanduser("~"), ".blender-ai-first",
@@ -2647,7 +2680,9 @@ def _server_start(state):
                 # In use, for example by another Blender. Use any free port.
                 sock.bind(("127.0.0.1", 0))
             state.port = sock.getsockname()[1]
-        sock.listen(8)
+        # A long queue: a full one refuses a client of a Unix socket at once (EAGAIN), not after
+        # a wait as TCP does. CONNECTION_MAX limits the connections that are taken.
+        sock.listen(socket.SOMAXCONN)
 
         state.token = secrets.token_urlsafe(32)
         state.session_path = os.path.join(directory, "session-{:d}.json".format(pid))
