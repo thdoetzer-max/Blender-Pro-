@@ -178,8 +178,9 @@ def scan(root=ROOT, extra=()):
                 entries[name] = tokens(ref.entry(name))
     rows = []
     for name, (path, _node) in names.items():
-        where = os.path.relpath(path, root)
-        where = os.path.basename(path) if where.startswith("..") else where
+        # Outside root (an --extra file, maybe on another drive on Windows): its name only.
+        inside = os.path.normcase(path).startswith(os.path.normcase(root) + os.sep)
+        where = os.path.relpath(path, root) if inside else os.path.basename(path)
         rows.append((name, where, [u for u in USERS if u in users[name]],
                      entries.get(name, 0), core.get(name, 0)))
     # Outside users first: kit alone keeps a helper alive but not for the agent.
