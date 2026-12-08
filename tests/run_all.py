@@ -5,14 +5,21 @@
 A test file is one line in the summary: its checks, how many failed, how long it took.
 The exit code is 1 when anything failed. In GitHub Actions a failed file is an annotation of the
 run too, with its failed checks or the end of its output: readable without the log.
+
+A test file that runs longer than $AIF_TEST_TIMEOUT seconds (20 minutes) is interrupted, as by
+Ctrl-C, so that it ends its Blenders, and fails with what it printed so far: the last check
+before the one that hung. Without that a hang ended the CI job with no word of where.
 """
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+TEST_TIMEOUT = 1200.0
 TESTS = ["test_static.py", "test_channel.py", "test_server.py", "test_session.py",
          "test_recovery.py", "test_agent_bench.py", "test_animation.py", "test_api.py",
          "test_assets.py", "test_bench.py", "test_build.py", "test_commands.py",
@@ -35,8 +42,57 @@ def annotate(name, lines):
     print("::error title={:s}::{:s}".format(name, text), flush=True)
 
 
+def interrupt(process):
+    """Ctrl-C to the test and what it started, its finally blocks end its Blenders; killed when
+    that takes longer than 30 s."""
+    try:
+        if os.name == "nt":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(process.pid, signal.SIGINT)
+        process.wait(30)
+    except (OSError, subprocess.TimeoutExpired):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           capture_output=True)
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        process.wait()
+
+
+def run_test(path, args, timeout):
+    """(exit code, output, whether it ran out of time) of one test file. The output goes to a
+    file: a pipe would wait for the Blenders the test left, which hold it open."""
+    group = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else \
+        dict(start_new_session=True)
+    with tempfile.TemporaryFile() as log:
+        # UTF-8 both ways, also where the locale is another (Windows: cp1252).
+        process = subprocess.Popen([sys.executable, path, *args], stdout=log,
+                                   stderr=subprocess.STDOUT,
+                                   env=dict(os.environ, PYTHONIOENCODING="utf-8",
+                                            PYTHONUNBUFFERED="1"), **group)
+        late = False
+        try:
+            process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            late = True
+            interrupt(process)
+        except KeyboardInterrupt:
+            interrupt(process)
+            raise
+        log.seek(0)
+        return process.returncode, log.read().decode("utf-8", "replace"), late
+
+
 def main():
     args = sys.argv[1:]
+    try:
+        timeout = float(os.environ.get("AIF_TEST_TIMEOUT", TEST_TIMEOUT))
+    except ValueError:
+        timeout = TEST_TIMEOUT
     rows = []
     failed = False
     for name in TESTS:
@@ -44,22 +100,27 @@ def main():
         if not os.path.exists(path):
             continue
         start = time.monotonic()
-        # UTF-8 both ways, also where the locale is another (Windows: cp1252).
-        process = subprocess.run([sys.executable, path, *args], capture_output=True,
-                                 encoding="utf-8", errors="replace",
-                                 env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        code, out, late = run_test(path, args, timeout)
         seconds = time.monotonic() - start
-        out = process.stdout + process.stderr
         passed = len(re.findall(r"^ok    ", out, re.M))
         fails = re.findall(r"^FAIL  (.*)$", out, re.M)
         skipped = re.search(r"^skipped: (.*)$", out, re.M)
-        if skipped:
+        if late:
+            failed = True
+            status = "FAILED, stopped after {:.0f} s: it hung after the last check above".format(
+                timeout)
+            fails.append("hung after: " + (re.findall(r"^ok    (.*)$", out, re.M) or
+                                           ["its start"])[-1][:200])
+            print(out[-3000:])
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                annotate(name, fails)
+        elif skipped:
             status = "skipped (" + skipped.group(1) + ")"
-        elif process.returncode == 0 and not fails and "all passed" in out:
+        elif code == 0 and not fails and "all passed" in out:
             status = "all passed"
         else:
             failed = True
-            status = "FAILED, exit {:d}".format(process.returncode)
+            status = "FAILED, exit {:d}".format(code)
             print(out[-3000:])
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 annotate(name, fails or out.strip().splitlines()[-12:])
