@@ -92,6 +92,35 @@ def test_replay(agent):
           err.strip() == "No step 2 in out/one.py, it has 1", err)
 
 
+# A scene with much of what Blender has, and three variables of data that is gone since: the
+# strips of a sequencer cleared, the settings of a cloth removed, the data of a UV map removed.
+FULL_SCENE = """clear(10)
+scene = bpy.context.scene
+ob = add('cube', flat('Full', '#808080'), 'Full')
+for kind in ('SUBSURF', 'BEVEL', 'ARRAY', 'SOLIDIFY', 'NODES', 'PARTICLE_SYSTEM', 'COLLISION'):
+    ob.modifiers.new(kind.title(), kind)
+cloth = ob.modifiers.new('Cloth', 'CLOTH')
+cloth_settings = cloth.settings
+ob.constraints.new('TRACK_TO')
+ob.constraints.new('COPY_LOCATION')
+bpy.context.view_layer.objects.active = ob
+bpy.ops.rigidbody.object_add()
+ob.field.type = 'WIND'
+editor = scene.sequence_editor_create()
+editor.sequences.new_effect('Color', 'COLOR', 1, frame_start=1, frame_end=10) \
+    if hasattr(editor, 'sequences') else editor.strips.new_effect('Color', 'COLOR', 1,
+                                                                  frame_start=1, length=9)
+strips = editor.sequences if hasattr(editor, 'sequences') else editor.strips
+scene.timeline_markers.new('M', frame=3)
+scene.keying_sets.new(idname='K')
+layer = ob.data.uv_layers.new(name='Gone')
+uv_data = layer.data
+ob.modifiers.remove(cloth)
+ob.data.uv_layers.remove(layer)
+scene.sequence_editor_clear()
+"""
+
+
 def test_dangling(agent):
     """Variables that point inside an ID (a modifier, a UV map, vertices): a checkpoint, undo
     and restore follow them while the ID lives, and do not read its memory once it is gone."""
@@ -135,7 +164,15 @@ def test_dangling(agent):
                            "del paths")
     check("data inside data removed from an ID that stays (a node's inputs, a modifier's "
           "settings): not read, its ID still is", code == 0 and
-          out.strip() == '["","","bpy.data.node_groups[\'T\']"]', out + err)
+          out.strip() == '[null,null,"bpy.data.node_groups[\'T\']"]', out + err)
+    # Data gone whose ID stays, so that the search walks all the data of a full scene, of an
+    # object with physics, modifiers, constraints and particles, of a mesh.
+    code, out, err = agent("run", "-c", FULL_SCENE + "paths = _aif['_safe_paths'](globals())\n"
+                           "result = [paths[name] for name in ('strips', 'cloth_settings', "
+                           "'uv_data')]\ndel paths")
+    check("the search for data that is gone walks the whole of a scene, an object and a mesh, "
+          "Blender stays", code == 0 and out.strip() == '[null,null,null]',
+          out + err)
     agent("run", "-c", "objects = bpy.data.objects\nrender = bpy.context.scene.render")
     agent("checkpoint", "M")
     agent("run", "-c", "add('cube', flat('More', '#808080'), 'More')")

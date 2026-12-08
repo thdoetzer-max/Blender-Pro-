@@ -1368,24 +1368,47 @@ def _reloaded(ids):
 LIVE_MAX = 20000
 
 
-# Data looked at, at most, to find whether data is still part of its ID (_reachable); and how
-# deep, in pointers and collections, from the ID.
+# Data looked at, at most, to find whether data is still part of its ID (_reachable).
 REACH_MAX = 20000
-REACH_DEPTH = 6
+# Data not searched: what Blender evaluates (ViewLayer.depsgraph) and the settings of its tools
+# and paint modes (scene.tool_settings), no data of the agent's; reading them outside of an
+# evaluation or a window ends Blender 4.x.
+REACH_NOT = ("Depsgraph", "ToolSettings")
+
+
+def _reach_props(cls, collections, cache={}):
+    """[(name, is a collection)] of the properties of a type of Blender that _reachable follows:
+    its pointers to data that is no ID, and with `collections` its collections."""
+    key = (cls, collections)
+    if key not in cache:
+        found = []
+        for prop in cls.bl_rna.properties:
+            fixed = getattr(prop, "fixed_type", None)
+            if prop.identifier == "rna_type" or getattr(prop, "is_deprecated", False) or \
+                    fixed is None or fixed.identifier.startswith(REACH_NOT):
+                continue
+            kind = getattr(bpy.types, fixed.identifier, None)
+            if isinstance(kind, type) and issubclass(kind, bpy.types.ID):
+                continue
+            if prop.type == 'POINTER' or (prop.type == 'COLLECTION' and collections):
+                found.append((prop.identifier, prop.type == 'COLLECTION'))
+        cache[key] = found
+    return cache[key]
 
 
 def _reachable(root, address):
     """
-    Whether the data at `address` is still part of the ID `root`: True once it is found among
-    the data reached from the ID by its pointers and collections (not into other IDs); False
-    when it is not there; None when that cannot be known (REACH_MAX, REACH_DEPTH, a collection
-    longer than LIVE_MAX or one that could not be read on the way). Data inside an ID can
-    go while the ID stays (a modifier's inputs when its node group changes, a node removed):
-    its Python object then points to freed memory, so only data found here is read.
+    Whether the data at `address` is still part of the ID `root`: True once it is found; None
+    when not. Data inside an ID can go while the ID stays (a modifier's inputs when its node
+    group changes, a node removed): its Python object then points to freed memory, so only data
+    found here is read. Searched as _live searches, which reads nothing Blender 4.x cannot
+    take: the ID's pointers and the items of its collections, then from those two more steps
+    of pointers (modifier.properties.inputs, cloth.settings, scene.render.image_settings); no
+    collections inside them (an attribute's data, read so, ends Blender 4.2).
     """
     from collections import deque
 
-    todo, seen, partial = deque([(root, 0)]), set(), False
+    todo, seen = deque([(root, 0)]), set()
     while todo:
         struct, depth = todo.popleft()
         try:
@@ -1394,33 +1417,24 @@ def _reachable(root, address):
             continue
         if pointer == address:
             return True
-        if pointer in seen:
-            continue
-        if depth >= REACH_DEPTH:
-            partial = True
+        if pointer in seen or depth >= 3:
             continue
         seen.add(pointer)
         if len(seen) > REACH_MAX:
             return None
-        for prop in struct.bl_rna.properties:
-            if prop.type not in ('POINTER', 'COLLECTION') or prop.identifier == "rna_type" or \
-                    getattr(prop, "is_deprecated", False):
-                continue
+        for name, collection in _reach_props(type(struct), depth == 0):
             try:
-                item = getattr(struct, prop.identifier)
-                if prop.type == 'POINTER':
-                    items = () if item is None or isinstance(item, bpy.types.ID) else (item,)
-                elif len(item) > LIVE_MAX:
-                    items, partial = (), True
-                else:
-                    items = item
+                item = getattr(struct, name)
+                items = () if item is None else (item if collection else (item,))
+                if collection and len(items) > LIVE_MAX:
+                    continue
                 for each in items:
                     if isinstance(each, bpy.types.bpy_struct) and \
                             not isinstance(each, bpy.types.ID):
                         todo.append((each, depth + 1))
             except Exception:
-                partial = True
-    return None if partial else False
+                continue
+    return None
 
 
 def _id_collections(found=[]):
@@ -1660,15 +1674,13 @@ def _safe_texts(values):
             elif owner is not None:
                 # Its ID is there, but the data itself may have gone (_reachable): its address
                 # must still be reached from the ID. A collection's is that of what holds it.
-                reached = owner in ids and (owner == inside or (
-                    inside is not None and _reachable(ids[owner], inside)))
-                if reached:
+                if owner not in ids:
+                    text = ""
+                elif owner == inside or (inside is not None and _reachable(ids[owner], inside)):
                     try:
                         text = repr(value)
                     except ReferenceError:
                         text = ""
-                else:
-                    text = None if reached is None else ""
         texts.append(text)
     return texts
 
