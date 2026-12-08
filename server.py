@@ -2868,6 +2868,7 @@ def serve():
     _owners_watch()
     _quiet_install()
     job = None
+    why = None
     warm = _warm_wanted()
     try:
         while not state.quit:
@@ -2896,8 +2897,10 @@ def serve():
                 # Its connection thread sends the answer before the next job runs operators.
                 job["sent"].wait(5.0)
                 time.sleep(0.002)
-    except (KeyboardInterrupt, _Terminate):
-        pass
+    except KeyboardInterrupt:
+        why = "Ctrl-C (SIGINT)"
+    except _Terminate:
+        why = "SIGTERM"
     finally:
         answered = state.quit
         # Blender ends now, SIGTERM must not stop that half way.
@@ -2909,6 +2912,9 @@ def serve():
         atexit.unregister(_atexit)
         _server_stop(state)
         _state = None
+        # Why it ended, for whoever reads its output after (start names it after a crash).
+        print("AI-first: channel closed: " + (why or ("a quit request" if answered else
+                                                     "an error")), flush=True)
 
 
 def _undo_watch():

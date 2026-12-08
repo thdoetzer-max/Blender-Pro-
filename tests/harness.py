@@ -15,6 +15,7 @@ like the pipe it was: line by line while Blender runs, `read()` all once it ende
 import atexit
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -162,10 +163,13 @@ def stop(process, timeout=30.0):
     """End the Blender: a quit request, then kill if it does not go. One that ended before
     (a crash under load, once in many runs) leaves the end of its output in the test's."""
     import client
-    if process.poll() not in (None, 0):
+    if process.poll() is not None:
+        # Also with code 0: then its channel ended (a quit request, SIGTERM, Ctrl-C), which
+        # its output says.
         tail = "\n".join(output(process).strip().splitlines()[-40:])
         print("Blender ended with code {:d} during the test, the end of its output:\n{:s}"
               .format(process.returncode, tail), flush=True)
+        return True
     try:
         client.Blender(pid=process.pid).request(type="quit")
     except (client.BlenderError, OSError, ValueError, RuntimeError):
@@ -209,6 +213,24 @@ def pid_alive(pid):
             return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
     except (OSError, IndexError):
         return True
+
+
+def ended_outputs(directory):
+    """The end of the output files a client's start left in a session folder (blender-PID.out,
+    crash-PID.out) of Blenders that crashed or whose channel closed: for a test whose Blender
+    went away in the middle."""
+    import glob
+    shown = []
+    for path in sorted(glob.glob(os.path.join(directory, "*.out"))):
+        try:
+            with open(path, "rb") as fh:
+                text = _text(fh.read())
+        except OSError:
+            continue
+        if re.search(r"Fatal Python error|Segmentation fault|channel closed|Traceback", text):
+            shown.append("{:s}:\n{:s}".format(os.path.basename(path), "\n".join(
+                text.strip().splitlines()[-40:])))
+    return "\n".join(shown)
 
 
 def finish():

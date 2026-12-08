@@ -391,7 +391,7 @@ def main():
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as ex:
                     check(test.__name__ + " got its answers", False, repr(ex))
         finally:
-            if process.poll() is None and not harness.stop(process):
+            if not harness.stop(process):
                 check("Blender quits after the killed clients", False)
         test_chatty(blender, parts["chatty"])
         try:
@@ -401,6 +401,7 @@ def main():
                     test(blender, parts[name], started)
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as ex:
                     check(test.__name__ + " got its answers", False, repr(ex))
+                    print(harness.ended_outputs(parts[name]), flush=True)
         finally:
             os.chdir(here)
             # Never leave a Blender of the tests behind, whatever failed.

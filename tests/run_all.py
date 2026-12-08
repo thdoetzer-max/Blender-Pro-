@@ -87,6 +87,17 @@ def run_test(path, args, timeout):
         return process.returncode, log.read().decode("utf-8", "replace"), late
 
 
+def failure_text(out):
+    """What to show of a test that failed: its first failed checks, the end of the output of a
+    Blender that ended during it (a crash: where, by the faulthandler), then the end of all."""
+    parts = [line[:600] for line in re.findall(r"^FAIL  .*$", out, re.M)[:3]]
+    crash = out.find("Blender ended with code")
+    if crash >= 0:
+        parts.append(out[crash:crash + 4000])
+    parts.append(out[-1500:] if parts else out[-3000:])
+    return "\n".join(parts)
+
+
 def main():
     args = sys.argv[1:]
     try:
@@ -111,7 +122,7 @@ def main():
                 timeout)
             fails.append("hung after: " + (re.findall(r"^ok    (.*)$", out, re.M) or
                                            ["its start"])[-1][:200])
-            print(out[-3000:])
+            print(failure_text(out))
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 annotate(name, fails)
         elif skipped:
@@ -121,7 +132,7 @@ def main():
         else:
             failed = True
             status = "FAILED, exit {:d}".format(code)
-            print(out[-3000:])
+            print(failure_text(out))
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 annotate(name, fails or out.strip().splitlines()[-12:])
         rows.append((name, passed, len(fails), seconds, status))
