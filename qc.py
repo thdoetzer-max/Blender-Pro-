@@ -316,7 +316,8 @@ def _surface_under(scene, depsgraph, name, x, y, z, lowest=False):
 
 
 def _resting(scene, depsgraph, evaluated, names):
-    """(floating, sunk) of the objects `names`: lists of (name, how far, name of the surface).
+    """(floating, sunk, standing) of the objects `names`: lists of (name, how far, name of the
+    surface); standing: (name, surface) of those that stand on it.
 
     Floating: at each of a few points of its bottom, the lowest point is more than _TOUCH and
     15 % of its height above the surface straight under it, and its box meets no other box.
@@ -352,7 +353,7 @@ def _resting(scene, depsgraph, evaluated, names):
         # it. On something that does not render, it may stand on purpose.
         return hit if hit is None or (hit[1] > 0.0 and hit[2] in boxes) else False
 
-    floating, sunk, checked = [], [], []
+    floating, sunk, checked, standing = [], [], [], []
     # A ray costs more the more objects there are: the 250 biggest are enough.
     for name in sorted(vertices, key=lambda n: -(boxes[n][1] - boxes[n][0]).max())[:250]:
         points, (low, high) = vertices[name], boxes[name]
@@ -366,6 +367,8 @@ def _resting(scene, depsgraph, evaluated, names):
             continue
         checked.append((name, middle, low[2], high[2]))
         gap = low[2] - hit[0]
+        if abs(gap) <= max(_TOUCH, 0.15 * size[2]):
+            standing.append((name, hit[2]))
         if max(_TOUCH, 0.15 * size[2]) < gap <= 1.5 * size[2] and \
                 evaluated[name].type != 'FONT' and not touches(low, high):
             # Also free at the sides of the bottom, not standing on the edge of something.
@@ -390,7 +393,7 @@ def _resting(scene, depsgraph, evaluated, names):
                     if floor and bottom - floor[0] > max(_TOUCH, 0.15 * (top - bottom)))
         if aloft > 0.75 * len(floors):
             floating = []
-    return floating, sunk
+    return floating, sunk, standing
 
 
 def _plain(value):
@@ -989,6 +992,43 @@ def _qc30_bloom(scene):
     return bool(scene.use_nodes) and _qc30_glares(scene.node_tree)
 
 
+def _qc31_textured_world(world):
+    """True when the world's light comes from a sky or an image (it has a sun that casts
+    shadows), not from one color."""
+    if world is None or world.node_tree is None:
+        return False
+    output = next((node for node in world.node_tree.nodes
+                   if node.type == 'OUTPUT_WORLD' and node.is_active_output), None)
+    if output is None or not output.inputs["Surface"].is_linked:
+        return False
+    node = output.inputs["Surface"].links[0].from_node
+    return node.type != 'BACKGROUND' or node.inputs["Color"].is_linked
+
+
+def _qc31_no_shadow(scene, standing):
+    """W no-shadow: what stands on something but casts no shadow there looks pasted on, as if
+    it floated: its visible_shadow is off, or no light casts shadows (and the world is one
+    color)."""
+    if scene.render.engine == 'BLENDER_WORKBENCH' or not standing:
+        return []
+    lights = [ob for ob in scene.objects if ob.type == 'LIGHT' and not ob.hide_render and
+              ob.data.energy > 0]
+    unlit = bool(lights) and not any(getattr(ob.data, "use_shadow", True) for ob in lights) \
+        and not _qc31_textured_world(scene.world)
+    off = ["{:s} on {:s}".format(name, below) for name, below in standing
+           if not getattr(bpy.data.objects[name], "visible_shadow", True)]
+    found = []
+    if off:
+        found.append(["W", "no-shadow", "stands on something but casts no shadow (visible_shadow "
+                      "off), it looks pasted on: " + _names(off) + "; ob.visible_shadow = True"])
+    if unlit:
+        found.append(["W", "no-shadow", "no light casts a shadow (use_shadow off: {:s}), what "
+                      "stands on something looks pasted on: {:s}".format(
+                          _names(ob.name for ob in lights), _names(
+                              "{:s} on {:s}".format(*hint) for hint in standing))])
+    return found
+
+
 def qc_scene():
     scene = bpy.context.scene
     found = []
@@ -1022,7 +1062,7 @@ def qc_scene():
     spans = []
     # Per checked frame: the pairs of objects that pass through each other then.
     meets = {}
-    floating = sunk = ()
+    floating = sunk = standing = ()
     if scene.camera is None:
         found.append(["E", "no-camera", "the scene has no camera, nothing can be rendered"])
     else:
@@ -1071,7 +1111,7 @@ def qc_scene():
                 set(evaluated) - _scenery(evaluated))))
             if frame == frames[0]:
                 # Seen from inside, nobody sees what it stands on.
-                floating, sunk = _resting(scene, depsgraph, evaluated, [
+                floating, sunk, standing = _resting(scene, depsgraph, evaluated, [
                     ob.name for ob in objects if ob.name in now and not _keyed(ob) and
                     not _around(evaluated[ob.name], eye)])
         scene.frame_set(frame_before)
@@ -1115,6 +1155,7 @@ def qc_scene():
     if sunk:
         found.append(["W", "sunk", "sunk into the ground, the middle still above it: " + _names(
             "{:s} ({:.2g} deep in {:s})".format(*hint) for hint in sunk)])
+    found += _qc31_no_shadow(scene, [hint for hint in standing if len(places[hint[0]]) == 1])
     twins = _twins(scene)
     if twins:
         found.append(["W", "duplicate", "a copy on top of the original, a step ran twice? " +
@@ -1342,6 +1383,19 @@ def _small(pixels, width=160):
     return pixels[::step, ::step, :3]
 
 
+def _qc31_stops(code, values):
+    """For dark and blown-out frames: by how many stops exposure() would bring their middle
+    brightness to that of a picture lit right, as one says it ("" for other codes)."""
+    if code not in ("dark", "blown-out") or not values:
+        return ""
+    middle = max(1e-3, sorted(values)[len(values) // 2])
+    stops = max(-10.0, min(10.0, 2.2 * math.log2(0.45 / middle)))
+    if (code == "dark") != (stops > 0.5) or abs(stops) <= 0.5:
+        return ""
+    return " (mean {:.2f}: about {:+.1f} stops, exposure() or {:s} light)".format(
+        middle, stops, "more" if stops > 0 else "less")
+
+
 def qc_frames(directory, expect=None):
     import numpy as np
     scene = bpy.context.scene
@@ -1425,9 +1479,11 @@ def qc_frames(directory, expect=None):
         "blown-out": ("W", "large areas of pure white in frames: "),
         "low-contrast": ("W", "hardly any contrast in frames: "),
     }
+    means = {number: mean for number, mean, _step, _back in rows}
     for code, (level, text) in texts.items():
         if code in codes:
-            found.append([level, code, text + _ranges(codes[code])])
+            found.append([level, code, text + _ranges(codes[code]) + _qc31_stops(
+                code, [means[number] for number in codes[code] if number in means])])
     if steps:
         if max(step for _number, step in steps) < 1e-4:
             found.append(["W", "no-motion", "all {:d} frames show the same picture".format(
