@@ -421,7 +421,8 @@ def test_hosts(agent, base, blender):
     agent("render", "out/h3", "--detach", "alpha")
     code, out, err = agent("wait", "--timeout", "100")
     check("no Blender there: failed, with what the shell there said", code == 1 and
-          re.search(r"on alpha: failed at 0/4: Blender on alpha ended: .*/no/blender.*not found",
+          re.search(r"on alpha: failed at 0/4: Blender on alpha ended: .*/no/blender.*"
+                    r"(not found|No such file or directory)",  # dash, bash (macOS sh)
                     out), out + err)
     agent.env["BLENDER_AI_FIRST_REMOTE_BLENDER"] = blender
     agent("run", "-c", SLOW_SCENE)
