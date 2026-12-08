@@ -95,6 +95,11 @@ def test_limits(session, process):
           answer == {"ok": False, "error": "Invalid token"} and took >= 0.2, "%.2f s" % took)
     for _ in range(9):
         raw(session, token="wrong", type="ping")
+    # Its output comes through a pipe and a reader thread: on a busy runner later than 0.2 s.
+    waited = time.monotonic() + 10.0
+    while "requests with a wrong token in a minute" not in harness.output(process) and \
+            time.monotonic() < waited:
+        time.sleep(0.05)
     time.sleep(0.2)
     told = harness.output(process).count("requests with a wrong token in a minute")
     check("10 in a minute: Blender's output tells of them, once", told == 1, str(told))
